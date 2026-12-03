@@ -12,7 +12,7 @@ func TestEstimateKnownUnknownAndCached(t *testing.T) {
 	tr := New(config.CostConfig{})
 	at := time.Date(2026, 10, 5, 3, 0, 0, 0, time.UTC)
 	usage := llm.Usage{InputTokens: 1_000_000, CacheReadInputTokens: 1_000_000, OutputTokens: 1_000_000}
-	for model, amount := range map[string]float64{"deepseek-flash": 1.506, "deepseek-v4-pro": 5.324, "glm-5.3-flash": .68, "glm-5.3": 6.06} {
+	for model, amount := range map[string]float64{"deepseek-flash": 1.506, "deepseek-v4-pro": 5.324, "glm-5.3-flash": .68, "glm-5.3": 6.06, "glm-5.4": 6.06} {
 		e := tr.Estimate(model, usage, at)
 		if !e.Known || e.USD == nil || !approx(*e.USD, amount) || e.PriceVersion != PriceVersion || !e.At.Equal(at) || e.Source == "" {
 			t.Fatalf("estimate %s: %+v", model, e)

@@ -5,9 +5,9 @@ package zai
 
 import (
 	"net/http"
-	"strings"
 
 	"github.com/iulita-ai/iulita/internal/llm/deepseek"
+	"github.com/iulita-ai/iulita/internal/models"
 	"go.uber.org/zap"
 )
 
@@ -19,10 +19,11 @@ type Provider = deepseek.Provider
 // Options configures model capabilities, thinking and attachment limits.
 type Options = deepseek.Options
 
-// New selects the documented capability for a GLM 5.3 model and low reasoning
+// New selects the documented capabilities for a GLM model and low reasoning
 // effort. The supplied HTTP client must enforce the endpoint trust boundary.
 func New(apiKey, model string, maxTokens int, baseURL string, httpClient *http.Client, logger *zap.Logger) *Provider {
-	return NewWithOptions(apiKey, model, maxTokens, baseURL, httpClient, logger, Options{Vision: strings.EqualFold(model, "glm-5.3-flash"), ReasoningEffort: "low"})
+	definition, known := models.Lookup("zai", model)
+	return NewWithOptions(apiKey, model, maxTokens, baseURL, httpClient, logger, Options{Vision: known && definition.Images, ReasoningEffort: "low"})
 }
 
 // NewWithOptions fixes GLM's required thinking mode and clear_thinking=true

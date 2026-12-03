@@ -666,10 +666,10 @@ func TestFailedEvidencePersistenceNeverReturnsPassedBadge(t *testing.T) {
 }
 func TestModelIdentityDoesNotConfuseGLMMainWithFlash(t *testing.T) {
 	main := models.CandidateProfiles()[3]
-	if modelIdentityMatches(main, "glm-5.3-flash") || modelIdentityMatches(main, "glm-5.3-flash-20261001") {
+	if modelIdentityMatches(main, "glm-5.3-flash") || modelIdentityMatches(main, "glm-5.3-flash-20261001") || modelIdentityMatches(main, "glm-5.3") {
 		t.Fatal("Flash identity was accepted as flagship")
 	}
-	if !modelIdentityMatches(main, "glm-5.3-20261001") {
+	if !modelIdentityMatches(main, "glm-5.4-20261123") {
 		t.Fatal("flagship served version was rejected")
 	}
 }

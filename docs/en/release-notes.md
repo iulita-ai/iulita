@@ -1,10 +1,14 @@
 # Release guide
 
-This guide summarizes versions v0.38.0 through v0.57.0. Follow the linked release for its
+This guide summarizes versions v0.38.0 through v0.57.1. Follow the linked release for its
 exact changelog. A source feature is not automatically available in an older
 container or binary.
 
 
+
+## v0.57.1: GLM 5.4
+
+[v0.57.1](https://github.com/iulita-ai/iulita/releases/tag/v0.57.1) adds GLM 5.4 to the Z.ai catalog with text, image and tool support, documented limits and token prices. The main Z.ai preset now selects GLM 5.4. Existing profiles remain supported; changing a saved model still requires verification and activation. See [model profiles and routing](../model-routing.md).
 
 ## v0.57.0: Telegram Secretary
 

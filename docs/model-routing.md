@@ -4,7 +4,7 @@ Administrators can configure DeepSeek and Z.ai in **Settings → Models**. Other
 users do not fetch administrative model settings. Configuration encryption and
 changing the initial administrator password are prerequisites for changes.
 
-The catalog is a documentation snapshot dated 2026-10-05; it does not establish
+The catalog was updated on 2026-12-03; it does not establish
 account access or successful image recognition.
 
 | Profile preset | API model | Documented input | Context | Default mode |
@@ -12,11 +12,14 @@ account access or successful image recognition.
 | DeepSeek Flash | `deepseek-flash` | Text, images | 1,000,000 tokens | Thinking disabled |
 | DeepSeek Pro | `deepseek-v4-pro` | Text | 1,000,000 tokens | Thinking disabled |
 | GLM Flash | `glm-5.3-flash` | Text, images | 1,000,000 tokens | Thinking enabled, low effort |
-| GLM | `glm-5.3` | Text | 1,000,000 tokens | Thinking enabled, high effort |
+| GLM | `glm-5.4` | Text, images | 1,000,000 tokens | Thinking enabled, high effort |
 
 References: [DeepSeek models](https://api-docs.deepseek.com/quick_start/pricing/),
 [GLM Flash](https://docs.z.ai/guides/vlm/glm-5.3-flash),
-[GLM](https://docs.z.ai/guides/llm/glm-5.3).
+[GLM](https://docs.z.ai/guides/llm/glm-5.4).
+
+The main Z.ai preset uses GLM 5.4. Existing GLM 5.3 profiles remain supported;
+upgrading the application does not replace saved profiles or task assignments.
 
 Use the standard metered Z.ai API, `https://api.z.ai/api/paas/v4`; a Coding Plan
 subscription does not establish entitlement to this endpoint. New DeepSeek and
@@ -41,7 +44,7 @@ connection editing remains in the legacy path before a Models draft is saved.
 
 Image checks use synthetic raster images with a random printed label and color,
 including an image-only request and a two-image request. A successful text reply
-alone does not establish vision support. Pro and full GLM reject image requests
+alone does not establish vision support. DeepSeek Pro and GLM 5.3 reject image requests
 before HTTP. JPEG, PNG, GIF and WebP are accepted within bounded size/pixel limits;
 PDFs are not image inputs and remote image URLs are not accepted by these adapters.
 

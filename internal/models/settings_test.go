@@ -17,7 +17,7 @@ func TestCatalogPresetsAreDraftsAndCapabilitySpecific(t *testing.T) {
 	for _, tc := range []struct {
 		provider, model string
 		images          bool
-	}{{"deepseek", "deepseek-flash", true}, {"deepseek", "deepseek-v4-pro", false}, {"zai", "glm-5.3-flash", true}, {"zai", "glm-5.3", false}} {
+	}{{"deepseek", "deepseek-flash", true}, {"deepseek", "deepseek-v4-pro", false}, {"zai", "glm-5.3-flash", true}, {"zai", "glm-5.3", false}, {"zai", "glm-5.4", true}} {
 		d, ok := Lookup(tc.provider, tc.model)
 		if !ok || d.Images != tc.images || d.ContextTokens != 1_000_000 {
 			t.Fatalf("invalid catalog for %s", tc.model)

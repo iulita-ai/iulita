@@ -18,6 +18,16 @@ function fixture(): ModelSettingsView {
 beforeEach(() => { vi.clearAllMocks(); vi.mocked(api.getWizardStatus).mockResolvedValue({ setup_mode: false, wizard_completed: true, encryption_enabled: true, has_llm_provider: true }); sessionStorage.clear(); admin.mockReturnValue(true); vi.mocked(modelsApi.settings).mockResolvedValue(fixture()); vi.mocked(modelsApi.catalog).mockResolvedValue([{ provider: 'deepseek', model: 'deepseek-flash', name: 'Flash', context_tokens: 1000000, max_output_tokens: 384000, images: true, tools: true, streaming: true, thinking_required: false, source_url: '', catalog_version: '' }]) })
 async function openProfile(wrapper: ReturnType<typeof mount>) { await flushPromises(); await wrapper.findComponent(NCollapseItem).find('.n-collapse-item__header-main').trigger('click'); await flushPromises() }
 describe('Models admin controls', () => {
+  it('saves GLM 5.4 as the main Z.ai preset without activating it', async () => {
+    vi.mocked(modelsApi.stage).mockResolvedValue(fixture().stage!)
+    const wrapper = mount(Models); await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === 'Add GLM 5.4')!.trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="save-stage"]').trigger('click'); await flushPromises()
+    expect(vi.mocked(modelsApi.stage).mock.calls[0]![1].profiles).toContainEqual({ id: 'glm-main', name: 'GLM 5.4', connection: 'zai', model: 'glm-5.4', max_output_tokens: 16384, thinking: 'enabled', reasoning_effort: 'high', clear_thinking: true })
+    expect(modelsApi.activate).not.toHaveBeenCalled(); expect(modelsApi.probe).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
   it('requires classifier evaluation at the saved deadline and charges only an explicit check', async () => {
     const data = fixture()
     data.settings.profiles.push({ ...data.settings.profiles[0]!, id: 'selector', name: 'Selector', max_output_tokens: 512 })

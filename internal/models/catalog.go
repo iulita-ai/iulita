@@ -3,7 +3,7 @@
 package models
 
 // CatalogVersion identifies the vendor documentation snapshot.
-const CatalogVersion = "2026-10-05"
+const CatalogVersion = "2026-12-03"
 
 // Definition describes documented model capabilities and limits.
 type Definition struct {
@@ -27,6 +27,7 @@ func Catalog() []Definition {
 		{"deepseek", "deepseek-v4-pro", "DeepSeek V4 Pro", 1_000_000, 384_000, false, true, true, false, "https://api-docs.deepseek.com/quick_start/pricing/", CatalogVersion},
 		{"zai", "glm-5.3-flash", "GLM 5.3 Flash", 1_000_000, 128_000, true, true, true, true, "https://docs.z.ai/guides/vlm/glm-5.3-flash", CatalogVersion},
 		{"zai", "glm-5.3", "GLM 5.3", 1_000_000, 128_000, false, true, true, true, "https://docs.z.ai/guides/llm/glm-5.3", CatalogVersion},
+		{"zai", "glm-5.4", "GLM 5.4", 1_000_000, 128_000, true, true, true, true, "https://docs.z.ai/guides/llm/glm-5.4", CatalogVersion},
 	}
 }
 
@@ -47,7 +48,7 @@ func CandidateProfiles() []Profile {
 		{ID: "ds-flash", Name: "DeepSeek Flash", Connection: "deepseek", Model: "deepseek-flash", MaxOutputTokens: 8192, Thinking: "disabled"},
 		{ID: "ds-pro", Name: "DeepSeek Pro", Connection: "deepseek", Model: "deepseek-v4-pro", MaxOutputTokens: 16384, Thinking: "disabled"},
 		{ID: "glm-flash", Name: "GLM Flash", Connection: "zai", Model: "glm-5.3-flash", MaxOutputTokens: 8192, Thinking: "enabled", ReasoningEffort: "low", ClearThinking: true},
-		{ID: "glm-main", Name: "GLM 5.3", Connection: "zai", Model: "glm-5.3", MaxOutputTokens: 16384, Thinking: "enabled", ReasoningEffort: "high", ClearThinking: true},
+		{ID: "glm-main", Name: "GLM 5.4", Connection: "zai", Model: "glm-5.4", MaxOutputTokens: 16384, Thinking: "enabled", ReasoningEffort: "high", ClearThinking: true},
 		{ID: "glm-selector", Name: "GLM Flash Selector", Connection: "zai", Model: "glm-5.3-flash", MaxOutputTokens: 512, Thinking: "enabled", ReasoningEffort: "low", ClearThinking: true},
 	}
 }

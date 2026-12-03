@@ -194,5 +194,7 @@ func DefaultModelPrices() map[string]ModelPrice {
 		"deepseek-reasoner": {InputPerMillion: 0.14, OutputPerMillion: 0.28, CacheHitPerMillion: 0.0028},
 		"glm-5.3-flash":     {InputPerMillion: 0.15, OutputPerMillion: 0.50, CacheHitPerMillion: 0.03},
 		"glm-5.3":           {InputPerMillion: 1.40, OutputPerMillion: 4.40, CacheHitPerMillion: 0.26},
+		// GLM 5.4 pricing verified against Z.ai documentation on 2026-12-03.
+		"glm-5.4": {InputPerMillion: 1.40, OutputPerMillion: 4.40, CacheHitPerMillion: 0.26},
 	}
 }
