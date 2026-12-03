@@ -1,10 +1,14 @@
 # Release guide
 
-This guide summarizes versions v0.38.0 through v0.58.0. Follow the linked release for its
+This guide summarizes versions v0.38.0 through v0.58.1. Follow the linked release for its
 exact changelog. A source feature is not automatically available in an older
 container or binary.
 
 
+
+## v0.58.1: Actionable timezone diagnostics
+
+[v0.58.1](https://github.com/iulita-ai/iulita/releases/tag/v0.58.1) identifies an unrecognized or unavailable `datetime` timezone as a local validation refusal and explains it without retaining the supplied value or raw error. The failure is classified under local tools, with no external dispatch or automatic retry.
 
 ## v0.58.0: Private diagnostics and bounded recovery
 
