@@ -227,7 +227,7 @@ const presets: ModelProfile[] = [
   { id: 'ds-flash', name: 'DeepSeek Flash', connection: 'deepseek', model: 'deepseek-flash', max_output_tokens: 8192, thinking: 'disabled', clear_thinking: false },
   { id: 'ds-pro', name: 'DeepSeek Pro', connection: 'deepseek', model: 'deepseek-v4-pro', max_output_tokens: 16384, thinking: 'disabled', clear_thinking: false },
   { id: 'glm-flash', name: 'GLM Flash', connection: 'zai', model: 'glm-5.3-flash', max_output_tokens: 8192, thinking: 'enabled', reasoning_effort: 'low', clear_thinking: true },
-  { id: 'glm-main', name: 'GLM 5.3', connection: 'zai', model: 'glm-5.3', max_output_tokens: 16384, thinking: 'enabled', reasoning_effort: 'high', clear_thinking: true },
+  { id: 'glm-main', name: 'GLM 5.4', connection: 'zai', model: 'glm-5.4', max_output_tokens: 16384, thinking: 'enabled', reasoning_effort: 'high', clear_thinking: true },
   { id: 'glm-selector', name: 'GLM Flash Selector', connection: 'zai', model: 'glm-5.3-flash', max_output_tokens: 512, thinking: 'enabled', reasoning_effort: 'low', clear_thinking: true },
 ]
 const availablePresets = computed(() => presets.filter(p => !draft.value.profiles.some(existing => existing.id === p.id)))

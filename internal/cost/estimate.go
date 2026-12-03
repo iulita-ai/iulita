@@ -12,7 +12,7 @@ import (
 )
 
 // PriceVersion identifies the documented rate assumptions used by estimates.
-const PriceVersion = "2026-10-05-conservative-peak-v1"
+const PriceVersion = "2026-12-03-conservative-peak-v1"
 
 // Estimate is an indicative USD amount, never a provider invoice. USD remains
 // nil when price or usage is unavailable; a known zero is a separate state.
