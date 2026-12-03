@@ -128,7 +128,17 @@ func NativeDispatch(ctx context.Context) {
 
 // NativeBlocked records a reviewed predispatch configuration/policy/validation refusal.
 func NativeBlocked(ctx context.Context, category diagnostics.Category, code string) {
-	r := diagnostics.Result{Outcome: diagnostics.OutcomeBlocked, DispatchState: diagnostics.NotDispatched, EffectKind: diagnostics.EffectNone, EffectState: diagnostics.EffectStateNone, Verification: diagnostics.VerificationNotApplicable, Cause: &diagnostics.Cause{Category: category, Code: code}}
+	nativeBlocked(ctx, diagnostics.Cause{Category: category, Code: code})
+}
+
+// NativeValidationFailure records a source-confirmed local input rejection.
+// Only reviewed closed codes are retained; input and library error text are not.
+func NativeValidationFailure(ctx context.Context, code string) {
+	nativeBlocked(ctx, diagnostics.Cause{Category: diagnostics.CategoryValidation, Code: code, RootCauseKnown: true})
+}
+
+func nativeBlocked(ctx context.Context, cause diagnostics.Cause) {
+	r := diagnostics.Result{Outcome: diagnostics.OutcomeBlocked, DispatchState: diagnostics.NotDispatched, EffectKind: diagnostics.EffectNone, EffectState: diagnostics.EffectStateNone, Verification: diagnostics.VerificationNotApplicable, Cause: &cause}
 	if state, ok := ctx.Value(nativeActionKey{}).(*nativeAction); ok && state != nil {
 		state.mu.Lock()
 		defer state.mu.Unlock()

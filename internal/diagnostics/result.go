@@ -22,7 +22,7 @@ var categories = map[Category]bool{CategoryValidation: true, CategoryConfigurati
 var causeCodes = map[string]bool{}
 
 func init() {
-	for _, code := range []string{"unknown_error", "request_failed", "access_unavailable", "invalid_request", "invalid_input", "not_configured", "unsupported_diagnostic", "dns_failed", "tcp_refused", "connect_failed", "tls_validation_failed", "host_key_mismatch", "authentication_rejected", "authentication_failed", "worker_unavailable", "handshake_failed", "confirmation_required", "confirmation_expired", "confirmation_rejected", "confirmation_cancelled", "confirmation_unavailable", "scope_missing", "model_access_denied", "insufficient_balance", "quota_exhausted", "provider_rate_limited", "credential_product_mismatch", "provider_unavailable", "provider_rejected", "storage_busy", "storage_unavailable", "storage_full", "delivery_unconfirmed", "outcome_unknown", "history_incomplete", "context_too_large", "incomplete_response", "timeout", "cancelled", "resource_not_found", "unsupported_format", "input_too_large", "output_truncated", "queue_full", "execution_unavailable", "policy_denied", "credential_unavailable", "credential_invalid", "worker_outcome_unknown", "internal_error", "native_failure"} {
+	for _, code := range []string{"unknown_error", "request_failed", "access_unavailable", "invalid_request", "invalid_input", "unknown_timezone", "not_configured", "unsupported_diagnostic", "dns_failed", "tcp_refused", "connect_failed", "tls_validation_failed", "host_key_mismatch", "authentication_rejected", "authentication_failed", "worker_unavailable", "handshake_failed", "confirmation_required", "confirmation_expired", "confirmation_rejected", "confirmation_cancelled", "confirmation_unavailable", "scope_missing", "model_access_denied", "insufficient_balance", "quota_exhausted", "provider_rate_limited", "credential_product_mismatch", "provider_unavailable", "provider_rejected", "storage_busy", "storage_unavailable", "storage_full", "delivery_unconfirmed", "outcome_unknown", "history_incomplete", "context_too_large", "incomplete_response", "timeout", "cancelled", "resource_not_found", "unsupported_format", "input_too_large", "output_truncated", "queue_full", "execution_unavailable", "policy_denied", "credential_unavailable", "credential_invalid", "worker_outcome_unknown", "internal_error", "native_failure"} {
 		causeCodes[code] = true
 	}
 }
@@ -300,13 +300,13 @@ func FamilyForTool(name string) Family {
 		return FamilyScheduler
 	case "remember", "recall", "forget", "session_search", "directives", "list_insights", "dismiss_insight", "promote_insight":
 		return FamilyStorage
-	case "weather", "datetime", "exchange_rate", "geolocation", "share_location":
+	case "weather", "exchange_rate", "geolocation", "share_location":
 		return FamilyWeather
 	case "pdf_read", "file_summarize":
 		return FamilyMedia
 	case "delegate", "orchestrate":
 		return FamilyAgent
-	case "skills", "ask_user", "set_language", "token_stats", "shell_exec", "websearch", "webfetch":
+	case "datetime", "skills", "ask_user", "set_language", "token_stats", "shell_exec", "websearch", "webfetch":
 		return FamilyLocal
 	case "diagnose", "diagnostic_plan":
 		return FamilyDiagnostic

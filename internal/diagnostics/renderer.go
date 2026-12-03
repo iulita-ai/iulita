@@ -62,6 +62,8 @@ func RenderResult(result Result, locale string) string {
 	if r.Cause != nil {
 		if ru {
 			switch r.Cause.Code {
+			case "unknown_timezone":
+				message = "Часовой пояс не распознан или недоступен. Укажите часовой пояс IANA, например UTC или Europe/Moscow."
 			case "insufficient_balance":
 				message = "Провайдер сообщил о недостаточном балансе или отсутствии подходящего пакета стандартного API. Проверьте баланс и продукт ключа в настройках подключения."
 			case "authentication_failed", "authentication_rejected":
@@ -99,6 +101,8 @@ func RenderResult(result Result, locale string) string {
 			}
 		} else {
 			switch r.Cause.Code {
+			case "unknown_timezone":
+				message = "The time zone is unrecognized or unavailable. Use an IANA time zone such as UTC or Europe/Moscow."
 			case "insufficient_balance":
 				message = "The provider reported insufficient standard API balance or a missing resource package. Check the balance and API key product in connection settings."
 			case "authentication_failed", "authentication_rejected":
