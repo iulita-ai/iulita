@@ -1,10 +1,14 @@
 # Release guide
 
-This guide summarizes versions v0.38.0 through v0.58.1. Follow the linked release for its
+This guide summarizes versions v0.38.0 through v0.58.2. Follow the linked release for its
 exact changelog. A source feature is not automatically available in an older
 container or binary.
 
 
+
+## v0.58.2: Retain diagnostics during SQLite contention
+
+[v0.58.2](https://github.com/iulita-ai/iulita/releases/tag/v0.58.2) retains encrypted diagnostic events during temporary SQLite writer contention. A bounded background queue retries only projection writes, isolates conversation scopes and reduces batch size when the existing write deadline is reached. Tool execution and recovery actions are not replayed. Queue item/byte limits, per-attempt deadlines and current authority checks remain enforced; finite failure and retry counters explain journal degradation.
 
 ## v0.58.1: Actionable timezone diagnostics
 
