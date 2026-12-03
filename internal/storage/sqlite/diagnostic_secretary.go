@@ -19,7 +19,7 @@ func diagnosticSecretaryEpoch(ctx context.Context, db bun.IDB, scope diagnostics
 	}
 	exists, err := tableExists(ctx, db, "telegram_business_connections")
 	if err != nil {
-		return 0, diagnostics.ErrUnavailable
+		return 0, diagnosticStorageError(ctx, err)
 	}
 	if !exists {
 		return 0, diagnostics.ErrStaleScope
@@ -38,7 +38,7 @@ func diagnosticSecretaryEpoch(ctx context.Context, db bun.IDB, scope diagnostics
  json_extract(metadata,'$.connection.quarantined') AS quarantined
  FROM telegram_business_connections WHERE owner_id=? AND json_valid(metadata) AND json_extract(metadata,'$.connection.diagnostic_id')=? LIMIT 2`, scope.OwnerID, scope.ResourceID).Scan(ctx, &rows)
 	if err != nil {
-		return 0, diagnostics.ErrUnavailable
+		return 0, diagnosticStorageError(ctx, err)
 	}
 	if len(rows) != 1 || rows[0].Quarantined || rows[0].Generation == 0 {
 		return 0, diagnostics.ErrStaleScope
@@ -49,7 +49,7 @@ func diagnosticSecretaryEpoch(ctx context.Context, db bun.IDB, scope diagnostics
 		if errors.Is(err, business.ErrDenied) || errors.Is(err, sql.ErrNoRows) {
 			return 0, diagnostics.ErrStaleScope
 		}
-		return 0, diagnostics.ErrUnavailable
+		return 0, diagnosticStorageError(ctx, err)
 	}
 	if currentEpoch != row.OwnerSecurityEpoch {
 		return 0, diagnostics.ErrStaleScope
@@ -67,7 +67,7 @@ func diagnosticSecretaryEpoch(ctx context.Context, db bun.IDB, scope diagnostics
 		return 0, diagnostics.ErrStaleScope
 	}
 	if err != nil {
-		return 0, diagnostics.ErrUnavailable
+		return 0, diagnosticStorageError(ctx, err)
 	}
 	return generation, nil
 }

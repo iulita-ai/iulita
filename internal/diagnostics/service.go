@@ -35,25 +35,36 @@ func DefaultOptions() Options {
 
 // Stats contains finite process counters without owner, route or operation identifiers.
 type Stats struct {
-	LastFlushUnixNano   int64               `json:"last_flush_unix_nano"`
-	WriteLatencyCount   uint64              `json:"write_latency_count"`
-	WriteLatencyNanos   uint64              `json:"write_latency_nanos"`
-	Outcomes            []OutcomeCount      `json:"outcomes,omitempty"`
-	CheckOutcomes       []CheckOutcomeCount `json:"check_outcomes,omitempty"`
-	Aggregates          []AggregateCount    `json:"aggregates,omitempty"`
-	MaintenanceFailures uint64              `json:"maintenance_failures"`
-	MaintenanceDegraded bool                `json:"maintenance_degraded"`
-	LastCleanupUnix     int64               `json:"last_cleanup_unix"`
-	Queued              int                 `json:"queued"`
-	QueueBytes          int64               `json:"queue_bytes"`
-	Dropped             uint64              `json:"dropped"`
-	Persisted           uint64              `json:"persisted"`
-	WriteFailures       uint64              `json:"write_failures"`
-	Invalid             uint64              `json:"invalid"`
+	WriteFailureKinds        []WriteFailureCount `json:"write_failure_kinds,omitempty"`
+	ProjectionRetryAttempts  uint64              `json:"projection_retry_attempts"`
+	ProjectionRetryExhausted uint64              `json:"projection_retry_exhausted"`
+	ProjectionRetryExpired   uint64              `json:"projection_retry_expired"`
+	ProjectionAdaptiveSplits uint64              `json:"projection_adaptive_splits"`
+	LastFlushUnixNano        int64               `json:"last_flush_unix_nano"`
+	WriteLatencyCount        uint64              `json:"write_latency_count"`
+	WriteLatencyNanos        uint64              `json:"write_latency_nanos"`
+	Outcomes                 []OutcomeCount      `json:"outcomes,omitempty"`
+	CheckOutcomes            []CheckOutcomeCount `json:"check_outcomes,omitempty"`
+	Aggregates               []AggregateCount    `json:"aggregates,omitempty"`
+	MaintenanceFailures      uint64              `json:"maintenance_failures"`
+	MaintenanceDegraded      bool                `json:"maintenance_degraded"`
+	LastCleanupUnix          int64               `json:"last_cleanup_unix"`
+	Queued                   int                 `json:"queued"`
+	QueueBytes               int64               `json:"queue_bytes"`
+	Dropped                  uint64              `json:"dropped"`
+	Persisted                uint64              `json:"persisted"`
+	WriteFailures            uint64              `json:"write_failures"`
+	Invalid                  uint64              `json:"invalid"`
 }
 
 // Service maintains a bounded encrypted projection without owning native execution authority.
 type Service struct {
+	writeFailureKinds   map[ProjectionFailureKind]uint64
+	retryAttempts       atomic.Uint64
+	retryExhausted      atomic.Uint64
+	retryExpired        atomic.Uint64
+	adaptiveSplits      atomic.Uint64
+	queued              atomic.Int64
 	lastFlushUnixNano   atomic.Int64
 	writeLatencyCount   atomic.Uint64
 	writeLatencyNanos   atomic.Uint64
@@ -67,7 +78,7 @@ type Service struct {
 	repo                Repository
 	cipher              Cipher
 	options             Options
-	queue               chan StoredRecord
+	queue               chan queuedProjection
 	bytes               atomic.Int64
 	dropped             atomic.Uint64
 	persisted           atomic.Uint64
@@ -122,7 +133,7 @@ func NewService(repo Repository, cipher Cipher, options Options) (*Service, erro
 			return nil, ErrUnavailable
 		}
 	}
-	return &Service{repo: repo, cipher: cipher, options: options, queue: make(chan StoredRecord, options.QueueCapacity), stop: make(chan struct{}), done: make(chan struct{}), maintenanceDone: make(chan struct{}), processID: uuid.NewString()}, nil
+	return &Service{repo: repo, cipher: cipher, options: options, queue: make(chan queuedProjection, options.QueueCapacity), stop: make(chan struct{}), done: make(chan struct{}), maintenanceDone: make(chan struct{}), processID: uuid.NewString()}, nil
 }
 
 func (s *Service) now() time.Time {
@@ -147,7 +158,7 @@ func (s *Service) Stats() Stats {
 		return Stats{}
 	}
 	outcomes, checks := s.metricSnapshot()
-	return Stats{Queued: len(s.queue), QueueBytes: s.bytes.Load(), Dropped: s.dropped.Load(), Persisted: s.persisted.Load(), WriteFailures: s.writeFailures.Load(), Invalid: s.invalid.Load(), MaintenanceFailures: s.maintenanceFailures.Load(), MaintenanceDegraded: s.maintenanceDegraded.Load(), LastCleanupUnix: s.lastCleanupUnix.Load(), Aggregates: s.aggregateSnapshot(), LastFlushUnixNano: s.lastFlushUnixNano.Load(), WriteLatencyCount: s.writeLatencyCount.Load(), WriteLatencyNanos: s.writeLatencyNanos.Load(), Outcomes: outcomes, CheckOutcomes: checks}
+	return Stats{WriteFailureKinds: s.writeFailureSnapshot(), ProjectionRetryAttempts: s.retryAttempts.Load(), ProjectionRetryExhausted: s.retryExhausted.Load(), ProjectionRetryExpired: s.retryExpired.Load(), ProjectionAdaptiveSplits: s.adaptiveSplits.Load(), Queued: int(s.queued.Load()), QueueBytes: s.bytes.Load(), Dropped: s.dropped.Load(), Persisted: s.persisted.Load(), WriteFailures: s.writeFailures.Load(), Invalid: s.invalid.Load(), MaintenanceFailures: s.maintenanceFailures.Load(), MaintenanceDegraded: s.maintenanceDegraded.Load(), LastCleanupUnix: s.lastCleanupUnix.Load(), Aggregates: s.aggregateSnapshot(), LastFlushUnixNano: s.lastFlushUnixNano.Load(), WriteLatencyCount: s.writeLatencyCount.Load(), WriteLatencyNanos: s.writeLatencyNanos.Load(), Outcomes: outcomes, CheckOutcomes: checks}
 }
 
 // Start creates at most two bounded workers. It must be called at bootstrap;
@@ -245,7 +256,7 @@ func (s *Service) Observe(ctx context.Context, observation Observation) bool {
 	}
 	encrypted, err := s.cipher.Encrypt(string(data))
 	if err != nil {
-		s.writeFailures.Add(1)
+		s.recordWriteFailure(ErrUnavailable)
 		s.dropped.Add(1)
 		return false
 	}
@@ -258,8 +269,19 @@ func (s *Service) Observe(ctx context.Context, observation Observation) bool {
 		return false
 	}
 	for {
+		old := s.queued.Load()
+		if old >= int64(s.options.QueueCapacity) {
+			s.dropped.Add(1)
+			return false
+		}
+		if s.queued.CompareAndSwap(old, old+1) {
+			break
+		}
+	}
+	for {
 		old := s.bytes.Load()
 		if old+record.ReservedBytes > s.options.QueueBytes {
+			s.queued.Add(-1)
 			s.dropped.Add(1)
 			return false
 		}
@@ -268,80 +290,13 @@ func (s *Service) Observe(ctx context.Context, observation Observation) bool {
 		}
 	}
 	select {
-	case s.queue <- record:
+	case s.queue <- queuedProjection{record: record, enqueued: time.Now(), ready: time.Now().Add(s.options.FlushInterval)}:
 		return true
 	default:
 		s.bytes.Add(-record.ReservedBytes)
+		s.queued.Add(-1)
 		s.dropped.Add(1)
 		return false
-	}
-}
-
-func (s *Service) run(ctx context.Context) {
-	defer close(s.done)
-	ticker := time.NewTicker(s.options.FlushInterval)
-	defer ticker.Stop()
-	batch := make([]StoredRecord, 0, s.options.BatchSize)
-	flush := func() {
-		if len(batch) == 0 {
-			return
-		}
-		s.flush(batch)
-		batch = batch[:0]
-	}
-	for {
-		select {
-		case record := <-s.queue:
-			batch = append(batch, record)
-			if len(batch) == s.options.BatchSize {
-				flush()
-			}
-		case <-ticker.C:
-			flush()
-		case <-ctx.Done():
-			flush()
-			s.dropRemaining()
-			return
-		case <-s.stop:
-			flush()
-			s.dropRemaining()
-			return
-		}
-	}
-}
-
-func (s *Service) flush(batch []StoredRecord) {
-	ctx, cancel := context.WithTimeout(context.Background(), s.options.WriteTimeout)
-	defer cancel()
-	started := time.Now()
-	err := s.repo.SaveBatch(ctx, batch)
-	elapsedNanos := time.Since(started).Nanoseconds()
-	if elapsedNanos > 0 {
-		s.writeLatencyNanos.Add(uint64(elapsedNanos))
-	}
-	s.writeLatencyCount.Add(1)
-	for i := range batch {
-		r := &batch[i]
-		s.bytes.Add(-r.ReservedBytes)
-	}
-	if err != nil {
-		s.writeFailures.Add(1)
-		s.dropped.Add(uint64(len(batch)))
-		return
-	}
-	s.lastFlushUnixNano.Store(s.now().UnixNano())
-	s.persisted.Add(uint64(len(batch)))
-}
-
-func (s *Service) dropRemaining() {
-	for {
-		select {
-		case record := <-s.queue:
-			s.bytes.Add(-record.ReservedBytes)
-			s.dropped.Add(1)
-		default:
-			return
-		}
 	}
 }
 

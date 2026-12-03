@@ -62,6 +62,36 @@ func RenderResult(result Result, locale string) string {
 	if r.Cause != nil {
 		if ru {
 			switch r.Cause.Code {
+			case "ssh_request_invalid":
+				message = "Запрос SSH отклонён: неверные параметры команды или времени ожидания."
+			case "ssh_route_unavailable":
+				message = "Указанный маршрут SSH недоступен. Вызовите remote_status в текущем запросе и используйте точный id из ответа, а не название маршрута."
+			case "ssh_grant_denied":
+				message = "Для этого запроса SSH нет действующего разрешения на текущую версию маршрута и вызывающий инструмент."
+			case "ssh_model_output_denied":
+				message = "Анализ вывода SSH моделью не разрешён для этого запроса или контекста."
+			case "ssh_access_unavailable":
+				message = "Текущий пользователь или вызывающий контекст не допущен к операции SSH."
+			case "ssh_service_unavailable":
+				message = "Локальная служба SSH отключена или недоступна."
+			case "ssh_executor_unavailable":
+				message = "Для операции SSH недоступен настроенный исполнитель."
+			case "ssh_identity_unavailable":
+				message = "Локальная учётная запись или конфигурация узла маршрута SSH недоступна, отключена либо просрочена."
+			case "ssh_credential_unavailable":
+				message = "Не удалось получить локальные учётные данные для отклонённого шага SSH."
+			case "ssh_vault_unavailable":
+				message = "Локальное зашифрованное хранилище SSH недоступно."
+			case "ssh_intent_storage_unavailable":
+				message = "Не удалось сохранить локальное намерение отклонённого шага SSH; этот шаг остановлен до обращения к исполнителю."
+			case "ssh_concurrency_limit":
+				message = "Достигнут локальный лимит одновременно выполняемых операций SSH."
+			case "ssh_execution_quota":
+				message = "Достигнут локальный лимит записей выполнения SSH."
+			case "ssh_plan_changed":
+				message = "Запрос SSH изменился после подготовки подтверждения. Требуется новое точное подтверждение."
+			case "confirmation_unavailable":
+				message = "Для этой операции недоступно действующее подтверждение владельца."
 			case "unknown_timezone":
 				message = "Часовой пояс не распознан или недоступен. Укажите часовой пояс IANA, например UTC или Europe/Moscow."
 			case "insufficient_balance":
@@ -101,6 +131,36 @@ func RenderResult(result Result, locale string) string {
 			}
 		} else {
 			switch r.Cause.Code {
+			case "ssh_request_invalid":
+				message = "The SSH request was rejected because command or timeout parameters are invalid."
+			case "ssh_route_unavailable":
+				message = "The requested SSH route is unavailable. Call remote_status in the current request and use the exact returned id, never a route label."
+			case "ssh_grant_denied":
+				message = "This SSH request has no current grant for the route revision and calling tool."
+			case "ssh_model_output_denied":
+				message = "Model analysis of SSH output is not permitted for this request or context."
+			case "ssh_access_unavailable":
+				message = "The current user or calling context is not admitted to this SSH operation."
+			case "ssh_service_unavailable":
+				message = "The local SSH service is disabled or unavailable."
+			case "ssh_executor_unavailable":
+				message = "The configured SSH executor is unavailable for this operation."
+			case "ssh_identity_unavailable":
+				message = "A local SSH identity or route endpoint configuration is unavailable, disabled or expired."
+			case "ssh_credential_unavailable":
+				message = "Local credentials for the rejected SSH step could not be obtained."
+			case "ssh_vault_unavailable":
+				message = "The local encrypted SSH vault is unavailable."
+			case "ssh_intent_storage_unavailable":
+				message = "The rejected SSH step could not store its local execution intent; this step stopped before calling the executor."
+			case "ssh_concurrency_limit":
+				message = "The local concurrent SSH operation limit has been reached."
+			case "ssh_execution_quota":
+				message = "The local SSH execution record limit has been reached."
+			case "ssh_plan_changed":
+				message = "The SSH request changed after confirmation was prepared. A new exact confirmation is required."
+			case "confirmation_unavailable":
+				message = "A current owner confirmation is unavailable for this operation."
 			case "unknown_timezone":
 				message = "The time zone is unrecognized or unavailable. Use an IANA time zone such as UTC or Europe/Moscow."
 			case "insufficient_balance":

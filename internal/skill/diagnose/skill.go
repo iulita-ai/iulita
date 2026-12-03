@@ -152,14 +152,7 @@ func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (text string, 
 		}
 		return fmt.Sprintf("%s\n%s", observation.AttemptID, diagnostics.RenderObservation(observation, locale)), nil
 	case "recent":
-		page, readErr := s.service.List(ctx, scope, diagnostics.Query{Limit: in.Limit}, in.Cursor)
-		if readErr != nil {
-			return "", readErr
-		}
-		for i := range page.Items {
-			page.Items[i].Result = diagnostics.OwnerProjection(page.Items[i].Result)
-		}
-		return encode(ctx, s.service, scope, page)
+		return s.recent(ctx, scope, in, locale)
 	case "capabilities":
 		caps := diagnosticruntime.Capabilities{Checks: []diagnosticruntime.Capability{}}
 		if s.runtime != nil {

@@ -715,14 +715,14 @@ func (s *Service) SetPrincipalChecker(check func(context.Context, string) bool) 
 }
 func (s *Service) plan(sc Scope, req ExecuteRequest) (Approval, error) {
 	if req.ModelOutput && !ordinaryModelExec(req) {
-		return Approval{}, ErrDenied
+		return Approval{}, rejectPlan(AdmissionModelOutputDenied)
 	}
 	if s.principalChecker != nil {
 		checkctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		allowed := s.principalChecker(checkctx, sc.OwnerID) && checkctx.Err() == nil
 		cancel()
 		if !allowed {
-			return Approval{}, ErrDenied
+			return Approval{}, rejectPlan(AdmissionAccessUnavailable)
 		}
 	}
 
@@ -730,14 +730,31 @@ func (s *Service) plan(sc Scope, req ExecuteRequest) (Approval, error) {
 		req.Capability = "exec"
 	}
 	r, ok := s.data.Routes[req.RouteID]
-	if !validScope(sc) || (!s.data.Enabled && !recoveryOperation(req)) || s.broken || !ok || (!r.Enabled && !recoveryOperation(req)) || r.OwnerID != sc.OwnerID || s.transport == nil || s.vault == nil || !s.vault.EncryptionEnabled() {
-		return Approval{}, ErrDenied
+	if !validScope(sc) {
+		return Approval{}, rejectPlan(AdmissionAccessUnavailable)
+	}
+	if (!s.data.Enabled && !recoveryOperation(req)) || s.broken {
+		return Approval{}, rejectPlan(AdmissionServiceUnavailable)
+	}
+	if !ok || (!r.Enabled && !recoveryOperation(req)) || r.OwnerID != sc.OwnerID {
+		return Approval{}, rejectPlan(AdmissionRouteUnavailable)
+	}
+	if s.transport == nil {
+		return Approval{}, rejectPlan(AdmissionExecutorUnavailable)
+	}
+	if s.vault == nil || !s.vault.EncryptionEnabled() {
+		return Approval{}, rejectPlan(AdmissionVaultUnavailable)
 	}
 	granted := false
+	modelOutputDenied := false
 	var matched Grant
 	//nolint:gocritic // Select an immutable grant snapshot for the consent hash.
 	for _, g := range s.data.Grants {
-		if g.ActiveAt(time.Now()) && g.OwnerID == sc.OwnerID && g.CallerID == sc.CallerID && g.RouteID == r.ID && g.RouteRevision == r.Revision && g.Capability == req.Capability && grantMatches(g, req, s.data.Runbooks) && (!req.ModelOutput || g.AllowModelOutput) {
+		if g.ActiveAt(time.Now()) && g.OwnerID == sc.OwnerID && g.CallerID == sc.CallerID && g.RouteID == r.ID && g.RouteRevision == r.Revision && g.Capability == req.Capability && grantMatches(g, req, s.data.Runbooks) {
+			if req.ModelOutput && !g.AllowModelOutput {
+				modelOutputDenied = true
+				continue
+			}
 			granted = true
 			if matched.ID == "" || g.ID < matched.ID {
 				matched = g
@@ -745,16 +762,19 @@ func (s *Service) plan(sc Scope, req ExecuteRequest) (Approval, error) {
 		}
 	}
 	if !granted {
-		return Approval{}, ErrDenied
+		if modelOutputDenied {
+			return Approval{}, rejectPlan(AdmissionModelOutputDenied)
+		}
+		return Approval{}, rejectPlan(AdmissionGrantDenied)
 	}
 	if req.Background != nil && req.Operation != "background_install" {
 		job, exists := s.data.Jobs[req.Background.JobID]
 		if req.Operation == "background_start" {
 			if exists {
-				return Approval{}, ErrDenied
+				return Approval{}, rejectPlan(AdmissionAccessUnavailable)
 			}
 		} else if !exists || job.OwnerID != sc.OwnerID || job.RouteID != req.RouteID || job.Root != req.Background.Root {
-			return Approval{}, ErrDenied
+			return Approval{}, rejectPlan(AdmissionAccessUnavailable)
 		}
 	}
 	a := Approval{ModelOutput: req.ModelOutput, GrantID: matched.ID, Command: req.Command, Route: r, AuthorizationExpiresAt: matched.ExpiresAt}
@@ -762,7 +782,7 @@ func (s *Service) plan(sc Scope, req ExecuteRequest) (Approval, error) {
 		v, ok := s.data.Servers[h.ServerID]
 		i, iok := s.data.Identities[h.IdentityID]
 		if !ok || !iok || (!v.Enabled && !recoveryOperation(req)) || !i.Enabled || v.OwnerID != sc.OwnerID || i.OwnerID != sc.OwnerID || (!i.ExpiresAt.IsZero() && !i.ExpiresAt.After(time.Now())) {
-			return a, ErrDenied
+			return a, rejectPlan(AdmissionIdentityUnavailable)
 		}
 		a.Servers = append(a.Servers, v)
 		a.Identities = append(a.Identities, i)
@@ -771,7 +791,7 @@ func (s *Service) plan(sc Scope, req ExecuteRequest) (Approval, error) {
 		}
 		vhash, ve := s.vault.PrivateVersion(context.Background(), sc.OwnerID, i.CredentialRef, "ssh_identity")
 		if ve != nil {
-			return a, ErrDenied
+			return a, rejectPlan(AdmissionAuthMaterialUnavailable)
 		}
 		a.CredentialVersions = append(a.CredentialVersions, vhash)
 	}
@@ -783,7 +803,7 @@ func (s *Service) plan(sc Scope, req ExecuteRequest) (Approval, error) {
 		PolicyRevision uint64
 	}{sc, canonicalRequest(req), a, matched, s.data.PolicyRevision})
 	if marshalErr != nil {
-		return Approval{}, marshalErr
+		return Approval{}, rejectPlan(AdmissionRequestInvalid)
 	}
 	h := sha256.Sum256(b)
 	a.PlanHash = hex.EncodeToString(h[:])
@@ -793,7 +813,7 @@ func (s *Service) plan(sc Scope, req ExecuteRequest) (Approval, error) {
 // Execute authorizes and confirms an arbitrary SSH command.
 func (s *Service) Execute(ctx context.Context, sc Scope, req ExecuteRequest, confirm ConfirmFunc) (Execution, error) {
 	if (req.Capability != "" && req.Capability != "exec") || req.Operation != "" || req.File != nil || req.Background != nil || req.Terminal != nil || req.RunbookID != "" || req.RunbookRevision != 0 {
-		return Execution{}, ErrDenied
+		return Execution{}, RejectAdmission(AdmissionRequestInvalid)
 	}
 	return s.execute(ctx, sc, req, confirm)
 }
@@ -804,30 +824,30 @@ func (s *Service) executeWithTransport(ctx context.Context, sc Scope, req Execut
 	// Freeze caller-owned pointers before any approval wait.
 	frozen, freezeErr := json.Marshal(req)
 	if freezeErr != nil {
-		return Execution{}, ErrDenied
+		return Execution{}, RejectAdmission(AdmissionRequestInvalid)
 	}
 	if json.Unmarshal(frozen, &req) != nil {
-		return Execution{}, ErrDenied
+		return Execution{}, RejectAdmission(AdmissionRequestInvalid)
 	}
 	maxTimeout := 300
 	if override != nil && req.Operation == "terminal" {
 		maxTimeout = 3600
 	}
 	if req.Command == "" || len(req.Command) > 64*1024 || strings.ContainsRune(req.Command, 0) || req.TimeoutSeconds < 0 || req.TimeoutSeconds > maxTimeout {
-		return Execution{}, fmt.Errorf("invalid command or timeout")
+		return Execution{}, RejectAdmission(AdmissionRequestInvalid)
 	}
 	if req.TimeoutSeconds == 0 {
 		req.TimeoutSeconds = 60
 	}
 	if confirm == nil {
-		return Execution{}, ErrDenied
+		return Execution{}, RejectAdmission(AdmissionConfirmationUnavailable)
 	}
 	s.mu.Lock()
 	if req.ApprovalID != "" {
 		pa, ok := s.data.Approvals[req.ApprovalID]
 		if !ok || pa.OwnerID != sc.OwnerID || pa.CallerID != sc.CallerID || pa.PlanHash != req.ExpectedPlanHash {
 			s.mu.Unlock()
-			return Execution{}, ErrDenied
+			return Execution{}, RejectAdmission(AdmissionConfirmationUnavailable)
 		}
 		if pa.ExecutionID != "" {
 			prior := s.data.Executions[pa.ExecutionID]
@@ -836,17 +856,17 @@ func (s *Service) executeWithTransport(ctx context.Context, sc Scope, req Execut
 		}
 		if !pa.ExpiresAt.After(time.Now()) {
 			s.mu.Unlock()
-			return Execution{}, ErrDenied
+			return Execution{}, RejectAdmission(AdmissionConfirmationExpired)
 		}
 	}
 	a, e := s.plan(sc, req)
 	if e != nil {
 		s.mu.Unlock()
-		return Execution{}, e
+		return Execution{}, rejectBeforeTransport(e)
 	}
 	if req.ExpectedPlanHash != "" && req.ExpectedPlanHash != a.PlanHash {
 		s.mu.Unlock()
-		return Execution{}, ErrDenied
+		return Execution{}, RejectAdmission(AdmissionPlanChanged)
 	}
 	count := 0
 	//nolint:gocritic // Map values are copied deliberately for immutable snapshots and reconciliation.
@@ -867,7 +887,7 @@ func (s *Service) executeWithTransport(ctx context.Context, sc Scope, req Execut
 		}
 		if oldest == "" {
 			s.mu.Unlock()
-			return Execution{}, fmt.Errorf("execution retention quota exceeded")
+			return Execution{}, RejectAdmission(AdmissionExecutionQuota)
 		}
 		delete(s.data.Executions, oldest)
 		count--
@@ -881,7 +901,7 @@ func (s *Service) executeWithTransport(ctx context.Context, sc Scope, req Execut
 	}
 	if (n >= 2 && !recoveryOperation(req)) || n >= 4 {
 		s.mu.Unlock()
-		return Execution{}, fmt.Errorf("concurrency limit")
+		return Execution{}, RejectAdmission(AdmissionConcurrencyLimit)
 	}
 	x := Execution{ModelOutput: req.ModelOutput, GrantID: a.GrantID, RouteRevision: a.Route.Revision, Operation: req.Operation, ID: newID(), OwnerID: sc.OwnerID, CallerID: sc.CallerID, RouteID: req.RouteID, PlanHash: a.PlanHash, State: "awaiting_approval", CreatedAt: time.Now()}
 	var modelRequestCiphertext string
@@ -889,23 +909,23 @@ func (s *Service) executeWithTransport(ctx context.Context, sc Scope, req Execut
 		privateRequest, me := json.Marshal(canonicalRequest(req))
 		if me != nil {
 			s.mu.Unlock()
-			return Execution{}, ErrDenied
+			return Execution{}, RejectAdmission(AdmissionRequestInvalid)
 		}
 		modelRequestCiphertext, me = s.vault.SealPrivate(string(privateRequest))
 		if me != nil {
 			s.mu.Unlock()
-			return Execution{}, ErrDenied
+			return Execution{}, RejectAdmission(AdmissionVaultUnavailable)
 		}
 	}
 	intentBytes, marshalErr := json.Marshal(Artifact{Command: req.Command})
 	if marshalErr != nil {
 		s.mu.Unlock()
-		return Execution{}, marshalErr
+		return Execution{}, RejectAdmission(AdmissionRequestInvalid)
 	}
 	intentCipher, ie := s.vault.SealPrivate(string(intentBytes))
 	if ie != nil {
 		s.mu.Unlock()
-		return Execution{}, fmt.Errorf("cannot persist private command intent")
+		return Execution{}, RejectAdmission(AdmissionVaultUnavailable)
 	}
 	x.ArtifactID = newID()
 	s.data.Artifacts[x.ArtifactID] = sealedArtifact{ModelRequestCiphertext: modelRequestCiphertext, OwnerID: sc.OwnerID, Ciphertext: intentCipher, ExpiresAt: time.Now().Add(24 * time.Hour)}
@@ -948,7 +968,7 @@ func (s *Service) executeWithTransport(ctx context.Context, sc Scope, req Execut
 	s.mu.Unlock()
 	if e != nil {
 		cancel()
-		return Execution{}, e
+		return Execution{}, RejectAdmission(AdmissionIntentStorageUnavailable)
 	}
 	defer func() { cancel(); s.mu.Lock(); delete(s.active, x.ID); s.mu.Unlock() }()
 	safeApproval := cloneApproval(a)

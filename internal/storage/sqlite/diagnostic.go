@@ -67,7 +67,7 @@ func diagnosticEpoch(ctx context.Context, db bun.IDB, scope diagnostics.Scope) (
 	}
 	var n int
 	if err := db.NewRaw(`SELECT COUNT(*) FROM users WHERE id=? AND disabled=FALSE AND NOT EXISTS(SELECT 1 FROM diagnostic_owner_tombstones WHERE owner_id=?)`, scope.OwnerID, scope.OwnerID).Scan(ctx, &n); err != nil {
-		return 0, diagnostics.ErrUnavailable
+		return 0, diagnosticStorageError(ctx, err)
 	}
 	if n != 1 {
 		return 0, diagnostics.ErrStaleScope
@@ -81,7 +81,7 @@ func diagnosticEpoch(ctx context.Context, db bun.IDB, scope diagnostics.Scope) (
 		}
 		exists, err := tableExists(ctx, db, "mobile_conversations")
 		if err != nil {
-			return 0, diagnostics.ErrUnavailable
+			return 0, diagnosticStorageError(ctx, err)
 		}
 		if !exists {
 			return 0, diagnostics.ErrStaleScope
@@ -91,7 +91,7 @@ func diagnosticEpoch(ctx context.Context, db bun.IDB, scope diagnostics.Scope) (
 			if errors.Is(err, sql.ErrNoRows) {
 				return 0, diagnostics.ErrStaleScope
 			}
-			return 0, diagnostics.ErrUnavailable
+			return 0, diagnosticStorageError(ctx, err)
 		}
 		return generation, nil
 	}
@@ -102,7 +102,7 @@ func diagnosticEpoch(ctx context.Context, db bun.IDB, scope diagnostics.Scope) (
 		if errors.Is(err, domain.ErrConversationDeleted) {
 			return 0, diagnostics.ErrStaleScope
 		}
-		return 0, diagnostics.ErrUnavailable
+		return 0, diagnosticStorageError(ctx, err)
 	}
 	owned := false
 	if strings.HasPrefix(scope.ConversationID, "web:") {
@@ -120,11 +120,11 @@ func diagnosticEpoch(ctx context.Context, db bun.IDB, scope diagnostics.Scope) (
 			owned = route.OwnerID == scope.OwnerID && route.Private == scope.Private
 		case errors.Is(err, sql.ErrNoRows):
 			if err = db.NewRaw(`SELECT EXISTS(SELECT 1 FROM user_channels WHERE user_id=? AND channel_id=? AND enabled=TRUE) OR EXISTS(SELECT 1 FROM chat_messages WHERE user_id=? AND chat_id=?)`, scope.OwnerID, scope.ConversationID, scope.OwnerID, scope.ConversationID).Scan(ctx, &n); err != nil {
-				return 0, diagnostics.ErrUnavailable
+				return 0, diagnosticStorageError(ctx, err)
 			}
 			owned = n != 0
 		default:
-			return 0, diagnostics.ErrUnavailable
+			return 0, diagnosticStorageError(ctx, err)
 		}
 	}
 	if !owned {
@@ -136,7 +136,7 @@ func diagnosticEpoch(ctx context.Context, db bun.IDB, scope diagnostics.Scope) (
 		return 1, nil
 	}
 	if err != nil || epoch == 0 {
-		return 0, diagnostics.ErrUnavailable
+		return 0, diagnosticStorageError(ctx, err)
 	}
 	return epoch, nil
 }
@@ -157,15 +157,18 @@ func (s *Store) DiagnosticScopeEpoch(ctx context.Context, owner, conversation st
 // All work has a 50ms budget and cleanup an independent 50ms ceiling. Tests
 // exercise the shipping driver with a separate process holding the write lock.
 func (s *Store) diagnosticWrite(parent context.Context, fn func(context.Context, bun.IDB) error) (err error) {
-	if s.diagnosticDB == nil || !s.writeReservations.TryAcquire(1) {
+	if s.diagnosticDB == nil {
 		return diagnostics.ErrUnavailable
+	}
+	if !s.writeReservations.TryAcquire(1) {
+		return diagnostics.NewProjectionWriteError(diagnostics.ProjectionWriterBusy)
 	}
 	defer s.writeReservations.Release(1)
 	ctx, cancel := context.WithTimeout(parent, 50*time.Millisecond)
 	defer cancel()
 	conn, err := s.diagnosticDB.Conn(ctx)
 	if err != nil {
-		return diagnostics.ErrUnavailable
+		return diagnosticStorageError(ctx, err)
 	}
 	attempted, committed := false, false
 	defer func() {
@@ -186,13 +189,13 @@ func (s *Store) diagnosticWrite(parent context.Context, fn func(context.Context,
 	}()
 	attempted = true
 	if _, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
-		return diagnostics.ErrUnavailable
+		return diagnosticStorageError(ctx, err)
 	}
 	if callbackErr := fn(ctx, conn); callbackErr != nil {
-		return callbackErr
+		return diagnosticStorageError(ctx, callbackErr)
 	}
 	if _, err = conn.ExecContext(ctx, "COMMIT"); err != nil {
-		return diagnostics.ErrUnavailable
+		return diagnosticStorageError(ctx, err)
 	}
 	committed = true
 	return nil
@@ -260,7 +263,7 @@ func (r *diagnosticRepository) SaveBatch(ctx context.Context, records []diagnost
 			err := db.NewRaw(`SELECT scope_key,sequence,started_at,terminal_at,reserved_bytes FROM diagnostic_operations WHERE attempt_id=?`, record.AttemptID).Scan(ctx, &old)
 			isNew := errors.Is(err, sql.ErrNoRows)
 			if err != nil && !isNew {
-				return diagnostics.ErrUnavailable
+				return diagnosticStorageError(ctx, err)
 			}
 			if !isNew {
 				if old.ScopeKey != key || old.StartedAt != record.StartedAt.UnixNano() {
@@ -289,7 +292,7 @@ func (r *diagnosticRepository) SaveBatch(ctx context.Context, records []diagnost
 						usage = new(quotaUsage)
 						err = db.NewRaw(`SELECT row_count,bytes FROM diagnostic_usage WHERE scope_id=?`, quota.id).Scan(ctx, usage)
 						if err != nil && !errors.Is(err, sql.ErrNoRows) {
-							return diagnostics.ErrUnavailable
+							return diagnosticStorageError(ctx, err)
 						}
 						usageCache[quota.id] = usage
 					}
@@ -325,7 +328,7 @@ func (r *diagnosticRepository) SaveBatch(ctx context.Context, records []diagnost
 			}
 			_, err = db.ExecContext(ctx, `INSERT INTO diagnostic_operations(attempt_id,owner_id,conversation_id,scope_key,generation,root_id,operation_id,parent_attempt_id,sequence,started_at,observed_at,expires_at,terminal_at,ciphertext,reserved_bytes) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(attempt_id) DO UPDATE SET sequence=excluded.sequence,observed_at=excluded.observed_at,terminal_at=excluded.terminal_at,ciphertext=excluded.ciphertext,reserved_bytes=excluded.reserved_bytes`, record.AttemptID, record.Scope.OwnerID, record.Scope.ConversationID, key, record.Scope.Generation, record.RootID, record.OperationID, record.ParentAttemptID, record.Sequence, record.StartedAt.UnixNano(), record.ObservedAt.UnixNano(), record.ExpiresAt.UnixNano(), terminalAt, record.Ciphertext, bytes)
 			if err != nil {
-				return diagnostics.ErrUnavailable
+				return diagnosticStorageError(ctx, err)
 			}
 			for _, id := range []string{"global", record.Scope.OwnerID} {
 				usageCache[id].RowCount += rowsDelta

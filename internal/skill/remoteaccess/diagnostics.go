@@ -19,6 +19,9 @@ func (s *Skill) RequiredDiagnosticProof(json.RawMessage) diagnostics.Verificatio
 
 // DiagnosticResult projects reviewed native control evidence without retaining private output.
 func (s *Skill) DiagnosticResult(_ context.Context, _ json.RawMessage, text string, err error) *diagnostics.Result {
+	if rejected, typed := sshAdmissionResult(err); typed && text == "" {
+		return &rejected
+	}
 	r := diagnostics.DefaultResult(err)
 	if err != nil && text == "" {
 		return &r
@@ -114,4 +117,45 @@ func (s *Skill) DiagnosticResult(_ context.Context, _ json.RawMessage, text stri
 	}
 	r.Cause = &diagnostics.Cause{Category: category, Code: code, Stage: x.ErrorStage, Hop: x.ErrorHop, RootCauseKnown: known}
 	return &r
+}
+
+// sshAdmissionResult accepts typed native evidence only. A missing execution ID
+// or a legacy ErrDenied alone can never establish that dispatch did not occur.
+func sshAdmissionResult(err error) (diagnostics.Result, bool) {
+	reason, ok := engine.AdmissionReasonOf(err)
+	if !ok {
+		return diagnostics.Result{}, false
+	}
+	category, stage, next := diagnostics.CategoryConfiguration, "admission", "check_settings"
+	switch reason {
+	case engine.AdmissionRequestInvalid:
+		category, stage = diagnostics.CategoryValidation, "validation"
+	case engine.AdmissionAccessUnavailable, engine.AdmissionGrantDenied:
+		category, stage, next = diagnostics.CategoryAuthorization, "authorization", "check_permissions"
+	case engine.AdmissionModelOutputDenied:
+		category, stage, next = diagnostics.CategoryPolicy, "authorization", "check_permissions"
+	case engine.AdmissionIdentityUnavailable, engine.AdmissionAuthMaterialUnavailable, engine.AdmissionVaultUnavailable:
+		stage, next = "credentials", "check_credentials"
+	case engine.AdmissionIntentStorageUnavailable, engine.AdmissionConcurrencyLimit, engine.AdmissionExecutionQuota:
+		category, stage = diagnostics.CategoryLocalResource, "admission"
+	case engine.AdmissionPlanChanged, engine.AdmissionConfirmationUnavailable, engine.AdmissionConfirmationExpired:
+		category, stage, next = diagnostics.CategoryConfirmation, "confirmation", "await_confirmation"
+	}
+	return diagnostics.Result{Outcome: diagnostics.OutcomeBlocked, DispatchState: diagnostics.NotDispatched, DispatchScope: "ssh_operation", EffectKind: diagnostics.EffectNone, EffectState: diagnostics.EffectStateNone, Verification: diagnostics.VerificationNotApplicable, Cause: &diagnostics.Cause{Category: category, Code: string(reason), Stage: stage, RootCauseKnown: true}, NextActions: []diagnostics.NextAction{{ID: next}}}, true
+}
+
+func sshAdmissionWithPrior(err error, prior []engine.Execution) (diagnostics.Result, bool) {
+	rejected, typed := sshAdmissionResult(err)
+	if !typed || len(prior) == 0 {
+		return rejected, typed
+	}
+	rejected.Outcome = diagnostics.OutcomePartial
+	rejected.DispatchState = diagnostics.DispatchUnknown
+	rejected.EffectKind, rejected.EffectState = diagnostics.EffectUnknown, diagnostics.EffectStateUnknown
+	for i := range prior {
+		if prior[i].ExitCode != nil || prior[i].State == "unknown_outcome" {
+			rejected.DispatchState = diagnostics.Dispatched
+		}
+	}
+	return rejected, true
 }
