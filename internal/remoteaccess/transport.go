@@ -27,25 +27,27 @@ type TransportEndpoint struct {
 
 // TransportRequest fixes the route, remote command and total time budget.
 type TransportRequest struct {
-	Operation  string
-	File       *FileRequest
-	Background *BackgroundRequest
-	Endpoints  []TransportEndpoint
-	Command    string
-	Timeout    time.Duration
+	DiagnosticBinding string `json:"diagnostic_binding,omitempty"`
+	Operation         string
+	File              *FileRequest
+	Background        *BackgroundRequest
+	Endpoints         []TransportEndpoint
+	Command           string
+	Timeout           time.Duration
 }
 
 // TransportResult separates remote exit status from ambiguous transport loss.
 type TransportResult struct {
-	File           *FileResult
-	Background     *BackgroundResult
-	ExitCode       *int
-	Stdout, Stderr []byte
-	Truncated      bool
-	Dispatched     bool
-	ErrorCode      string
-	ErrorStage     string
-	ErrorHop       int
+	ConnectionVerified bool
+	File               *FileResult
+	Background         *BackgroundResult
+	ExitCode           *int
+	Stdout, Stderr     []byte
+	Truncated          bool
+	Dispatched         bool
+	ErrorCode          string
+	ErrorStage         string
+	ErrorHop           int
 }
 
 // ConnectionError deliberately contains only stable codes and a one-based hop.
@@ -150,6 +152,11 @@ func (NativeTransport) Run(parent context.Context, req TransportRequest) (result
 	if req.Timeout > 15*time.Minute {
 		return fail("invalid_timeout")
 	}
+	if req.Operation == "diagnostic_connect" {
+		if _, ok := parent.Value(diagnosticStageKey{}).(diagnosticStageGuard); !ok || req.Command != "" || len(req.Endpoints) != 1 {
+			return fail("invalid_request")
+		}
+	}
 	client, connection, e := ConnectNative(parent, req.Endpoints, req.Timeout)
 	if e != nil {
 		var cause *ConnectionError
@@ -160,6 +167,10 @@ func (NativeTransport) Run(parent context.Context, req TransportRequest) (result
 		return fail("connect_failed")
 	}
 	defer closeTransport(connection)
+	if req.Operation == "diagnostic_connect" {
+		result.ConnectionVerified = true
+		return result, nil
+	}
 	ctx := parent
 	if req.Operation != "" && req.Operation != "exec" {
 		return runNativeOperation(ctx, client, req)
@@ -276,6 +287,26 @@ func ConnectNative(parent context.Context, endpoints []TransportEndpoint, timeou
 		return nil, nil, &ConnectionError{Code: "invalid_timeout", Stage: "configuration"}
 	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
+	if guard, ok := parent.Value(diagnosticStageKey{}).(diagnosticStageGuard); ok {
+		if len(endpoints) != 1 {
+			cancel()
+			return nil, nil, ErrDiagnosticRouteUnsupported
+		}
+		pinned := configs[0].HostKeyCallback
+		configs[0].HostKeyCallback = func(host string, address net.Addr, key ssh.PublicKey) error {
+			if trustErr := pinned(host, address, key); trustErr != nil {
+				return trustErr
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return guard(ctx, "authenticate", 1)
+		}
+		if guardErr := guard(ctx, "root_connect", 1); guardErr != nil {
+			cancel()
+			return nil, nil, guardErr
+		}
+	}
 
 	success := false
 	defer func() {

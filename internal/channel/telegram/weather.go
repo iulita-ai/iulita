@@ -13,6 +13,7 @@ import (
 	"github.com/go-telegram/bot/models"
 	"github.com/iulita-ai/iulita/internal/channel"
 	"github.com/iulita-ai/iulita/internal/defaults"
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/i18n"
 	"github.com/iulita-ai/iulita/internal/security"
@@ -72,7 +73,7 @@ func (c *Channel) sendWeatherText(ctx context.Context, conversation, owner, text
 			params.Text = toTelegramHTML(chunk)
 			params.ParseMode = models.ParseModeHTML
 		}
-		message, e := c.bot.SendMessage(ctx, params)
+		message, e := c.sendTelegramMessage(ctx, params)
 		if e != nil {
 			if missingTelegramTopic(e) {
 				if deliveryErr := c.observeMissingTopic(ctx, t.ChatID, t.ThreadID, e); deliveryErr != nil {
@@ -260,12 +261,21 @@ func (c *Channel) sendWeather(ctx context.Context, conversation, owner, locale s
 		if len(pages) > 1 {
 			caption += fmt.Sprintf(" · %d/%d", i+1, len(pages))
 		}
-		_, e := c.bot.SendWidget(ctx, &bot.SendWidgetParams{ChatID: chat, MessageThreadID: thread, HTML: weatherHTML, ChatData: state, Caption: caption, ProtectContent: true})
+		e := channel.DiagnosticDelivery(ctx, "telegram_widget", func(work context.Context) (bool, error) {
+			sent, sendErr := c.bot.SendWidget(work, &bot.SendWidgetParams{ChatID: chat, MessageThreadID: thread, HTML: weatherHTML, ChatData: state, Caption: caption, ProtectContent: true})
+			if errors.Is(sendErr, bot.ErrorBadRequest) || errors.Is(sendErr, bot.ErrorForbidden) {
+				sendErr = channel.RejectedDelivery(sendErr)
+			}
+			return sendErr == nil && sent != nil && sent.ID > 0, sendErr
+		})
 		if e != nil {
 			if missingTelegramTopic(e) {
 				if deliveryErr := c.observeMissingTopic(ctx, chat, thread, e); deliveryErr != nil {
 					c.noteFailure("Telegram observeMissingTopic failed", deliveryErr)
 				}
+				return true
+			}
+			if !errors.Is(e, bot.ErrorBadRequest) {
 				return true
 			}
 			failed = true
@@ -311,6 +321,12 @@ func (c *Channel) queueWeatherCommand(ctx context.Context, m *models.Message, co
 }
 
 func (c *Channel) handleWeatherCommand(ctx context.Context, m *models.Message) bool {
+	async := false
+	defer func() {
+		if !async {
+			channel.RequestDiagnostics(ctx).Finish(nil)
+		}
+	}()
 	fields := strings.Fields(m.Text)
 	if len(fields) == 0 {
 		return false
@@ -370,9 +386,11 @@ func (c *Channel) handleWeatherCommand(ctx context.Context, m *models.Message) b
 		cancel()
 		return true
 	}
+	async = true
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
+		defer channel.RequestDiagnostics(ctx).Finish(nil)
 		defer cancel()
 		// Resolution may have waited on storage while the topic was deleted or
 		// paused. Revalidate authority before disclosing a place to a provider.
@@ -386,7 +404,9 @@ func (c *Channel) handleWeatherCommand(ctx context.Context, m *models.Message) b
 			}
 			return nil
 		})
-		card, e := c.weather.Fetch(work, choice.Location, days)
+		fetchCtx, fetchObservation := diagnostics.Begin(work, diagnostics.FamilyWeather, "command_forecast")
+		card, e := c.weather.Fetch(fetchCtx, choice.Location, days)
+		diagnostics.End(fetchCtx, fetchObservation, diagnostics.DefaultResult(e))
 		if _, ok := c.weatherTarget(work, conversation, owner); !ok || (c.weather.Enabled != nil && !c.weather.Enabled()) {
 			return
 		}

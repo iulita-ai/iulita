@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+
 	engine "github.com/iulita-ai/iulita/internal/httpfetch"
 	"github.com/iulita-ai/iulita/internal/skill"
 )
@@ -32,7 +34,9 @@ func (s *Attachment) InputSchema() json.RawMessage {
 }
 
 // Execute stages one attachment without revealing its bytes.
-func (s *Attachment) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+func (s *Attachment) Execute(ctx context.Context, raw json.RawMessage) (nativeText string, nativeErr error) {
+	ctx, finishNative := skill.NativeAction(ctx, s.Name(), raw)
+	defer func() { finishNative(nativeErr) }()
 	var input struct {
 		Index *int `json:"attachment_index"`
 	}
@@ -46,6 +50,7 @@ func (s *Attachment) Execute(ctx context.Context, raw json.RawMessage) (string, 
 	}
 	docs := skill.DocumentsFrom(ctx)
 	if input.Index == nil || *input.Index < 0 || *input.Index >= len(docs) {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("attachment_index must refer to a document in the current message")
 	}
 	scope, ok := engine.ScopeFrom(ctx)
@@ -57,6 +62,11 @@ func (s *Attachment) Execute(ctx context.Context, raw json.RawMessage) (string, 
 	if err != nil {
 		return "", err
 	}
+	if view.ID == "" {
+		skill.NativeIncomplete(ctx)
+		return "", fmt.Errorf("attachment staging identity unavailable")
+	}
+	skill.NativeProof(ctx, diagnostics.VerifyAcceptancePredicate, diagnostics.EffectLocalWrite, "attachment-staged-v1")
 	out, err := json.Marshal(struct {
 		ArtifactRef string              `json:"artifact_ref"`
 		Artifact    engine.ArtifactView `json:"artifact"`

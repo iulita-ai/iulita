@@ -55,7 +55,7 @@ func (c *Channel) handleRegisteredCommand(ctx context.Context, m *models.Message
 		if name == "/status" || name == "/doctor" {
 			c.sendWeatherText(commandCtx, msg.ChatID, owner, response)
 		} else {
-			c.sendResponse(m.Chat.ID, response, 0, m.MessageThreadID)
+			c.sendResponseContext(commandCtx, m.Chat.ID, response, 0, m.MessageThreadID)
 		}
 	}
 	return true

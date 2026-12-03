@@ -141,8 +141,9 @@ type Config struct {
 // It implements channel.MessageSender and channel.StreamingSender as a multiplexer,
 // routing calls to the correct running channel based on chatID lookup.
 type Manager struct {
-	mu      sync.RWMutex
-	running map[string]*ManagedChannel // instanceID → running channel
+	diagnostics *diagnostics.Service
+	mu          sync.RWMutex
+	running     map[string]*ManagedChannel // instanceID → running channel
 
 	store              storage.Repository
 	cfgStore           cryptoProvider
@@ -207,6 +208,9 @@ func New(cfg Config) *Manager {
 		logger:                  cfg.Logger,
 	}
 }
+
+// SetDiagnostics attaches per-request observation before channel instances start.
+func (m *Manager) SetDiagnostics(service *diagnostics.Service) { m.diagnostics = service }
 
 // HandleCredentialChanged restarts any running dashboard-sourced channel that has a credential binding.
 // Called as an eventbus handler when a credential is rotated/updated.
@@ -789,6 +793,7 @@ func (m *Manager) startInstance(parentCtx context.Context, instance domain.Chann
 			return fmt.Errorf("creating telegram channel for %s: %w", instance.ID, err)
 		}
 		tg.SetInstanceID(instance.ID)
+		tg.SetDiagnostics(m.diagnostics)
 		tg.SetUserResolver(m.userResolver)
 		tg.SetStore(m.store)
 		tg.SetBusinessService(m.business)
@@ -813,6 +818,7 @@ func (m *Manager) startInstance(parentCtx context.Context, instance domain.Chann
 	case domain.ChannelTypeWeb:
 		web := webchat.New(m.logger)
 		web.SetInstanceID(instance.ID)
+		web.SetDiagnostics(m.diagnostics)
 		if m.bookmarkSvc != nil {
 			web.SetBookmarkService(m.bookmarkSvc)
 		}
@@ -826,6 +832,7 @@ func (m *Manager) startInstance(parentCtx context.Context, instance domain.Chann
 			return fmt.Errorf("creating discord channel for %s: %w", instance.ID, err)
 		}
 		dc.SetInstanceID(instance.ID)
+		dc.SetDiagnostics(m.diagnostics)
 		dc.SetUserResolver(m.userResolver)
 		mc.discord = dc
 		startFn = dc.Start
@@ -837,6 +844,7 @@ func (m *Manager) startInstance(parentCtx context.Context, instance domain.Chann
 			return fmt.Errorf("creating slack channel for %s: %w", instance.ID, err)
 		}
 		sl.SetInstanceID(instance.ID)
+		sl.SetDiagnostics(m.diagnostics)
 		sl.SetUserResolver(m.userResolver)
 		sl.SetStore(m.store)
 		if m.bookmarkSvc != nil {
@@ -848,6 +856,7 @@ func (m *Manager) startInstance(parentCtx context.Context, instance domain.Chann
 	case domain.ChannelTypeConsole:
 		con := consolech.New(m.logger)
 		con.SetInstanceID(instance.ID)
+		con.SetDiagnostics(m.diagnostics)
 		if m.consoleUserID != "" {
 			con.SetUserID(m.consoleUserID)
 		}
@@ -856,6 +865,7 @@ func (m *Manager) startInstance(parentCtx context.Context, instance domain.Chann
 		}
 		if m.consoleCompactFn != nil {
 			con.SetCompactFunc(m.consoleCompactFn)
+			con.SetClearFunc(m.clearFn)
 		}
 		if m.consoleOnExit != nil {
 			con.SetOnExit(m.consoleOnExit)

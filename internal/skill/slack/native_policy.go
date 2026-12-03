@@ -8,6 +8,8 @@ import (
 	"errors"
 	"time"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+
 	slackapi "github.com/slack-go/slack"
 
 	"github.com/iulita-ai/iulita/internal/domain"
@@ -56,13 +58,16 @@ func (s *SearchSkill) NativeAvailable(ctx context.Context, owner string) bool {
 
 // NativeExecute obtains credentials from the exact connection frozen at
 // admission, instead of resolving whichever connection exists at dispatch.
-func (s *SearchSkill) NativeExecute(ctx context.Context, raw json.RawMessage, revision string) (string, error) {
+func (s *SearchSkill) NativeExecute(ctx context.Context, raw json.RawMessage, revision string) (nativeText string, nativeErr error) {
+	ctx, finishNative := skill.NativeAction(ctx, s.Name(), raw)
+	defer func() { finishNative(nativeErr) }()
 	owner := skill.UserIDFrom(ctx)
 	a, err := s.store.GetAnySlackAccount(ctx)
 	if err != nil {
 		return "", err
 	}
 	if a == nil || owner == "" || a.UserID != owner || nativeRevision(a) != revision || s.client == nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryAuthorization, "access_unavailable")
 		return "", errNativeConnectionChanged
 	}
 	token, err := s.client.userToken(ctx, owner, revision)
@@ -76,6 +81,7 @@ func (s *SearchSkill) NativeExecute(ctx context.Context, raw json.RawMessage, re
 		return "", err
 	}
 	if a == nil || a.UserID != owner || nativeRevision(a) != revision {
+		skill.NativeBlocked(ctx, diagnostics.CategoryAuthorization, "access_unavailable")
 		return "", errNativeConnectionChanged
 	}
 	var in searchInput

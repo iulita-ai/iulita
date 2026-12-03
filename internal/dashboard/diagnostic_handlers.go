@@ -10,6 +10,7 @@ import (
 	"github.com/iulita-ai/iulita/internal/auth"
 	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/domain"
+	"github.com/iulita-ai/iulita/internal/mcpclient"
 )
 
 func diagnosticHeaders(c *fiber.Ctx) {
@@ -29,8 +30,12 @@ func (s *Server) diagnosticScope(c *fiber.Ctx) (context.Context, diagnostics.Sco
 		return nil, diagnostics.Scope{}, fiber.ErrNotFound
 	}
 	domainName := diagnostics.DomainPersonal
+	resourceID := ""
 	if c.Query("domain") == "mobile" {
 		domainName = diagnostics.DomainMobile
+	} else if c.Query("domain") == "secretary" {
+		domainName = diagnostics.DomainSecretary
+		resourceID = c.Query("resource_id")
 	} else if c.Query("domain") != "" && c.Query("domain") != "personal" {
 		return nil, diagnostics.Scope{}, fiber.ErrNotFound
 	}
@@ -38,7 +43,7 @@ func (s *Server) diagnosticScope(c *fiber.Ctx) (context.Context, diagnostics.Sco
 	if conversation == "" {
 		conversation = "web:" + owner
 	}
-	ctx, err := s.diagnostics.BindScope(c.UserContext(), diagnostics.Scope{OwnerID: owner, CallerID: owner, ConversationID: conversation, Domain: domainName, Private: true})
+	ctx, err := s.diagnostics.BindScope(c.UserContext(), diagnostics.Scope{OwnerID: owner, CallerID: owner, ConversationID: conversation, ResourceID: resourceID, Domain: domainName, Private: true})
 	if err != nil {
 		return nil, diagnostics.Scope{}, fiber.ErrNotFound
 	}
@@ -46,6 +51,24 @@ func (s *Server) diagnosticScope(c *fiber.Ctx) (context.Context, diagnostics.Sco
 	if !ok {
 		return nil, diagnostics.Scope{}, fiber.ErrNotFound
 	}
+	if claims := auth.GetClaims(c); claims != nil && s.store != nil {
+		epoch := claims.SecurityEpoch
+		expires := time.Time{}
+		if claims.ExpiresAt != nil {
+			expires = claims.ExpiresAt.Time
+		}
+		ctx = diagnostics.WithAuthority(ctx, func(checkctx context.Context) error {
+			if !expires.IsZero() && !expires.After(time.Now()) {
+				return diagnostics.ErrNotFound
+			}
+			current, readErr := s.store.GetUser(checkctx, owner)
+			if readErr != nil || current == nil || current.Disabled || current.MustChangePass || epoch != 0 && epoch != current.SecurityEpoch || epoch == 0 && current.SecurityEpoch > 1 {
+				return diagnostics.ErrNotFound
+			}
+			return nil
+		})
+	}
+	ctx = mcpclient.WithScope(ctx, mcpclient.Scope{OwnerID: owner, CallerID: "dashboard", ConversationID: scope.ConversationID, Private: true})
 	return ctx, scope, nil
 }
 

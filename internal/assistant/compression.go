@@ -10,6 +10,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+
 	"github.com/iulita-ai/iulita/internal/channel"
 	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/i18n"
@@ -211,7 +213,9 @@ func (a *Assistant) summarizeBounded(ctx context.Context, req llm.Request, sourc
 				return "", err
 			}
 			redactRequest(&request)
-			reply, e := a.provider.Complete(ctx, request)
+			callCtx, observation := diagnostics.Begin(ctx, diagnostics.FamilyLLM, "conversation_summary")
+			reply, e := a.provider.Complete(callCtx, request)
+			diagnostics.End(callCtx, observation, llm.DiagnosticResult(e))
 			if err := a.guardConversation(ctx, req.ChatID); err != nil {
 				return "", err
 			}

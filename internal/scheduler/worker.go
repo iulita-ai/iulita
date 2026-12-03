@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"time"
 
 	"go.uber.org/zap"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/eventbus"
 	"github.com/iulita-ai/iulita/internal/storage"
@@ -23,6 +25,7 @@ type WorkerConfig struct {
 
 // Worker claims and executes tasks from the queue.
 type Worker struct {
+	diagnostics  *diagnostics.Service
 	id           string
 	store        storage.Repository
 	handlers     map[string]TaskHandler
@@ -132,6 +135,16 @@ func extractChatID(payload string) string {
 }
 
 func (w *Worker) executeTask(ctx context.Context, task *domain.Task) {
+	ctx, observation := w.beginDiagnosticTask(ctx, task)
+	diagnosticResult := diagnostics.DefaultResult(nil)
+	defer func() {
+		if observation.AttemptID != "" {
+			if task.ID > 0 {
+				diagnosticResult.NativeRef = &diagnostics.NativeRef{Kind: "task", ID: strconv.FormatInt(task.ID, 10)}
+			}
+			diagnostics.End(context.WithoutCancel(ctx), observation, diagnosticResult)
+		}
+	}()
 	handler, ok := w.handlers[task.Type]
 	if !ok {
 		w.logger.Error("no handler for task type",
@@ -197,6 +210,7 @@ func (w *Worker) executeTask(ctx context.Context, task *domain.Task) {
 	// Carry the task ID so long-running handlers can heartbeat via TouchTask and
 	// detect a stale-reclaim of their own task.
 	result, err := handler.Handle(WithTaskID(runCtx, task.ID), task.Payload)
+	diagnosticResult = diagnostics.DefaultResult(err)
 
 	// Persist the terminal task transition with a detached context so a shutdown
 	// (ctx already canceled) still records failed/done instead of leaving the task

@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -17,6 +19,8 @@ import (
 	"google.golang.org/api/people/v1"
 	"google.golang.org/api/tasks/v1"
 
+	"github.com/iulita-ai/iulita/internal/credential"
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/domain"
 )
 
@@ -57,6 +61,7 @@ type Client struct {
 	configFilePath string   // credentials file from config
 	configScopes   []string // resolved scopes
 	mu             sync.Mutex
+	configMu       sync.RWMutex
 }
 
 // NewClientWithOptions creates a Google API client with full options.
@@ -95,13 +100,13 @@ func NewClient(clientID, clientSecret, redirectURL string, store TokenStore, cry
 
 // UpdateOAuthConfig updates OAuth2 credentials at runtime (hot-reload).
 func (c *Client) UpdateOAuthConfig(clientID, clientSecret, redirectURL string) {
-	c.mu.Lock()
+	c.configMu.Lock()
 	c.oauthConfig.ClientID = clientID
 	c.oauthConfig.ClientSecret = clientSecret
 	if redirectURL != "" {
 		c.oauthConfig.RedirectURL = redirectURL
 	}
-	c.mu.Unlock()
+	c.configMu.Unlock()
 }
 
 // AuthCodeURL returns the URL to redirect the user to for OAuth2 consent.
@@ -164,6 +169,11 @@ func (c *Client) resolveAccount(ctx context.Context, userID, accountAlias string
 
 // tokenSource creates an oauth2.TokenSource for a stored account, persisting refreshed tokens.
 func (c *Client) tokenSource(ctx context.Context, account *domain.GoogleAccount) (oauth2.TokenSource, error) {
+	copyAccount := *account
+	return &persistingTokenSource{account: &copyAccount, client: c, ctx: ctx}, nil
+}
+
+func (c *Client) storedTokenSource(ctx context.Context, account *domain.GoogleAccount) (oauth2.TokenSource, error) {
 	accessToken, err := c.DecryptToken(account.EncryptedAccessToken)
 	if err != nil {
 		return nil, fmt.Errorf("decrypting access token: %w", err)
@@ -180,18 +190,14 @@ func (c *Client) tokenSource(ctx context.Context, account *domain.GoogleAccount)
 		Expiry:       account.TokenExpiry,
 	}
 
-	baseSource := c.oauthConfig.TokenSource(ctx, token)
-	return &persistingTokenSource{
-		base:    baseSource,
-		account: account,
-		client:  c,
-		ctx:     ctx,
-	}, nil
+	c.configMu.RLock()
+	config := *c.oauthConfig
+	c.configMu.RUnlock()
+	return config.TokenSource(ctx, token), nil
 }
 
 // persistingTokenSource wraps an oauth2.TokenSource to persist refreshed tokens.
 type persistingTokenSource struct {
-	base    oauth2.TokenSource
 	account *domain.GoogleAccount
 	client  *Client
 	ctx     context.Context
@@ -201,27 +207,91 @@ type persistingTokenSource struct {
 func (s *persistingTokenSource) Token() (*oauth2.Token, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// All sources for this client share a refresh lock and reload canonical
+	// credentials, preventing concurrent use of a rotating refresh token.
+	s.client.mu.Lock()
+	defer s.client.mu.Unlock()
+	account, err := s.client.store.GetGoogleAccount(s.ctx, s.account.ID)
+	if err != nil || account == nil || diagnosticGoogleRevision(account) != diagnosticGoogleRevision(s.account) {
+		return nil, diagnostics.ErrStalePlan
+	}
+	access, err := s.client.DecryptToken(account.EncryptedAccessToken)
+	if err != nil {
+		return nil, err
+	}
+	refresh, err := s.client.DecryptToken(account.EncryptedRefreshToken)
+	if err != nil {
+		return nil, err
+	}
+	currentToken := &oauth2.Token{AccessToken: access, RefreshToken: refresh, TokenType: "Bearer", Expiry: account.TokenExpiry}
+	if currentToken.Valid() {
+		return currentToken, nil
+	}
+	guard, guarded := s.client.store.(credential.OAuthRefreshStore)
+	grant := googleRefreshGrant(account)
+	run := ""
+	if guarded {
+		run, err = guard.BeginOAuthRefresh(s.ctx, grant)
+		if err != nil {
+			return nil, err
+		}
+	} else if diagnostics.HasDispatchBudget(s.ctx) {
+		return nil, diagnostics.ErrUnavailable
+	}
+	var sent atomic.Bool
+	if guarded {
+		defer func() {
+			if !sent.Load() {
+				if aborter, ok := s.client.store.(credential.OAuthRefreshAborter); ok {
+					cleanup, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), 100*time.Millisecond)
+					defer cancel()
+					if abortErr := aborter.AbortOAuthRefresh(cleanup, grant, run); abortErr != nil {
+						s.client.logger.Warn("OAuth pre-dispatch claim cleanup incomplete")
+					}
+				}
+			}
+		}()
+	}
+	observed := diagnostics.WithSendObserver(s.ctx, func() { sent.Store(true) })
+	var httpClient *http.Client
+	if client, ok := s.ctx.Value(oauth2.HTTPClient).(*http.Client); ok {
+		httpClient = client
+	}
+	ctx := context.WithValue(observed, oauth2.HTTPClient, diagnostics.BudgetHTTPClient(observed, httpClient))
+	base, err := s.client.storedTokenSource(ctx, account)
+	if err != nil {
+		return nil, err
+	}
 
-	token, err := s.base.Token()
+	token, err := base.Token()
 	if err != nil {
 		return nil, err
 	}
 
 	// If token was refreshed, persist to DB.
-	if token.Expiry != s.account.TokenExpiry {
+	if !currentToken.Valid() {
 		encAccess, err := s.client.EncryptToken(token.AccessToken)
 		if err != nil {
-			s.client.logger.Warn("failed to encrypt refreshed access token", zap.Error(err))
-			return token, nil
+			return nil, err
 		}
-		encRefresh := s.account.EncryptedRefreshToken
+		encRefresh := account.EncryptedRefreshToken
 		if token.RefreshToken != "" {
-			if enc, err := s.client.EncryptToken(token.RefreshToken); err == nil {
-				encRefresh = enc
+			encRefresh, err = s.client.EncryptToken(token.RefreshToken)
+			if err != nil {
+				return nil, err
 			}
 		}
-		if err := s.client.store.UpdateGoogleTokens(s.ctx, s.account.ID, encAccess, encRefresh, token.Expiry); err != nil {
-			s.client.logger.Warn("failed to persist refreshed google tokens", zap.Error(err))
+		current, readErr := s.client.store.GetGoogleAccount(s.ctx, account.ID)
+		if readErr != nil || current == nil || diagnosticGoogleRevision(current) != diagnosticGoogleRevision(account) || s.ctx.Err() != nil {
+			return nil, diagnostics.ErrStalePlan
+		}
+		if guarded {
+			err = guard.CompleteOAuthRefresh(s.ctx, grant, run, encAccess, encRefresh, token.Expiry)
+		} else {
+			err = s.client.store.UpdateGoogleTokens(s.ctx, account.ID, encAccess, encRefresh, token.Expiry)
+		}
+		if err != nil {
+			return nil, err
 		}
 		s.account.TokenExpiry = token.Expiry
 	}

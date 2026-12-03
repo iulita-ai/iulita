@@ -182,13 +182,20 @@ func (s *Store) GetChannelInstanceIDByChat(ctx context.Context, chatID string) (
 
 // UpdateChannelLocale updates the locale for a user channel identified by chatID (channel_id).
 func (s *Store) UpdateChannelLocale(ctx context.Context, chatID string, locale string) error {
-	_, err := s.db.NewUpdate().
+	result, err := s.db.NewUpdate().
 		Model((*domain.UserChannel)(nil)).
 		Set("locale = ?", locale).
 		Where("channel_id = ?", chatID).
 		Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("updating channel locale: %w", err)
+	}
+	affected, rowErr := result.RowsAffected()
+	if rowErr != nil {
+		return rowErr
+	}
+	if affected == 0 {
+		return sql.ErrNoRows
 	}
 	return nil
 }

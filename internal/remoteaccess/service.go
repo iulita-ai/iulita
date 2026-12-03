@@ -150,27 +150,28 @@ type ConfirmFunc func(context.Context, Approval) (bool, error)
 
 // Execution contains metadata only; raw output resides in encrypted artifacts.
 type Execution struct {
-	ModelOutput   bool      `json:"model_output"`
-	GrantID       string    `json:"grant_id,omitempty"`
-	RouteRevision int       `json:"route_revision,omitempty"`
-	Operation     string    `json:"operation,omitempty"`
-	ID            string    `json:"id"`
-	OwnerID       string    `json:"owner_id"`
-	CallerID      string    `json:"caller_id"`
-	RouteID       string    `json:"route_id"`
-	PlanHash      string    `json:"plan_hash"`
-	State         string    `json:"state"`
-	CreatedAt     time.Time `json:"created_at"`
-	FinishedAt    time.Time `json:"finished_at"`
-	ExitCode      *int      `json:"exit_code,omitempty"`
-	ErrorCode     string    `json:"error_code,omitempty"`
-	ErrorStage    string    `json:"error_stage,omitempty"`
-	ErrorHop      int       `json:"error_hop,omitempty"`
-	Truncated     bool      `json:"truncated"`
-	StdoutBytes   int       `json:"stdout_bytes"`
-	StderrBytes   int       `json:"stderr_bytes"`
-	ArtifactID    string    `json:"artifact_id,omitempty"`
-	ApprovedAt    time.Time `json:"approved_at"`
+	ConnectionVerified bool      `json:"connection_verified,omitempty"`
+	ModelOutput        bool      `json:"model_output"`
+	GrantID            string    `json:"grant_id,omitempty"`
+	RouteRevision      int       `json:"route_revision,omitempty"`
+	Operation          string    `json:"operation,omitempty"`
+	ID                 string    `json:"id"`
+	OwnerID            string    `json:"owner_id"`
+	CallerID           string    `json:"caller_id"`
+	RouteID            string    `json:"route_id"`
+	PlanHash           string    `json:"plan_hash"`
+	State              string    `json:"state"`
+	CreatedAt          time.Time `json:"created_at"`
+	FinishedAt         time.Time `json:"finished_at"`
+	ExitCode           *int      `json:"exit_code,omitempty"`
+	ErrorCode          string    `json:"error_code,omitempty"`
+	ErrorStage         string    `json:"error_stage,omitempty"`
+	ErrorHop           int       `json:"error_hop,omitempty"`
+	Truncated          bool      `json:"truncated"`
+	StdoutBytes        int       `json:"stdout_bytes"`
+	StderrBytes        int       `json:"stderr_bytes"`
+	ArtifactID         string    `json:"artifact_id,omitempty"`
+	ApprovedAt         time.Time `json:"approved_at"`
 }
 
 // Artifact contains private command details and bounded remote output.
@@ -1041,6 +1042,7 @@ func (s *Service) executeWithTransport(ctx context.Context, sc Scope, req Execut
 	}
 	x.FinishedAt = time.Now()
 	x.ExitCode = result.ExitCode
+	x.ConnectionVerified = result.ConnectionVerified
 	x.ErrorCode = result.ErrorCode
 	x.ErrorStage = result.ErrorStage
 	x.ErrorHop = result.ErrorHop
@@ -1048,6 +1050,8 @@ func (s *Service) executeWithTransport(ctx context.Context, sc Scope, req Execut
 	x.StdoutBytes = len(result.Stdout)
 	x.StderrBytes = len(result.Stderr)
 	switch {
+	case result.ConnectionVerified:
+		x.State = "completed"
 	case result.ExitCode != nil:
 		x.State = "completed"
 		if *result.ExitCode != 0 {

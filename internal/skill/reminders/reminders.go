@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+
 	"github.com/iulita-ai/iulita/internal/defaults"
 	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/skill"
@@ -67,9 +69,13 @@ type input struct {
 	ID       int64  `json:"id"`
 }
 
-func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+// Execute validates and performs the native action with bounded diagnostic evidence.
+func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (nativeText string, nativeErr error) {
+	ctx, finishNative := skill.NativeAction(ctx, s.Name(), raw)
+	defer func() { finishNative(nativeErr) }()
 	var in input
 	if err := json.Unmarshal(raw, &in); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("invalid input: %w", err)
 	}
 
@@ -87,21 +93,25 @@ func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error
 	case "delete":
 		return s.delete(ctx, in.ID, chatID)
 	default:
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("unknown action %q, use create/list/delete", in.Action)
 	}
 }
 
 func (s *Skill) create(ctx context.Context, in input, chatID, userID string) (string, error) {
 	if in.Title == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("title is required for create")
 	}
 	if in.DueAt == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("due_at is required for create")
 	}
 
 	tz := defaults.TimezoneOrDefault(in.Timezone)
 	loc, err := time.LoadLocation(tz)
 	if err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("unknown timezone %q: %w", tz, err)
 	}
 
@@ -110,6 +120,7 @@ func (s *Skill) create(ctx context.Context, in input, chatID, userID string) (st
 		// Try without timezone offset (common from LLMs).
 		dueAt, err = time.ParseInLocation("2006-01-02T15:04:05", in.DueAt, loc)
 		if err != nil {
+			skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 			return "", fmt.Errorf("invalid due_at format, use RFC3339: %w", err)
 		}
 	}
@@ -128,6 +139,9 @@ func (s *Skill) create(ctx context.Context, in input, chatID, userID string) (st
 		return "", err
 	}
 
+	if r.ID <= 0 {
+		skill.NativeIncomplete(ctx)
+	}
 	dueLocal := r.DueAt.In(loc)
 	return fmt.Sprintf("Reminder #%d created: %q at %s (%s)",
 		r.ID, r.Title, dueLocal.Format("15:04 02.01.2006"), tz), nil
@@ -159,6 +173,7 @@ func (s *Skill) list(ctx context.Context, chatID string) (string, error) {
 
 func (s *Skill) delete(ctx context.Context, id int64, chatID string) (string, error) {
 	if id == 0 {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("id is required for delete")
 	}
 	if err := s.store.DeleteReminder(ctx, id, chatID); err != nil {

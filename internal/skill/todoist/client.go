@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/iulita-ai/iulita/internal/skill"
+
 	"go.uber.org/zap"
 )
 
@@ -283,6 +285,9 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, resu
 	})
 
 	start := time.Now()
+	if admissionErr := skill.NativeReserve(ctx); admissionErr != nil {
+		return admissionErr
+	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		c.logger.Debug("todoist http error",
@@ -295,6 +300,10 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, resu
 	defer resp.Body.Close()
 
 	if resp.StatusCode == 204 {
+		if result != nil {
+			skill.NativeIncomplete(ctx)
+			return fmt.Errorf("todoist response missing required entity")
+		}
 		c.logger.Debug("todoist api call",
 			zap.String("method", method),
 			zap.String("path", path),
@@ -318,15 +327,31 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, resu
 	)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		skill.NativeStatusFailure(ctx, resp.StatusCode)
 		return fmt.Errorf("todoist API %s %s: status %d: %s", method, path, resp.StatusCode, string(respBody))
 	}
 
-	if result != nil && len(respBody) > 0 {
+	if result != nil {
+		if nativeListKey(result) != "" {
+			var envelope map[string]json.RawMessage
+			if json.Unmarshal(respBody, &envelope) != nil || len(envelope[nativeListKey(result)]) == 0 || string(envelope[nativeListKey(result)]) == "null" {
+				skill.NativeIncomplete(ctx)
+				return fmt.Errorf("todoist response missing required list")
+			}
+		}
+		if len(respBody) == 0 {
+			skill.NativeIncomplete(ctx)
+			return fmt.Errorf("todoist response missing required entity")
+		}
 		if err := json.Unmarshal(respBody, result); err != nil {
+			skill.NativeIncomplete(ctx)
 			return fmt.Errorf("decode response: %w", err)
 		}
 	}
 
+	if err := validateNativeEntity(ctx, result); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -341,6 +366,9 @@ func (c *Client) doNoContent(ctx context.Context, method, path string) error {
 	req.Header.Set("Authorization", "Bearer "+c.getToken())
 
 	start := time.Now()
+	if admissionErr := skill.NativeReserve(ctx); admissionErr != nil {
+		return admissionErr
+	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		c.logger.Debug("todoist http error",
@@ -360,6 +388,7 @@ func (c *Client) doNoContent(ctx context.Context, method, path string) error {
 	)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		skill.NativeStatusFailure(ctx, resp.StatusCode)
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
 		return fmt.Errorf("todoist API %s %s: status %d: %s", method, path, resp.StatusCode, string(respBody))
 	}
@@ -792,4 +821,39 @@ func ParsePriority(s string) int {
 	default:
 		return 1
 	}
+}
+
+// validateNativeEntity checks required provider identities before an entity is acknowledged.
+func validateNativeEntity(ctx context.Context, result any) error {
+	id := ""
+	entity := true
+	switch v := result.(type) {
+	case *Task:
+		id = v.ID
+	case *Project:
+		id = v.ID
+	case *Section:
+		id = v.ID
+	case *Label:
+		id = v.ID
+	case *Comment:
+		id = v.ID
+	default:
+		entity = false
+	}
+	if entity && id == "" {
+		skill.NativeIncomplete(ctx)
+		return fmt.Errorf("todoist response missing required entity identity")
+	}
+	return nil
+}
+
+func nativeListKey(result any) string {
+	switch result.(type) {
+	case *paginatedResponse[Project], *paginatedResponse[Task], *paginatedResponse[Section], *paginatedResponse[Label], *paginatedResponse[Collaborator], *paginatedResponse[Comment]:
+		return "results"
+	case *completedTasksResponse:
+		return "items"
+	}
+	return ""
 }

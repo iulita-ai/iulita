@@ -16,6 +16,7 @@ import (
 
 	"github.com/iulita-ai/iulita/internal/bookmark"
 	"github.com/iulita-ai/iulita/internal/channel"
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/eventbus"
 	"github.com/iulita-ai/iulita/internal/i18n"
 	"github.com/iulita-ai/iulita/internal/ratelimit"
@@ -38,6 +39,7 @@ type chatMeta struct {
 
 // Channel implements channel.InputChannel for Slack using Socket Mode.
 type Channel struct {
+	diagnostics  *diagnostics.Service
 	client       *slackapi.Client
 	socketClient *socketmode.Client
 	botUserID    string
@@ -89,6 +91,7 @@ func New(botToken, appToken string, allowedUserIDs []string, debounceWindow time
 	client := slackapi.New(
 		botToken,
 		slackapi.OptionAppLevelToken(appToken),
+		slackapi.OptionHTTPClient(channel.DiagnosticHTTPClient(nil)),
 	)
 
 	socketClient := socketmode.New(
@@ -341,11 +344,13 @@ func (c *Channel) buildIncomingMessage(ctx context.Context, slackChannel, slackU
 
 	// Resolve user identity.
 	msg := &channel.IncomingMessage{
-		ChatID:            chatID,
-		UserID:            slackUser,
-		ChannelInstanceID: c.instanceID,
-		Text:              text,
-		Caps:              channel.CapStreaming | channel.CapMarkdown | channel.CapButtons | channel.CapReactions | channel.CapVerbatim,
+		ChatID:             chatID,
+		ChannelType:        "slack",
+		ProvenPrivateRoute: strings.HasPrefix(slackChannel, "D"),
+		UserID:             slackUser,
+		ChannelInstanceID:  c.instanceID,
+		Text:               text,
+		Caps:               channel.CapStreaming | channel.CapMarkdown | channel.CapButtons | channel.CapReactions | channel.CapVerbatim,
 	}
 
 	// Look up username (cached to avoid blocking the event loop on every msg).
@@ -401,8 +406,10 @@ func (c *Channel) processMessage(parentCtx context.Context, handler channel.Mess
 		c.addReaction("hourglass_flowing_sand", meta.channelID, meta.inboundTS)
 	}
 
-	handlerCtx, presentation := channel.WithResponsePresentation(context.WithoutCancel(parentCtx))
+	requestCtx, request := channel.BeginDiagnosticRequest(context.WithoutCancel(parentCtx), c.diagnostics, msg)
+	handlerCtx, presentation := channel.WithResponsePresentation(requestCtx)
 	response, err := handler(handlerCtx, msg)
+	defer request.Finish(err)
 
 	if meta != nil && meta.inboundTS != "" {
 		c.removeReaction("hourglass_flowing_sand", meta.channelID, meta.inboundTS)
@@ -428,10 +435,10 @@ func (c *Channel) processMessage(parentCtx context.Context, handler channel.Mess
 		return
 	}
 	if c.rememberSvc != nil && response != "" && err == nil && !skipBookmark && msg.ResolvedUserID != "" {
-		c.sendResponseWithBookmark(parentCtx, msg.ChatID, response, msg.ResolvedUserID)
+		c.sendResponseWithBookmark(handlerCtx, msg.ChatID, response, msg.ResolvedUserID)
 		return
 	}
-	c.sendResponse(parentCtx, msg.ChatID, response)
+	c.sendResponse(handlerCtx, msg.ChatID, response)
 }
 
 // handleInteraction processes Block Kit interactive components.
@@ -517,7 +524,7 @@ func (c *Channel) SendMessage(ctx context.Context, chatID, text string) error {
 		if meta.threadTS != "" {
 			opts = append(opts, slackapi.MsgOptionTS(meta.threadTS))
 		}
-		if _, _, err := c.client.PostMessage(meta.channelID, opts...); err != nil {
+		if _, err := c.postDiagnostic(ctx, meta.channelID, opts...); err != nil {
 			c.logger.Error("slack: failed to send message", zap.Error(err))
 			return err
 		}
@@ -527,15 +534,18 @@ func (c *Channel) SendMessage(ctx context.Context, chatID, text string) error {
 
 // streamUpdate edits a streamed message, logging (not dropping) failures so the
 // write layer can observe errors like not_in_channel / channel_not_found.
-func (c *Channel) streamUpdate(channelID, ts string, opts ...slackapi.MsgOption) {
-	if _, _, _, err := c.client.UpdateMessage(channelID, ts, opts...); err != nil {
+func (c *Channel) streamUpdate(ctx context.Context, channelID, ts string, opts ...slackapi.MsgOption) {
+	if err := channel.DiagnosticDelivery(ctx, "slack_update", func(work context.Context) (bool, error) {
+		nativeChannel, nativeTS, _, sendErr := c.client.UpdateMessageContext(work, channelID, ts, opts...)
+		return sendErr == nil && nativeChannel != "" && nativeTS != "", sendErr
+	}); err != nil {
 		c.logger.Warn("slack: stream edit failed", zap.String("channel", channelID), zap.Error(err))
 	}
 }
 
 // streamPost posts a follow-up chunk during streaming, logging failures.
-func (c *Channel) streamPost(channelID string, opts ...slackapi.MsgOption) {
-	if _, _, err := c.client.PostMessage(channelID, opts...); err != nil {
+func (c *Channel) streamPost(ctx context.Context, channelID string, opts ...slackapi.MsgOption) {
+	if _, err := c.postDiagnostic(ctx, channelID, opts...); err != nil {
 		c.logger.Warn("slack: stream post failed", zap.String("channel", channelID), zap.Error(err))
 	}
 }
@@ -556,7 +566,7 @@ func (c *Channel) StartStream(ctx context.Context, chatID string, _ int) (func(s
 		opts = append(opts, slackapi.MsgOptionTS(meta.threadTS))
 	}
 
-	_, ts, err := c.client.PostMessage(meta.channelID, opts...)
+	ts, err := c.postDiagnostic(ctx, meta.channelID, opts...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("sending initial slack message: %w", err)
 	}
@@ -573,7 +583,7 @@ func (c *Channel) StartStream(ctx context.Context, chatID string, _ int) (func(s
 			return
 		}
 		truncated := truncateRunes(text, maxMessageLen)
-		c.streamUpdate(meta.channelID, ts, slackapi.MsgOptionText(truncated, false))
+		c.streamUpdate(ctx, meta.channelID, ts, slackapi.MsgOptionText(truncated, false))
 		lastEditNs.Store(time.Now().UnixNano())
 	}
 
@@ -581,17 +591,17 @@ func (c *Channel) StartStream(ctx context.Context, chatID string, _ int) (func(s
 		done.Store(true)
 		mrkdwn := ToMrkdwn(text)
 		if len(mrkdwn) <= maxMessageLen {
-			c.streamUpdate(meta.channelID, ts, slackapi.MsgOptionText(mrkdwn, false))
+			c.streamUpdate(ctx, meta.channelID, ts, slackapi.MsgOptionText(mrkdwn, false))
 		} else {
 			chunks := splitMessage(mrkdwn, maxMessageLen)
 			if len(chunks) > 0 {
-				c.streamUpdate(meta.channelID, ts, slackapi.MsgOptionText(chunks[0], false))
+				c.streamUpdate(ctx, meta.channelID, ts, slackapi.MsgOptionText(chunks[0], false))
 				for _, chunk := range chunks[1:] {
 					sendOpts := []slackapi.MsgOption{slackapi.MsgOptionText(chunk, false)}
 					if meta.threadTS != "" {
 						sendOpts = append(sendOpts, slackapi.MsgOptionTS(meta.threadTS))
 					}
-					c.streamPost(meta.channelID, sendOpts...)
+					c.streamPost(ctx, meta.channelID, sendOpts...)
 				}
 			}
 		}
@@ -620,7 +630,7 @@ func (c *Channel) StartStreamWithBookmark(ctx context.Context, chatID string, re
 		opts = append(opts, slackapi.MsgOptionTS(meta.threadTS))
 	}
 
-	_, ts, err := c.client.PostMessage(meta.channelID, opts...)
+	ts, err := c.postDiagnostic(ctx, meta.channelID, opts...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("sending initial slack message: %w", err)
 	}
@@ -637,7 +647,7 @@ func (c *Channel) StartStreamWithBookmark(ctx context.Context, chatID string, re
 			return
 		}
 		truncated := truncateRunes(text, maxMessageLen)
-		c.streamUpdate(meta.channelID, ts, slackapi.MsgOptionText(truncated, false))
+		c.streamUpdate(ctx, meta.channelID, ts, slackapi.MsgOptionText(truncated, false))
 		lastEditNs.Store(time.Now().UnixNano())
 	}
 
@@ -662,7 +672,7 @@ func (c *Channel) StartStreamWithBookmark(ctx context.Context, chatID string, re
 		}
 		blocks = append(blocks, slackapi.NewActionBlock("bookmark_actions", btn))
 
-		c.streamUpdate(meta.channelID, ts, slackapi.MsgOptionBlocks(blocks...))
+		c.streamUpdate(ctx, meta.channelID, ts, slackapi.MsgOptionBlocks(blocks...))
 
 		c.remembers.store(actionID, &rememberEntry{
 			slackChannel: meta.channelID,
@@ -936,7 +946,7 @@ func (c *Channel) sendResponseWithBookmark(ctx context.Context, chatID, text, re
 		if meta.threadTS != "" {
 			opts = append(opts, slackapi.MsgOptionTS(meta.threadTS))
 		}
-		if _, _, err := c.client.PostMessage(meta.channelID, opts...); err != nil {
+		if _, err := c.postDiagnostic(ctx, meta.channelID, opts...); err != nil {
 			c.logger.Error("slack: failed to send intermediate chunk", zap.Error(err))
 		}
 	}
@@ -961,7 +971,7 @@ func (c *Channel) sendResponseWithBookmark(ctx context.Context, chatID, text, re
 	if meta.threadTS != "" {
 		opts = append(opts, slackapi.MsgOptionTS(meta.threadTS))
 	}
-	_, ts, err := c.client.PostMessage(meta.channelID, opts...)
+	ts, err := c.postDiagnostic(ctx, meta.channelID, opts...)
 	if err != nil {
 		c.logger.Error("slack: failed to send response", zap.Error(err))
 		return
@@ -997,8 +1007,21 @@ func (c *Channel) sendResponse(ctx context.Context, chatID, text string) {
 		if meta.threadTS != "" {
 			opts = append(opts, slackapi.MsgOptionTS(meta.threadTS))
 		}
-		if _, _, err := c.client.PostMessage(meta.channelID, opts...); err != nil {
+		if _, err := c.postDiagnostic(ctx, meta.channelID, opts...); err != nil {
 			c.logger.Error("slack: failed to send response", zap.Error(err))
 		}
 	}
+}
+
+// SetDiagnostics attaches private request observation before channel startup.
+func (c *Channel) SetDiagnostics(service *diagnostics.Service) { c.diagnostics = service }
+
+func (c *Channel) postDiagnostic(ctx context.Context, channelID string, opts ...slackapi.MsgOption) (nativeTS string, resultErr error) {
+	var nativeChannel string
+	resultErr = channel.DiagnosticDelivery(ctx, "slack_post", func(work context.Context) (bool, error) {
+		var sendErr error
+		nativeChannel, nativeTS, sendErr = c.client.PostMessageContext(work, channelID, opts...)
+		return sendErr == nil && nativeChannel != "" && nativeTS != "", sendErr
+	})
+	return
 }

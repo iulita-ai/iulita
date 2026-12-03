@@ -9,6 +9,9 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+	"github.com/iulita-ai/iulita/internal/skill"
 )
 
 // Client provides access to the Craft REST API.
@@ -72,6 +75,9 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, resu
 		req.Header.Set("Content-Type", "application/json")
 	}
 
+	if admissionErr := skill.NativeReserve(ctx); admissionErr != nil {
+		return admissionErr
+	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("request failed: %w", err)
@@ -84,11 +90,27 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, resu
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		skill.NativeStatusFailure(ctx, resp.StatusCode)
 		return fmt.Errorf("API returned status %d: %s", resp.StatusCode, string(respBody))
 	}
 
+	var rejection struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(respBody, &rejection) == nil && len(rejection.Error) > 0 && string(rejection.Error) != "null" {
+		skill.NativeCause(ctx, diagnostics.CategoryProvider, "provider_rejected", true)
+		return fmt.Errorf("craft rejected the operation")
+	}
 	if result != nil {
+		var envelope struct {
+			Items json.RawMessage `json:"items"`
+		}
+		if json.Unmarshal(respBody, &envelope) != nil || len(envelope.Items) == 0 || string(envelope.Items) == "null" {
+			skill.NativeIncomplete(ctx)
+			return fmt.Errorf("incomplete craft response")
+		}
 		if err := json.Unmarshal(respBody, result); err != nil {
+			skill.NativeIncomplete(ctx)
 			return fmt.Errorf("decoding response: %w", err)
 		}
 	}
@@ -107,6 +129,9 @@ func (c *Client) doMarkdown(ctx context.Context, method, path string) (string, e
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 
+	if admissionErr := skill.NativeReserve(ctx); admissionErr != nil {
+		return "", admissionErr
+	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("request failed: %w", err)
@@ -119,6 +144,7 @@ func (c *Client) doMarkdown(ctx context.Context, method, path string) (string, e
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		skill.NativeStatusFailure(ctx, resp.StatusCode)
 		return "", fmt.Errorf("API returned status %d: %s", resp.StatusCode, string(body))
 	}
 	return string(body), nil
@@ -230,7 +256,8 @@ func (c *Client) CreateDocument(ctx context.Context, title, markdown, folderID s
 	if err := c.doJSON(ctx, http.MethodPost, "/documents", body, &resp); err != nil {
 		return "", err
 	}
-	if len(resp.Items) == 0 {
+	if len(resp.Items) == 0 || resp.Items[0].ID == "" {
+		skill.NativeIncomplete(ctx)
 		return "", fmt.Errorf("no document ID returned")
 	}
 	return resp.Items[0].ID, nil
@@ -286,7 +313,8 @@ func (c *Client) CreateTask(ctx context.Context, content, scheduleDate string) (
 	if err := c.doJSON(ctx, http.MethodPost, "/tasks", body, &resp); err != nil {
 		return "", err
 	}
-	if len(resp.Items) == 0 {
+	if len(resp.Items) == 0 || resp.Items[0].ID == "" {
+		skill.NativeIncomplete(ctx)
 		return "", fmt.Errorf("no task ID returned")
 	}
 	return resp.Items[0].ID, nil

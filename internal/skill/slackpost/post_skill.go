@@ -16,6 +16,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+
 	"go.uber.org/zap"
 
 	slackch "github.com/iulita-ai/iulita/internal/channel/slack"
@@ -95,16 +97,21 @@ type postInput struct {
 }
 
 // Execute runs the draft/auto posting flow.
-func (s *PostSkill) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+func (s *PostSkill) Execute(ctx context.Context, raw json.RawMessage) (nativeText string, nativeErr error) {
+	ctx, finishNative := skill.NativeAction(ctx, s.Name(), raw)
+	defer func() { finishNative(nativeErr) }()
 	var in postInput
 	if err := json.Unmarshal(raw, &in); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("invalid input: %w", err)
 	}
 	if s.poster == nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryConfiguration, "not_configured")
 		return "Slack posting is not available.", nil
 	}
 	in.Channel = strings.TrimSpace(in.Channel)
 	if in.Channel == "" || strings.TrimSpace(in.Text) == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("channel and text are required")
 	}
 
@@ -114,12 +121,14 @@ func (s *PostSkill) Execute(ctx context.Context, raw json.RawMessage) (string, e
 	if matched, pattern := security.Contains(in.Text + "\n" + in.Provenance); matched {
 		s.writeAudit(ctx, "slack.post.blocked_secret", in, "blocked_secret", false)
 		s.logger.Warn("slack_post refused: suspected secret", zap.String("pattern", pattern))
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "policy_denied")
 		return "I won't post that — it looks like it contains a credential or secret.", nil
 	}
 
 	mode := s.poster.WriteMode(ctx, in.Channel)
 	if mode == "off" {
 		s.writeAudit(ctx, "slack.post.denied", in, "denied", false)
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "access_unavailable")
 		return fmt.Sprintf("Posting to channel %s isn't allowed. Ask the owner to add it to the bot's write channels in Settings.", in.Channel), nil
 	}
 
@@ -151,25 +160,43 @@ func (s *PostSkill) runDraft(ctx context.Context, in postInput) (string, error) 
 		// failure is reported to the user, not surfaced as a tool error (which
 		// would make the loop retry).
 		s.writeAudit(ctx, "slack.post.approval_failed", in, "approval_failed", false)
+		skill.NativeBlocked(ctx, diagnostics.CategoryConfirmation, "confirmation_unavailable")
 		return "I couldn't get your approval to post, so I didn't post anything.", nil //nolint:nilerr // intentional: report, don't retry
 	}
 	if answer != "approve" {
 		s.writeAudit(ctx, "slack.post.discarded", in, "discarded", false)
+		skill.NativeBlocked(ctx, diagnostics.CategoryConfirmation, "confirmation_rejected")
 		return "Okay, I discarded the draft — nothing was posted.", nil
+	}
+	if admissionErr := skill.NativeReserve(ctx); admissionErr != nil {
+		return "", admissionErr
 	}
 	ts, err := s.poster.PostToChannel(ctx, in.Channel, in.Text)
 	if err != nil {
 		return s.postError(ctx, in, err, "draft_approved")
 	}
+	if ts == "" {
+		skill.NativeIncomplete(ctx)
+		return "", fmt.Errorf("slack acknowledgement missing")
+	}
+	skill.NativeProof(ctx, diagnostics.VerifyProviderAck, diagnostics.EffectRemoteWrite, "native-delivery-ack-v1")
 	s.writeAudit(ctx, "slack.post.sent", in, "draft_approved", true)
 	return fmt.Sprintf("Posted to %s (ts %s).", in.Channel, ts), nil
 }
 
 func (s *PostSkill) runAuto(ctx context.Context, in postInput) (string, error) {
+	if admissionErr := skill.NativeReserve(ctx); admissionErr != nil {
+		return "", admissionErr
+	}
 	ts, err := s.poster.PostToChannel(ctx, in.Channel, in.Text)
 	if err != nil {
 		return s.postError(ctx, in, err, "auto")
 	}
+	if ts == "" {
+		skill.NativeIncomplete(ctx)
+		return "", fmt.Errorf("slack acknowledgement missing")
+	}
+	skill.NativeProof(ctx, diagnostics.VerifyProviderAck, diagnostics.EffectRemoteWrite, "native-delivery-ack-v1")
 	s.writeAudit(ctx, "slack.post.sent", in, "auto", true)
 	return fmt.Sprintf("Posted to %s (ts %s).", in.Channel, ts), nil
 }
@@ -180,16 +207,20 @@ func (s *PostSkill) postError(ctx context.Context, in postInput, err error, deci
 	switch {
 	case errors.Is(err, slackch.ErrGuardrailBlocked):
 		s.writeAudit(ctx, "slack.post.blocked_guardrail", in, decision, false)
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "policy_denied")
 		return "That post is blocked by a guardrail right now (rate limit or quiet hours). Try again later.", nil
 	case errors.Is(err, slackch.ErrSecretDetected):
 		s.writeAudit(ctx, "slack.post.blocked_secret", in, decision, false)
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "policy_denied")
 		return "I won't post that — it looks like it contains a credential or secret.", nil
 	case errors.Is(err, slackch.ErrWriteDenied):
 		s.writeAudit(ctx, "slack.post.denied", in, decision, false)
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "access_unavailable")
 		return fmt.Sprintf("Posting to channel %s isn't allowed.", in.Channel), nil
 	default:
 		s.writeAudit(ctx, "slack.post.error", in, decision, false)
 		s.logger.Warn("slack_post failed", zap.Error(err))
+		skill.NativeFailure(ctx, err)
 		return "Sorry, posting to Slack failed. Try again.", nil
 	}
 }

@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+
 	"go.uber.org/zap"
 
 	"github.com/iulita-ai/iulita/internal/agent"
@@ -164,18 +166,23 @@ func (s *Skill) InputSchema() json.RawMessage {
 }
 
 // Execute runs the multi-agent orchestration.
-func (s *Skill) Execute(ctx context.Context, input json.RawMessage) (string, error) {
+func (s *Skill) Execute(ctx context.Context, input json.RawMessage) (nativeText string, nativeErr error) {
+	ctx, finishNative := skpkg.NativeAction(ctx, s.Name(), input)
+	defer func() { finishNative(nativeErr) }()
 	var inp orchestrateInput
 	if err := json.Unmarshal(input, &inp); err != nil {
+		skpkg.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("invalid input: %w", err)
 	}
 
 	if len(inp.Agents) == 0 {
+		skpkg.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "error: at least one agent is required", nil
 	}
 
 	// Depth check — sub-agents cannot spawn further sub-agents.
 	if agent.DepthFrom(ctx) >= agent.MaxDepth {
+		skpkg.NativeBlocked(ctx, diagnostics.CategoryPolicy, "policy_denied")
 		return "error: sub-agents cannot spawn further sub-agents (max depth exceeded)", nil
 	}
 
@@ -219,9 +226,16 @@ func (s *Skill) Execute(ctx context.Context, input json.RawMessage) (string, err
 	orch := agent.NewOrchestrator(s.provider, s.registry, s.notifier, s.bus, s.logger)
 	results, err := orch.Run(ctx, chatID, specs, budget)
 	if err != nil {
+		skpkg.NativeFailure(ctx, err)
 		return fmt.Sprintf("orchestration failed: %v", err), nil
 	}
 
+	for _, child := range results {
+		if child.Err != nil {
+			skpkg.NativePartial(ctx)
+			break
+		}
+	}
 	// Format results as structured markdown.
 	return formatResults(results), nil
 }

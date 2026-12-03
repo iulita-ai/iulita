@@ -147,6 +147,8 @@ type CredentialManager interface {
 // Config holds dependencies for the dashboard server.
 type Config struct {
 	Diagnostics            *diagnostics.Service
+	DiagnosticRuntime      DiagnosticPlanner
+	DiagnosticMetrics      http.Handler
 	MCP                    *mcpclient.Service
 	MCPOAuthRedirect       string
 	RemoteAccess           *remoteaccess.Service
@@ -188,6 +190,9 @@ type Config struct {
 // Server serves the dashboard API and embedded SPA.
 type Server struct {
 	diagnostics            *diagnostics.Service
+	diagnosticRuntime      DiagnosticPlanner
+	diagnosticMetrics      http.Handler
+	diagnosticRequests     diagnosticRequestLimiter
 	mcp                    *mcpclient.Service
 	mcpOAuthRedirect       string
 	terminalTickets        *terminalTicketStore
@@ -231,8 +236,10 @@ type Server struct {
 // New creates a new dashboard server.
 func New(cfg Config) *Server {
 	s := &Server{
-		diagnostics: cfg.Diagnostics,
-		mcp:         cfg.MCP, mcpOAuthRedirect: cfg.MCPOAuthRedirect,
+		diagnostics:       cfg.Diagnostics,
+		diagnosticRuntime: cfg.DiagnosticRuntime,
+		diagnosticMetrics: cfg.DiagnosticMetrics,
+		mcp:               cfg.MCP, mcpOAuthRedirect: cfg.MCPOAuthRedirect,
 		terminalTickets:        newTerminalTicketStore(),
 		remoteConfirms:         newRemoteConfirmations(),
 		remoteAccess:           cfg.RemoteAccess,
@@ -296,6 +303,7 @@ func New(cfg Config) *Server {
 	})
 
 	api := app.Group("/api")
+	api.Use(s.diagnosticResponseBoundary)
 
 	// Restore the default small-body protection that the raised global BodyLimit
 	// removes: reject oversized request bodies on every API route EXCEPT the import
@@ -371,9 +379,8 @@ func New(cfg Config) *Server {
 		s.registerMCP(api)
 	}
 	if s.diagnostics != nil && s.authService != nil {
-		api.Get("/diagnostics", s.handleDiagnostics)
-		api.Get("/diagnostics/:id", s.handleDiagnostic)
-		api.Get("/diagnostic-status", s.handleDiagnosticStatus)
+		s.registerDiagnosticRoutes(api)
+		api.Get("/diagnostic-status", s.diagnosticRequestAccess, s.handleDiagnosticStatus)
 	}
 	if s.telegramBusiness != nil && s.authService != nil {
 		s.registerTelegramBusiness(api)

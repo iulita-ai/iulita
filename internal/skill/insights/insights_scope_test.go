@@ -3,9 +3,11 @@ package insights
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/skill"
 	"github.com/iulita-ai/iulita/internal/storage/sqlite"
@@ -48,5 +50,30 @@ func TestListInsights_UserScoped(t *testing.T) {
 	}
 	if !strings.Contains(out, "Batch related API calls") {
 		t.Errorf("insight content missing: %q", out)
+	}
+}
+
+func TestPromoteDiagnosticRequiresLiveOwnedPostcondition(t *testing.T) {
+	store := newInsightStore(t)
+	ctx := skill.WithUserID(skill.WithChatID(context.Background(), "chat"), "owner")
+	own := &domain.Insight{UserID: "owner", Content: "synthetic own insight", Quality: 4}
+	foreign := &domain.Insight{UserID: "other", Content: "synthetic foreign insight", Quality: 4}
+	if err := store.SaveInsight(ctx, own); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveInsight(ctx, foreign); err != nil {
+		t.Fatal(err)
+	}
+	tool := NewPromote(store)
+	for _, id := range []int64{999999, foreign.ID} {
+		raw := json.RawMessage(fmt.Sprintf(`{"id":%d}`, id))
+		result, err := skill.Invoke(ctx, tool, raw)
+		if err == nil || result.Diagnostic == nil || result.Diagnostic.Outcome == diagnostics.OutcomeSucceeded {
+			t.Fatalf("missing/foreign insight verified=%+v %v", result, err)
+		}
+	}
+	result, err := skill.Invoke(ctx, tool, json.RawMessage(fmt.Sprintf(`{"id":%d}`, own.ID)))
+	if err != nil || result.Diagnostic == nil || !result.Diagnostic.Confirmed(diagnostics.VerifyAcceptancePredicate) {
+		t.Fatalf("owned insight not verified=%+v %v", result, err)
 	}
 }

@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+
 	"github.com/iulita-ai/iulita/internal/skill"
 	"github.com/iulita-ai/iulita/internal/storage"
 )
@@ -53,13 +55,17 @@ type statsInput struct {
 }
 
 // Execute implements skill.Skill.
-func (s *TokenStatsSkill) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+func (s *TokenStatsSkill) Execute(ctx context.Context, raw json.RawMessage) (nativeText string, nativeErr error) {
+	ctx, finishNative := skill.NativeAction(ctx, s.Name(), raw)
+	defer func() { finishNative(nativeErr) }()
 	if skill.UserRoleFrom(ctx) != "admin" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "access_unavailable")
 		return "Token usage statistics are only available to administrators.", nil
 	}
 
 	var in statsInput
 	if err := json.Unmarshal(raw, &in); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("invalid input: %w", err)
 	}
 

@@ -417,6 +417,12 @@ func (r *Runner) executeToolChecked(ctx context.Context, tc llm.ToolCall) (wireR
 		}, nil
 	}
 
+	if readOnlyTools(ctx) {
+		action, reviewed := skill.DiagnosticActionFor(tc.Name, tc.Input)
+		if !r.registry.IsBuiltin(tc.Name) || !reviewed || action.Effect != diagnostics.EffectNone {
+			return llm.ToolResult{ToolCallID: tc.ID, Content: "error: unattended jobs permit only reviewed read actions", IsError: true}, nil
+		}
+	}
 	if scope, ok := s.(skill.MainLoopOnly); ok && scope.MainLoopOnly() {
 		return llm.ToolResult{ToolCallID: tc.ID, Content: "error: tool is only available in the main conversation", IsError: true}, nil
 	}

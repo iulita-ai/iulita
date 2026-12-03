@@ -44,7 +44,7 @@ func (c *Channel) bufferedStream(ctx context.Context, key string, replyTo int, o
 		if channel.HasResponsePresentation(ctx) {
 			return
 		}
-		if ctx.Err() != nil {
+		if channel.GuardDiagnosticDelivery(ctx) != nil {
 			return
 		}
 		var recheckErr error
@@ -54,7 +54,10 @@ func (c *Channel) bufferedStream(ctx context.Context, key string, replyTo int, o
 		}
 		locale := i18n.LocaleFrom(ctx).String()
 		neutral := func() {
-			c.sendSingleMessage(target.ChatID, i18n.T(ctx, "TelegramErrorResponse"), replyTo, target.ThreadID)
+			_, sendErr := c.sendHTMLContext(ctx, target.ChatID, i18n.T(ctx, "TelegramErrorResponse"), replyTo, nil, "", target.ThreadID)
+			if sendErr != nil {
+				c.noteFailure("Telegram stream notification failed", sendErr)
+			}
 		}
 		if reject {
 			neutral()
@@ -76,9 +79,9 @@ func (c *Channel) bufferedStream(ctx context.Context, key string, replyTo int, o
 		}
 		safe := security.RedactPaymentData(text)
 		if owner != "" && c.rememberSvc != nil {
-			c.sendResponseWithBookmark(target.ChatID, safe, replyTo, key, owner, locale)
+			c.sendResponseWithBookmarkContext(ctx, target.ChatID, safe, replyTo, key, owner, locale)
 		} else {
-			c.sendResponse(target.ChatID, safe, replyTo, target.ThreadID)
+			c.sendResponseContext(ctx, target.ChatID, safe, replyTo, target.ThreadID)
 		}
 	}
 	if target.ChatID == 0 {

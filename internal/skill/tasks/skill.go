@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+
 	"github.com/iulita-ai/iulita/internal/skill"
 	"go.uber.org/zap"
 )
@@ -131,15 +133,20 @@ type tasksInput struct {
 	ProviderInput json.RawMessage `json:"provider_input"`
 }
 
-func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+// Execute validates and performs the native action with bounded diagnostic evidence.
+func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (nativeText string, nativeErr error) {
+	ctx, finishNative := skill.NativeAction(ctx, s.Name(), raw)
+	defer func() { finishNative(nativeErr) }()
 	var in tasksInput
 	if err := json.Unmarshal(raw, &in); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("invalid input: %w", err)
 	}
 
 	available := s.availableProviders()
 	if len(available) == 0 {
 		s.logger.Debug("tasks meta-skill: no providers available")
+		skill.NativeBlocked(ctx, diagnostics.CategoryConfiguration, "not_configured")
 		return "No task providers are connected. Configure at least one of: Todoist (API token), Google Tasks (OAuth2), or Craft (API key) in Settings.", nil
 	}
 
@@ -165,6 +172,7 @@ func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error
 	case "provider":
 		return s.providerAction(ctx, in, available)
 	default:
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("unknown action %q (use: overview, list, create, complete, provider)", in.Action)
 	}
 }
@@ -207,16 +215,21 @@ func (s *Skill) overview(ctx context.Context, in tasksInput, available []provide
 	}
 	fmt.Fprintf(&b, "Connected providers: %s\n\n", strings.Join(names, ", "))
 
+	partial := false
 	for _, pe := range available {
 		input := s.buildListInput(pe.displayName, in.Filter)
-		result, err := pe.provider.Execute(ctx, input)
+		result, err := executeProvider(ctx, pe.provider, input, true)
 		if err != nil {
+			partial = true
 			fmt.Fprintf(&b, "### %s\n\nError: %v\n\n", pe.displayName, err)
 			continue
 		}
 		fmt.Fprintf(&b, "### %s\n\n%s\n\n", pe.displayName, result)
 	}
 
+	if partial {
+		skill.NativePartial(ctx)
+	}
 	return b.String(), nil
 }
 
@@ -232,11 +245,12 @@ func (s *Skill) list(ctx context.Context, in tasksInput, available []providerEnt
 	}
 
 	input := s.buildListInput(pe.displayName, in.Filter)
-	return pe.provider.Execute(ctx, input)
+	return executeProvider(ctx, pe.provider, input, false)
 }
 
 func (s *Skill) create(ctx context.Context, in tasksInput, available []providerEntry) (string, error) {
 	if in.Content == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("content is required for create action")
 	}
 
@@ -255,7 +269,7 @@ func (s *Skill) create(ctx context.Context, in tasksInput, available []providerE
 	}
 
 	input := s.buildCreateInput(pe.displayName, in)
-	result, err := pe.provider.Execute(ctx, input)
+	result, err := executeProvider(ctx, pe.provider, input, false)
 	if err != nil {
 		return "", err
 	}
@@ -264,9 +278,11 @@ func (s *Skill) create(ctx context.Context, in tasksInput, available []providerE
 
 func (s *Skill) complete(ctx context.Context, in tasksInput, available []providerEntry) (string, error) {
 	if in.TaskID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("task_id is required for complete action")
 	}
 	if in.Provider == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("provider is required for complete action (specify which service the task belongs to)")
 	}
 
@@ -276,7 +292,7 @@ func (s *Skill) complete(ctx context.Context, in tasksInput, available []provide
 	}
 
 	input := s.buildCompleteInput(pe.displayName, in.TaskID)
-	result, err := pe.provider.Execute(ctx, input)
+	result, err := executeProvider(ctx, pe.provider, input, false)
 	if err != nil {
 		return "", err
 	}
@@ -285,6 +301,7 @@ func (s *Skill) complete(ctx context.Context, in tasksInput, available []provide
 
 func (s *Skill) providerAction(ctx context.Context, in tasksInput, available []providerEntry) (string, error) {
 	if in.Provider == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("provider is required for provider action")
 	}
 
@@ -294,10 +311,11 @@ func (s *Skill) providerAction(ctx context.Context, in tasksInput, available []p
 	}
 
 	if in.ProviderInput == nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("provider_input is required for provider action")
 	}
 
-	result, err := pe.provider.Execute(ctx, in.ProviderInput)
+	result, err := executeProvider(ctx, pe.provider, in.ProviderInput, false)
 	if err != nil {
 		return "", err
 	}
@@ -379,4 +397,27 @@ func (s *Skill) buildCompleteInput(provider, taskID string) json.RawMessage {
 func mustJSON(v any) json.RawMessage {
 	data, _ := json.Marshal(v)
 	return data
+}
+
+// executeProvider keeps original provider identity and uses shared invocation,
+// including rich results and negative semantic outcomes behind nil Go errors.
+func executeProvider(ctx context.Context, provider Provider, input json.RawMessage, aggregate bool) (string, error) {
+	original, reviewed := provider.(skill.Skill)
+	if !reviewed {
+		skill.NativeIncomplete(ctx)
+		return provider.Execute(ctx, input)
+	}
+	result, err := skill.Invoke(ctx, original, input)
+	if result.Diagnostic == nil {
+		skill.NativeIncomplete(ctx)
+		return result.Text, err
+	}
+	if !aggregate {
+		skill.RecordNativeResult(ctx, *result.Diagnostic)
+		return result.Text, err
+	}
+	if result.Diagnostic.Outcome != diagnostics.OutcomeSucceeded || result.Diagnostic.VerificationScope != diagnostics.VerifyResourceReadback {
+		skill.NativePartial(ctx)
+	}
+	return result.Text, err
 }

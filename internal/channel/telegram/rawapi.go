@@ -2,6 +2,7 @@ package telegram
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
+	"github.com/iulita-ai/iulita/internal/channel"
 	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/security"
 	"go.uber.org/zap"
@@ -149,6 +151,22 @@ func (t *sentTracker) deletable(chatID int64) []int {
 // falling back to plain text when Telegram rejects the HTML. Returns the sent
 // message ID.
 func (c *Channel) sendHTML(chatID int64, html string, replyTo int, markup models.ReplyMarkup, effectID string, threadID ...int) (int, error) {
+	return c.sendHTMLContext(context.Background(), chatID, html, replyTo, markup, effectID, threadID...)
+}
+
+func (c *Channel) sendTelegramMessage(ctx context.Context, params *bot.SendMessageParams) (message *models.Message, resultErr error) {
+	resultErr = channel.DiagnosticDelivery(ctx, "telegram_send", func(work context.Context) (bool, error) {
+		var err error
+		message, err = c.bot.SendMessage(work, params)
+		if errors.Is(err, bot.ErrorBadRequest) || errors.Is(err, bot.ErrorForbidden) {
+			return false, channel.RejectedDelivery(err)
+		}
+		return err == nil && message != nil && message.ID > 0, err
+	})
+	return message, resultErr
+}
+
+func (c *Channel) sendHTMLContext(ctx context.Context, chatID int64, html string, replyTo int, markup models.ReplyMarkup, effectID string, threadID ...int) (int, error) {
 	if len(threadID) > 0 && threadID[0] > 0 {
 		if s, ok := c.store.(topicStore); ok {
 			guard, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -184,16 +202,19 @@ func (c *Channel) sendHTML(chatID int64, html string, replyTo int, markup models
 	if effectID != "" {
 		p.MessageEffectID = effectID
 	}
-	m, err := c.bot.SendMessage(context.Background(), p)
+	m, err := c.sendTelegramMessage(ctx, p)
 	if err != nil {
 		if missingTelegramTopic(err) {
 			cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			return 0, c.observeMissingTopic(cleanup, chatID, p.MessageThreadID, err)
 		}
-		c.logger.Debug("html send failed, retrying as plain text", zap.Error(err))
+		if !errors.Is(err, bot.ErrorBadRequest) {
+			return 0, err
+		}
+		c.logger.Debug("html send rejected, retrying as plain text")
 		p.ParseMode = ""
-		m, err = c.bot.SendMessage(context.Background(), p)
+		m, err = c.sendTelegramMessage(ctx, p)
 		if err != nil {
 			if missingTelegramTopic(err) {
 				cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -204,7 +225,12 @@ func (c *Channel) sendHTML(chatID int64, html string, replyTo int, markup models
 			return 0, err
 		}
 	}
-	c.sentMsgs.record(chatID, m.ID, html, threadID...)
+	if m == nil || m.ID <= 0 {
+		return 0, fmt.Errorf("telegram acknowledgement unavailable")
+	}
+	if c.sentMsgs != nil {
+		c.sentMsgs.record(chatID, m.ID, html, threadID...)
+	}
 	return m.ID, nil
 }
 
@@ -235,6 +261,9 @@ func (c *Channel) editHTML(chatID int64, msgID int, html string, markup models.R
 // history for other members). Used for secret-looking replies so credentials
 // do not become public if delivery fails. Sensitive text is never cached.
 func (c *Channel) sendEphemeralHTML(chatID, receiverUserID int64, html string, replyTo int, threadID ...int) error {
+	return c.sendEphemeralHTMLContext(context.Background(), chatID, receiverUserID, html, replyTo, threadID...)
+}
+func (c *Channel) sendEphemeralHTMLContext(ctx context.Context, chatID, receiverUserID int64, html string, replyTo int, threadID ...int) error {
 	if receiverUserID <= 0 {
 		return fmt.Errorf("sensitive delivery requires a verified recipient")
 	}
@@ -252,7 +281,7 @@ func (c *Channel) sendEphemeralHTML(chatID, receiverUserID int64, html string, r
 	if replyTo > 0 {
 		p.ReplyParameters = &models.ReplyParameters{MessageID: replyTo}
 	}
-	_, err := c.bot.SendMessage(context.Background(), p)
+	_, err := c.sendTelegramMessage(ctx, p)
 	if err != nil {
 		c.logger.Warn("sensitive delivery failed")
 		return fmt.Errorf("sensitive delivery failed")

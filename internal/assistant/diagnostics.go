@@ -141,19 +141,20 @@ func diagnosticCauseCode(result diagnostics.Result) string {
 func synthesisFailureExplanation(ctx context.Context, exchanges []llm.ToolExchange, failure diagnostics.Result) string {
 	var parts []string
 	seen := map[string]bool{}
+	finalText := diagnosticExplanation(ctx, &failure)
 	for _, exchange := range exchanges {
 		for _, result := range exchange.Results {
 			if result.Diagnostic == nil || result.Diagnostic.Validate() != nil || result.Diagnostic.Outcome == diagnostics.OutcomeUnverified {
 				continue
 			}
 			text := diagnosticExplanation(ctx, result.Diagnostic)
-			if !seen[text] && len(parts) < 4 {
+			if text != finalText && !seen[text] && len(parts) < 4 {
 				parts = append(parts, text)
 				seen[text] = true
 			}
 		}
 	}
-	parts = append(parts, diagnosticExplanation(ctx, &failure))
+	parts = append(parts, finalText)
 	return strings.Join(parts, "\n")
 }
 
@@ -168,4 +169,12 @@ func cloneToolResult(result llm.ToolResult) llm.ToolResult {
 		result.Observation = &cloned
 	}
 	return result
+}
+
+// readOptionalDiagnostic retains existing optional-context fallback while observing native storage failures.
+func readOptionalDiagnostic[T any](ctx context.Context, action string, read func(context.Context) (T, error)) T {
+	callCtx, observation := diagnostics.Begin(ctx, diagnostics.FamilyStorage, action)
+	value, err := read(callCtx)
+	diagnostics.End(callCtx, observation, storageDiagnosticResult(err, false))
+	return value
 }

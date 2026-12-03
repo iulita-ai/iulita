@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/mobile/conversations"
@@ -58,7 +59,20 @@ func (e *Engine) executeTool(ctx context.Context, f conversations.Fence, t Tool,
 	return result.Text, err
 }
 
-func (e *Engine) executeToolResult(ctx context.Context, f conversations.Fence, t Tool, id string, input json.RawMessage, approval bool) (skill.Result, error) {
+func (e *Engine) executeToolResult(ctx context.Context, f conversations.Fence, t Tool, id string, input json.RawMessage, approval bool) (invocation skill.Result, resultErr error) {
+	started := time.Now().UTC()
+	defer func() {
+		if invocation.Observation != nil {
+			return
+		}
+		native := diagnostics.DefaultResult(resultErr)
+		if invocation.Diagnostic != nil {
+			native = diagnostics.Normalize(*invocation.Diagnostic)
+		}
+		callCtx, observation := diagnostics.BeginAt(ctx, diagnostics.FamilyForTool(t.Definition.Name), "invoke", started)
+		finished := diagnostics.End(callCtx, observation, native)
+		invocation.Diagnostic, invocation.Observation = &native, &finished
+	}()
 	if approval {
 		// Keep the approving session live during external I/O as well. A
 		// revoked approval cancels the request; its effect may already exist,

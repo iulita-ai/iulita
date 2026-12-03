@@ -951,13 +951,62 @@ export interface DiagnosticObservation {
 }
 export interface DiagnosticPage { items: DiagnosticObservation[]; next_cursor?: string; observation_quality: string }
 
+export interface DiagnosticScope { conversation_id: string; domain: string; resource_id?: string }
+export interface DiagnosticTarget { operation_id?: string; resource_kind?: string; resource_ref?: string }
+export interface DiagnosticCapability { id: string; family: string; repair: boolean; external: boolean; max_dispatches: number; additional_cost_micros: number; cost_known: boolean; supported: boolean; reason?: string }
+export interface DiagnosticTool {
+  tool: string; state: string; reviewed: boolean; builtin: boolean
+  descriptor: { revision: string; actions: { action: string; coverage: string; verification_scope?: string; active_limit?: string; recovery_limit?: string; postcondition_limit?: string; check_ids: string[]; repair_ids: string[] }[] }
+}
+export interface DiagnosticCapabilities { runtime: { active: boolean; recovery: boolean; target: DiagnosticTarget; checks: DiagnosticCapability[] }; tools: DiagnosticTool[] }
+export interface DiagnosticPlan {
+  id: string; hash: string; revision: number; state: string; run_id?: string; expires_at: string
+  additional_budget_micros: number; reserved_cost_micros: number; dispatches: number
+  steps: { id: string; definition_id: string; repair: boolean; external?: boolean; max_dispatches?: number; cost_known?: boolean; state: string; dispatches: number; reserved_cost_micros: number; result?: DiagnosticObservation['result'] }[]
+}
+export interface DiagnosticExportSelection { operation_id?: string; root_id?: string; limit?: number }
+export interface DiagnosticExportPreview { expected_hash: string; scope_generation: number; records: number; bytes: number; preview: { originals_included: boolean; executable: boolean; observation_quality: string; [key: string]: unknown } }
+
+function diagnosticURL(path: string, scope: DiagnosticScope, target: DiagnosticTarget = {}): string {
+  const query = new URLSearchParams({ domain: scope.domain })
+  if (scope.conversation_id) query.set('conversation_id', scope.conversation_id)
+  if (scope.resource_id) query.set('resource_id', scope.resource_id)
+  Object.entries(target).forEach(([key, value]) => { if (value) query.set(key, value) })
+  return '/api/diagnostics' + path + '?' + query.toString()
+}
+
+// Diagnostic mutations use one frozen body. Only a rejected authentication
+// request may retry after token refresh; transport failures are never replayed.
+async function diagnosticPost<T>(url: string, body: unknown, timeout = 15_000): Promise<T> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeout)
+  const payload = JSON.stringify(body)
+  const send = () => fetch(url, { method: 'POST', headers: { ...authHeaders(), 'Content-Type': 'application/json' }, body: payload, signal: controller.signal })
+  try {
+    const response = await send()
+    try { return await handleResponse<T>(response) }
+    catch (error: unknown) {
+      if (response.status === 401 && error instanceof Error && error.message === 'TOKEN_REFRESHED') return await handleResponse<T>(await send())
+      throw error
+    }
+  } finally { clearTimeout(timer) }
+}
+
 export const api = {
-  getDiagnostics: (conversation = '', cursor = '', domain = 'personal') => {
+  getDiagnostics: (conversation = '', cursor = '', domain = 'personal', resource = '') => {
     const query = new URLSearchParams({ domain })
     if (conversation) query.set('conversation_id', conversation)
     if (cursor) query.set('cursor', cursor)
+    if (resource) query.set('resource_id', resource)
     return get<DiagnosticPage>('/api/diagnostics?' + query.toString())
   },
+  getDiagnosticCapabilities: (scope: DiagnosticScope, target: DiagnosticTarget = {}) => get<DiagnosticCapabilities>(diagnosticURL('/capabilities', scope, target)),
+  proposeDiagnosticPlan: (scope: DiagnosticScope, target: DiagnosticTarget, intent: string, key: string) => diagnosticPost<DiagnosticPlan>(diagnosticURL('/plans', scope), { target, intent, idempotency_key: key }),
+  getDiagnosticPlan: (scope: DiagnosticScope, id: string) => get<DiagnosticPlan>(diagnosticURL('/plans/' + encodeURIComponent(id), scope)),
+  executeDiagnosticPlan: (scope: DiagnosticScope, plan: DiagnosticPlan, key: string) => diagnosticPost<DiagnosticPlan>(diagnosticURL('/plans/' + encodeURIComponent(plan.id) + '/execute', scope), { expected_hash: plan.hash, expected_revision: plan.revision, idempotency_key: key }, 130_000),
+  cancelDiagnosticPlan: (scope: DiagnosticScope, id: string) => diagnosticPost<DiagnosticPlan>(diagnosticURL('/plans/' + encodeURIComponent(id) + '/cancel', scope), {}),
+  previewDiagnosticExport: (scope: DiagnosticScope, selection: DiagnosticExportSelection) => diagnosticPost<DiagnosticExportPreview>(diagnosticURL('/exports/preview', scope), selection),
+  exportDiagnostics: (scope: DiagnosticScope, selection: DiagnosticExportSelection, preview: DiagnosticExportPreview) => diagnosticPost<Record<string, unknown>>(diagnosticURL('/exports', scope), { selection, expected_hash: preview.expected_hash, expected_generation: preview.scope_generation }),
   // Auth
   login: (username: string, password: string) =>
     publicPost<LoginResponse>('/api/auth/login', { username, password }),

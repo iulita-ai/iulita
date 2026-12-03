@@ -5,9 +5,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"unicode/utf8"
+
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 
 	"github.com/iulita-ai/iulita/internal/skill"
 	"github.com/iulita-ai/iulita/internal/translation"
@@ -91,7 +95,14 @@ func decode(data json.RawMessage) (input, error) {
 }
 
 // ExecuteResult validates input and returns a trusted verbatim delivery result.
-func (s *Skill) ExecuteResult(ctx context.Context, data json.RawMessage) (skill.Result, error) {
+func (s *Skill) ExecuteResult(ctx context.Context, data json.RawMessage) (nativeResult skill.Result, nativeErr error) {
+	ctx, finishNative := skill.NativeAction(ctx, s.Name(), data)
+	defer func() {
+		if nativeErr != nil {
+			recordTranslationFailure(ctx, nativeErr)
+		}
+		finishNative(nativeErr)
+	}()
 	in, err := decode(data)
 	if err != nil {
 		return skill.Result{}, err
@@ -100,6 +111,11 @@ func (s *Skill) ExecuteResult(ctx context.Context, data json.RawMessage) (skill.
 	if err != nil {
 		return skill.Result{}, err
 	}
+	if strings.TrimSpace(resp.Text) == "" {
+		skill.NativeIncomplete(ctx)
+		return skill.Result{}, fmt.Errorf("translation response incomplete")
+	}
+	skill.NativeProof(ctx, diagnostics.VerifyAcceptancePredicate, diagnostics.EffectNone, "translation-accepted-v1")
 	return skill.Result{Text: resp.Text, Verbatim: true}, nil
 }
 
@@ -136,3 +152,40 @@ func (*Skill) SafeInputSummary(data json.RawMessage) string {
 var _ skill.ResultExecutor = (*Skill)(nil)
 var _ skill.ExecutionPolicy = (*Skill)(nil)
 var _ skill.SensitiveOutput = (*Skill)(nil)
+
+func recordTranslationFailure(ctx context.Context, err error) {
+	var native *translation.Error
+	if !errors.As(err, &native) {
+		skill.NativeFailure(ctx, err)
+		return
+	}
+	category, code := diagnostics.CategoryProvider, "provider_unavailable"
+	switch native.Code {
+	case "invalid_input", "unsupported_language", "same_language":
+		category, code = diagnostics.CategoryValidation, "invalid_input"
+	case "text_too_long":
+		category, code = diagnostics.CategoryValidation, "input_too_large"
+	case "runtime_unavailable", "not_configured":
+		category, code = diagnostics.CategoryConfiguration, "not_configured"
+	case "forbidden":
+		category, code = diagnostics.CategoryPolicy, "policy_denied"
+	case "auth_failed", "credential_revoked":
+		category, code = diagnostics.CategoryAuthentication, "authentication_failed"
+	case "permission_denied":
+		category, code = diagnostics.CategoryAuthorization, "scope_missing"
+	case "busy", "rate_limited":
+		category, code = diagnostics.CategoryRateLimit, "provider_rate_limited"
+	case "protocol_error", "incomplete_result":
+		category, code = diagnostics.CategoryProtocol, "incomplete_response"
+	case "timeout":
+		category, code = diagnostics.CategoryNetwork, "timeout"
+	}
+	if native.NoCharge() || category == diagnostics.CategoryValidation || category == diagnostics.CategoryConfiguration || category == diagnostics.CategoryPolicy {
+		skill.NativeBlocked(ctx, category, code)
+		return
+	}
+	r := diagnostics.DefaultResult(err)
+	r.Cause = &diagnostics.Cause{Category: category, Code: code}
+	r.EffectKind, r.EffectState = diagnostics.EffectNone, diagnostics.EffectStateNone
+	skill.RecordNativeResult(ctx, r)
+}

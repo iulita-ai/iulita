@@ -77,17 +77,20 @@ func (s *RememberSkill) ExecuteResult(ctx context.Context, raw json.RawMessage) 
 	}
 	var in rememberInput
 	if err := json.Unmarshal(raw, &in); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return result, fmt.Errorf("invalid input: %w", err)
 	}
 
 	chatID := skill.ChatIDFrom(ctx)
 	if chatID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "policy_denied")
 		return result, fmt.Errorf("chat ID not available in context")
 	}
 	userID := skill.UserIDFrom(ctx)
 
 	in.Content = security.RedactSensitiveText(in.Content)
 	if in.Content == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return result, fmt.Errorf("content is required")
 	}
 
@@ -121,8 +124,15 @@ func (s *RememberSkill) ExecuteResult(ctx context.Context, raw json.RawMessage) 
 	}
 
 	if err := s.store.SaveFact(ctx, fact); err != nil {
+		skill.NativeCause(ctx, diagnostics.CategoryLocalResource, "storage_unavailable", true)
 		return result, fmt.Errorf("saving fact: %w", err)
 	}
 
+	if fact.ID <= 0 {
+		r := diagnostics.DefaultResult(nil)
+		r.Outcome = diagnostics.OutcomeUnknown
+		r.Cause = &diagnostics.Cause{Category: diagnostics.CategoryLocalResource, Code: "incomplete_response"}
+		return skill.Result{Text: fmt.Sprintf("Remembered (fact #%d): %s", fact.ID, fact.Content), Diagnostic: &r}, nil
+	}
 	return skill.Result{Text: fmt.Sprintf("Remembered (fact #%d): %s", fact.ID, fact.Content), Diagnostic: proof(true)}, nil
 }

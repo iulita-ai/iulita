@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+
 	"github.com/iulita-ai/iulita/internal/skill"
 	"github.com/iulita-ai/iulita/internal/storage"
 )
@@ -49,9 +51,13 @@ type forgetInput struct {
 	Query string `json:"query"`
 }
 
-func (s *ForgetSkill) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+// Execute validates and performs the native action with bounded diagnostic evidence.
+func (s *ForgetSkill) Execute(ctx context.Context, raw json.RawMessage) (nativeText string, nativeErr error) {
+	ctx, finishNative := skill.NativeAction(ctx, s.Name(), raw)
+	defer func() { finishNative(nativeErr) }()
 	var in forgetInput
 	if err := json.Unmarshal(raw, &in); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("invalid input: %w", err)
 	}
 
@@ -75,6 +81,7 @@ func (s *ForgetSkill) Execute(ctx context.Context, raw json.RawMessage) (string,
 						return "", deleteErr
 					}
 					if !deleted {
+						skill.NativeBlocked(ctx, diagnostics.CategoryLocalResource, "resource_not_found")
 						return "No matching account fact found.", nil
 					}
 					return fmt.Sprintf("Account fact #%d deleted.", in.ID), nil
@@ -83,6 +90,9 @@ func (s *ForgetSkill) Execute(ctx context.Context, raw json.RawMessage) (string,
 					count, deleteErr := accountStore.DeleteAccountFactsByQuery(ctx, owner, in.Query)
 					if deleteErr != nil {
 						return "", deleteErr
+					}
+					if count == 0 {
+						skill.NativeBlocked(ctx, diagnostics.CategoryLocalResource, "resource_not_found")
 					}
 					return fmt.Sprintf("Deleted %d matching account fact(s).", count), nil
 				}
@@ -104,6 +114,7 @@ func (s *ForgetSkill) Execute(ctx context.Context, raw json.RawMessage) (string,
 			return "", err
 		}
 		if count == 0 {
+			skill.NativeBlocked(ctx, diagnostics.CategoryLocalResource, "resource_not_found")
 			return "No matching facts found to delete.", nil
 		}
 		return fmt.Sprintf("Deleted %d matching fact(s).", count), nil

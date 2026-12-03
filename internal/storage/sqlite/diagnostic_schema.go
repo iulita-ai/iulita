@@ -11,6 +11,7 @@ import (
 // native authority, credentials, history or canonical operation records.
 func (s *Store) migrateDiagnostics(ctx context.Context) error {
 	for _, statement := range []string{
+		`CREATE TABLE IF NOT EXISTS native_oauth_refresh_fences(provider TEXT NOT NULL,account_id INTEGER NOT NULL,owner_id TEXT NOT NULL,run_id TEXT NOT NULL,started_at INTEGER NOT NULL,PRIMARY KEY(provider,account_id))`,
 		`CREATE TABLE IF NOT EXISTS diagnostic_operations (
  attempt_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
  scope_key TEXT NOT NULL, generation INTEGER NOT NULL, root_id TEXT NOT NULL,

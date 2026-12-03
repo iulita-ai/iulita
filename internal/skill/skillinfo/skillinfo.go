@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+
 	"github.com/iulita-ai/iulita/internal/config"
 	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/skill"
@@ -142,7 +144,10 @@ type input struct {
 	Limit  int    `json:"limit"`
 }
 
-func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+// Execute validates and performs the native action with bounded diagnostic evidence.
+func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (nativeText string, nativeErr error) {
+	ctx, finishNative := skill.NativeAction(ctx, s.Name(), raw)
+	defer func() { finishNative(nativeErr) }()
 	var in input
 	if len(raw) > 0 {
 		_ = json.Unmarshal(raw, &in)
@@ -177,6 +182,7 @@ func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error
 	case "update_external":
 		return s.actionUpdateExternal(ctx, in.Slug)
 	default:
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return fmt.Sprintf("Unknown action %q. Use: list, list_config, enable, disable, get_config, set_config.", action), nil
 	}
 }
@@ -300,9 +306,11 @@ func requireAdmin(ctx context.Context) error {
 // actionEnable enables a skill or skill group.
 func (s *Skill) actionEnable(ctx context.Context, name string) (string, error) {
 	if err := requireAdmin(ctx); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "policy_denied")
 		return err.Error(), nil
 	}
 	if name == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "skill_name is required for enable action.", nil
 	}
 
@@ -322,6 +330,7 @@ func (s *Skill) actionEnable(ctx context.Context, name string) (string, error) {
 			warn := s.persistDelete(ctx, "skills."+name+".enabled")
 			return fmt.Sprintf("Enabled skill %q.%s", name, warn), nil
 		}
+		skill.NativeBlocked(ctx, diagnostics.CategoryConfiguration, "resource_not_found")
 		return fmt.Sprintf("Skill %q not found.", name), nil
 	}
 
@@ -333,12 +342,15 @@ func (s *Skill) actionEnable(ctx context.Context, name string) (string, error) {
 // actionDisable disables a skill or skill group.
 func (s *Skill) actionDisable(ctx context.Context, name string) (string, error) {
 	if err := requireAdmin(ctx); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "policy_denied")
 		return err.Error(), nil
 	}
 	if name == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "skill_name is required for disable action.", nil
 	}
 	if name == s.Name() {
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "policy_denied")
 		return "Cannot disable the skills management skill.", nil
 	}
 
@@ -360,6 +372,7 @@ func (s *Skill) actionDisable(ctx context.Context, name string) (string, error) 
 		}
 	}
 	if !found {
+		skill.NativeBlocked(ctx, diagnostics.CategoryConfiguration, "resource_not_found")
 		return fmt.Sprintf("Skill %q not found.", name), nil
 	}
 
@@ -371,12 +384,15 @@ func (s *Skill) actionDisable(ctx context.Context, name string) (string, error) 
 // actionGetConfig returns the config schema and values for a skill/group or core config section.
 func (s *Skill) actionGetConfig(ctx context.Context, name string) (string, error) {
 	if err := requireAdmin(ctx); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "policy_denied")
 		return err.Error(), nil
 	}
 	if name == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "skill_name is required for get_config action.", nil
 	}
 	if s.config == nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryConfiguration, "not_configured")
 		return "Config store not available.", nil
 	}
 
@@ -387,11 +403,13 @@ func (s *Skill) actionGetConfig(ctx context.Context, name string) (string, error
 
 	manifestName := s.resolveManifestName(name)
 	if manifestName == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryConfiguration, "resource_not_found")
 		return fmt.Sprintf("No configuration found for %q. Use list_config to see available sections.", name), nil
 	}
 
 	fields, ok := s.registry.GetSkillConfigSchema(manifestName, s.config)
 	if !ok {
+		skill.NativeBlocked(ctx, diagnostics.CategoryConfiguration, "resource_not_found")
 		return fmt.Sprintf("No configuration found for %q.", name), nil
 	}
 
@@ -426,15 +444,19 @@ func (s *Skill) actionGetConfig(ctx context.Context, name string) (string, error
 // actionSetConfig updates a config key for a skill or core config section.
 func (s *Skill) actionSetConfig(ctx context.Context, name, key, value string) (string, error) {
 	if err := requireAdmin(ctx); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "policy_denied")
 		return err.Error(), nil
 	}
 	if name == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "skill_name is required for set_config action.", nil
 	}
 	if key == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "config_key is required for set_config action.", nil
 	}
 	if s.config == nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryConfiguration, "not_configured")
 		return "Config store not available.", nil
 	}
 
@@ -445,11 +467,13 @@ func (s *Skill) actionSetConfig(ctx context.Context, name, key, value string) (s
 
 	manifestName := s.resolveManifestName(name)
 	if manifestName == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryConfiguration, "resource_not_found")
 		return fmt.Sprintf("No configuration found for %q. Use list_config to see available sections.", name), nil
 	}
 
 	m, ok := s.registry.GetManifest(manifestName)
 	if !ok {
+		skill.NativeBlocked(ctx, diagnostics.CategoryConfiguration, "resource_not_found")
 		return fmt.Sprintf("Manifest %q not found.", manifestName), nil
 	}
 
@@ -462,12 +486,14 @@ func (s *Skill) actionSetConfig(ctx context.Context, name, key, value string) (s
 		}
 	}
 	if !validKey {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return fmt.Sprintf("Key %q is not a valid config key for %q. Valid keys: %s", key, manifestName, strings.Join(m.ConfigKeys, ", ")), nil
 	}
 
 	// Delete override if value is empty.
 	if value == "" {
 		if err := s.config.Delete(ctx, key); err != nil {
+			skill.NativeFailure(ctx, err)
 			return fmt.Sprintf("Failed to delete config key %q: %v", key, err), nil
 		}
 		return fmt.Sprintf("Removed override for %q (reverted to base config).", key), nil
@@ -476,6 +502,7 @@ func (s *Skill) actionSetConfig(ctx context.Context, name, key, value string) (s
 	updatedBy := s.resolveUsername(ctx)
 	isSecret := s.config.IsSecretKey(key)
 	if err := s.config.Set(ctx, key, value, updatedBy, isSecret); err != nil {
+		skill.NativeFailure(ctx, err)
 		return fmt.Sprintf("Failed to set %q: %v", key, err), nil
 	}
 
@@ -518,6 +545,7 @@ func (s *Skill) persistDelete(ctx context.Context, key string) string {
 		return ""
 	}
 	if err := s.config.Delete(ctx, key); err != nil {
+		skill.RecordNativeResult(ctx, diagnostics.Result{Outcome: diagnostics.OutcomePartial, DispatchState: diagnostics.Dispatched, EffectKind: diagnostics.EffectLocalWrite, EffectState: diagnostics.EffectPartial, Verification: diagnostics.VerificationUnverified, Cause: &diagnostics.Cause{Category: diagnostics.CategoryLocalResource, Code: "storage_unavailable"}})
 		return fmt.Sprintf(" Warning: failed to persist change: %v (will revert on restart).", err)
 	}
 	return ""
@@ -530,6 +558,7 @@ func (s *Skill) persistSet(ctx context.Context, key, value string) string {
 	}
 	updatedBy := s.resolveUsername(ctx)
 	if err := s.config.Set(ctx, key, value, updatedBy, false); err != nil {
+		skill.RecordNativeResult(ctx, diagnostics.Result{Outcome: diagnostics.OutcomePartial, DispatchState: diagnostics.Dispatched, EffectKind: diagnostics.EffectLocalWrite, EffectState: diagnostics.EffectPartial, Verification: diagnostics.VerificationUnverified, Cause: &diagnostics.Cause{Category: diagnostics.CategoryLocalResource, Code: "storage_unavailable"}})
 		return fmt.Sprintf(" Warning: failed to persist change: %v (will revert on restart).", err)
 	}
 	return ""
@@ -538,6 +567,7 @@ func (s *Skill) persistSet(ctx context.Context, key, value string) string {
 // actionListConfig lists all core config sections with their descriptions.
 func (s *Skill) actionListConfig(ctx context.Context) (string, error) {
 	if err := requireAdmin(ctx); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "policy_denied")
 		return err.Error(), nil
 	}
 
@@ -560,14 +590,17 @@ func isCoreConfigSection(name string) bool {
 // actionGetCoreConfig returns the config schema and values for a core section.
 func (s *Skill) actionGetCoreConfig(ctx context.Context, sectionName string) (string, error) {
 	if err := requireAdmin(ctx); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "policy_denied")
 		return err.Error(), nil
 	}
 	if s.config == nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryConfiguration, "not_configured")
 		return "Config store not available.", nil
 	}
 
 	section, ok := config.GetSection(sectionName)
 	if !ok {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return fmt.Sprintf("Unknown config section %q.", sectionName), nil
 	}
 
@@ -605,14 +638,17 @@ func (s *Skill) actionGetCoreConfig(ctx context.Context, sectionName string) (st
 // actionSetCoreConfig updates a core config key.
 func (s *Skill) actionSetCoreConfig(ctx context.Context, sectionName, key, value string) (string, error) {
 	if err := requireAdmin(ctx); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "policy_denied")
 		return err.Error(), nil
 	}
 	if s.config == nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryConfiguration, "not_configured")
 		return "Config store not available.", nil
 	}
 
 	section, ok := config.GetSection(sectionName)
 	if !ok {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return fmt.Sprintf("Unknown config section %q.", sectionName), nil
 	}
 
@@ -629,12 +665,14 @@ func (s *Skill) actionSetCoreConfig(ctx context.Context, sectionName, key, value
 		for _, f := range section.Fields {
 			validKeys = append(validKeys, f.Key)
 		}
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return fmt.Sprintf("Key %q is not valid for section %q. Valid keys: %s", key, sectionName, strings.Join(validKeys, ", ")), nil
 	}
 
 	// Delete override if value is empty.
 	if value == "" {
 		if err := s.config.Delete(ctx, key); err != nil {
+			skill.NativeFailure(ctx, err)
 			return fmt.Sprintf("Failed to delete config key %q: %v", key, err), nil
 		}
 		return fmt.Sprintf("Removed override for %q (reverted to default).", key), nil
@@ -643,6 +681,7 @@ func (s *Skill) actionSetCoreConfig(ctx context.Context, sectionName, key, value
 	updatedBy := s.resolveUsername(ctx)
 	isSecret := validField.Secret
 	if err := s.config.Set(ctx, key, value, updatedBy, isSecret); err != nil {
+		skill.NativeFailure(ctx, err)
 		return fmt.Sprintf("Failed to set %q: %v", key, err), nil
 	}
 

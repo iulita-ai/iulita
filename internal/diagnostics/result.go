@@ -178,7 +178,7 @@ func validProvenance(v string) bool {
 }
 func allowedNativeKind(v string) bool {
 	switch v {
-	case "ssh", "mcp", "http", "task", "job", "delivery", "llm", "translation", "artifact", "storage", "secretary":
+	case "ssh", "mcp", "http", "task", "job", "delivery", "llm", "translation", "artifact", "storage", "secretary", "diagnostic_plan":
 		return true
 	}
 	return false
@@ -218,7 +218,7 @@ func validFact(f Fact) bool {
 		return f.Number != nil && *f.Number >= 0 && *f.Number <= 8
 	case "duration_ms", "retry_after_ms", "bytes", "exit_code", "attempts":
 		return f.Number != nil && *f.Number >= 0 && *f.Number <= 1_000_000_000
-	case "credential_configured", "scope_granted", "response_complete", "result_truncated", "command_started", "delivery_acknowledged":
+	case "credential_configured", "scope_granted", "response_complete", "result_truncated", "command_started", "delivery_acknowledged", "tool_enabled", "tool_available":
 		return f.Bool != nil
 	case "provider":
 		return f.Code == "zai" || f.Code == "deepseek" || f.Code == "claude" || f.Code == "openai" || f.Code == "ollama"

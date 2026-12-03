@@ -9,6 +9,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -19,6 +20,9 @@ var ErrAuthorization = errors.New("diagnostic authorization required")
 
 // ErrStalePlan signals that the plan expired or its native binding changed.
 var ErrStalePlan = errors.New("diagnostic plan stale")
+
+// ErrPlanConflict reports reuse of an idempotency key for a different request.
+var ErrPlanConflict = errors.New("diagnostic plan conflict")
 
 // PlanState describes the durable lifecycle of a diagnostic plan.
 type PlanState string
@@ -58,6 +62,9 @@ type PlanStep struct {
 	ResourceRef        string    `json:"resource_ref,omitempty"`
 	ResourceRevision   string    `json:"resource_revision"`
 	Repair             bool      `json:"repair"`
+	External           bool      `json:"external,omitempty"`
+	MaxDispatches      int       `json:"max_dispatches,omitempty"`
+	CostKnown          bool      `json:"cost_known,omitempty"`
 	State              StepState `json:"state"`
 	Result             *Result   `json:"result,omitempty"`
 	Dispatches         int       `json:"dispatches"`
@@ -71,6 +78,7 @@ type Plan struct {
 	Scope                  Scope      `json:"scope"`
 	RootID                 string     `json:"root_id"`
 	Hash                   string     `json:"hash"`
+	RequestDigest          string     `json:"request_digest,omitempty"`
 	Revision               uint64     `json:"revision"`
 	RunID                  string     `json:"run_id,omitempty"`
 	ProcessID              string     `json:"process_id,omitempty"`
@@ -100,6 +108,8 @@ type CheckDefinition struct {
 	Revision          string
 	Family            Family
 	Repair            bool
+	External          bool
+	ExternalChecks    int
 	MaxDispatches     int
 	CostKnown         bool
 	MaxCostMicros     int64
@@ -123,7 +133,7 @@ func NewCheckRegistry() *CheckRegistry {
 
 // Register adds one reviewed definition and rejects duplicate or unsafe contracts.
 func (r *CheckRegistry) Register(def CheckDefinition) error {
-	if r == nil || !codePattern.MatchString(def.ID) || !codePattern.MatchString(def.Revision) || !families[def.Family] || def.Run == nil || def.ResourceRevision == nil || def.MaxDispatches < 0 || def.MaxDispatches > 6 || !def.CostKnown || def.MaxCostMicros < 0 || !validVerificationScope(def.VerificationScope) || !codePattern.MatchString(def.VerifierRef) {
+	if r == nil || !codePattern.MatchString(def.ID) || !codePattern.MatchString(def.Revision) || !families[def.Family] || def.Run == nil || def.ResourceRevision == nil || def.MaxDispatches < 0 || def.MaxDispatches > 6 || def.ExternalChecks < 0 || def.ExternalChecks > 2 || !def.CostKnown || def.MaxCostMicros < 0 || !validVerificationScope(def.VerificationScope) || !codePattern.MatchString(def.VerifierRef) {
 		return ErrInvalid
 	}
 	if def.Repair {
@@ -161,15 +171,17 @@ type PlanAuthorizer func(context.Context, Scope, Plan, CheckDefinition) error
 
 // PlanOptions sets explicit capability flags and bounded plan lifetimes.
 type PlanOptions struct {
-	Active           bool
-	Recovery         bool
-	ExecutionTimeout time.Duration
-	TTL              time.Duration
-	Clock            func() time.Time
+	ObserveCheckOutcome func(CheckOutcome)
+	Active              bool
+	Recovery            bool
+	ExecutionTimeout    time.Duration
+	TTL                 time.Duration
+	Clock               func() time.Time
 }
 
 // PlanService coordinates durable claims, authority checks and bounded check execution.
 type PlanService struct {
+	closed    atomic.Bool
 	repo      ControlRepository
 	cipher    Cipher
 	registry  *CheckRegistry
@@ -207,10 +219,73 @@ func (p *PlanService) now() time.Time {
 	}
 	return time.Now().UTC()
 }
-func (p *PlanService) enabled() bool { return p != nil && p.options.Active }
+func (p *PlanService) enabled() bool { return p != nil && p.options.Active && !p.closed.Load() }
+
+// Close prevents new claims/reservations and cancels all in-process native runs.
+// Durable unresolved fences remain intact for restart reconciliation.
+func (p *PlanService) Close() {
+	if p == nil {
+		return
+	}
+	p.closed.Store(true)
+	p.mu.Lock()
+	for _, cancel := range p.cancels {
+		cancel()
+	}
+	p.mu.Unlock()
+}
 
 // Propose persists a bounded, hash-bound plan without executing its checks.
 func (p *PlanService) Propose(ctx context.Context, scope Scope, rootID string, requests []StepRequest, budgetMicros int64) (Plan, error) {
+	return p.propose(ctx, scope, rootID, requests, budgetMicros, uuid.NewString(), "")
+}
+
+// ProposeWithKey returns the same server plan for the same opaque client UUID.
+// UUID derivation is a lookup identity over opaque IDs, not anonymization of
+// labels, endpoints, commands or other low-entropy private values. The encrypted
+// request digest prevents the key from changing its authorized target or intent.
+func (p *PlanService) ProposeWithKey(ctx context.Context, scope Scope, rootID string, requests []StepRequest, budgetMicros int64, key, digest string) (Plan, error) {
+	if !p.enabled() {
+		return Plan{}, ErrDisabled
+	}
+	id, err := PlanIDForKey(scope, key)
+	if err != nil || len(digest) != 64 {
+		return Plan{}, ErrInvalid
+	}
+	if _, err = hex.DecodeString(digest); err != nil {
+		return Plan{}, ErrInvalid
+	}
+	if existing, readErr := p.read(ctx, scope, id); readErr == nil {
+		if existing.RequestDigest != digest {
+			return Plan{}, ErrPlanConflict
+		}
+		return p.Get(ctx, scope, id)
+	} else if !errors.Is(readErr, ErrNotFound) {
+		return Plan{}, readErr
+	}
+	plan, err := p.propose(ctx, scope, rootID, requests, budgetMicros, id, digest)
+	if err != nil {
+		// Concurrent creates and a lost commit response retain the same plan ID.
+		if existing, readErr := p.read(ctx, scope, id); readErr == nil {
+			if existing.RequestDigest != digest {
+				return Plan{}, ErrPlanConflict
+			}
+			return p.Get(ctx, scope, id)
+		}
+	}
+	return plan, err
+}
+
+// PlanIDForKey computes a stable lookup ID from opaque scope and client UUIDs.
+func PlanIDForKey(scope Scope, key string) (string, error) {
+	clientKey, err := uuid.Parse(key)
+	if err != nil || clientKey == uuid.Nil || clientKey.String() != key || !scope.Valid() {
+		return "", ErrInvalid
+	}
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(scope.OwnerID+"\x00"+scope.CallerID+"\x00"+scope.ConversationID+"\x00"+string(scope.Domain)+"\x00"+key)).String(), nil
+}
+
+func (p *PlanService) propose(ctx context.Context, scope Scope, rootID string, requests []StepRequest, budgetMicros int64, id, digest string) (Plan, error) {
 	if !p.enabled() {
 		return Plan{}, ErrDisabled
 	}
@@ -218,8 +293,8 @@ func (p *PlanService) Propose(ctx context.Context, scope Scope, rootID string, r
 		return Plan{}, ErrInvalid
 	}
 	now := p.now()
-	plan := Plan{Version: 1, ID: uuid.NewString(), Scope: scope, RootID: rootID, Revision: 1, State: PlanReady, CreatedAt: now, ExpiresAt: now.Add(p.options.TTL), AdditionalBudgetMicros: budgetMicros}
-	maxDispatches, cost := 0, int64(0)
+	plan := Plan{Version: 1, ID: id, Scope: scope, RootID: rootID, RequestDigest: digest, Revision: 1, State: PlanReady, CreatedAt: now, ExpiresAt: now.Add(p.options.TTL), AdditionalBudgetMicros: budgetMicros}
+	maxDispatches, externalChecks, cost := 0, 0, int64(0)
 	for _, request := range requests {
 		def, ok := p.registry.definition(request.DefinitionID)
 		if !ok || def.Repair && !p.options.Recovery || request.ResourceRef != "" && (!opaqueID(request.ResourceRef) || len(request.ResourceRef) > 128) {
@@ -230,13 +305,18 @@ func (p *PlanService) Propose(ctx context.Context, scope Scope, rootID string, r
 			return Plan{}, ErrStalePlan
 		}
 		maxDispatches += def.MaxDispatches
+		if def.ExternalChecks > 0 {
+			externalChecks += def.ExternalChecks
+		} else if def.External || def.MaxDispatches > 0 {
+			externalChecks++
+		}
 		if def.MaxCostMicros > budgetMicros-cost {
 			return Plan{}, ErrCapacity
 		}
 		cost += def.MaxCostMicros
-		plan.Steps = append(plan.Steps, PlanStep{ID: uuid.NewString(), DefinitionID: def.ID, DefinitionRevision: def.Revision, ResourceRef: request.ResourceRef, ResourceRevision: revision, Repair: def.Repair, State: StepNotStarted})
+		plan.Steps = append(plan.Steps, PlanStep{ID: uuid.NewString(), DefinitionID: def.ID, DefinitionRevision: def.Revision, ResourceRef: request.ResourceRef, ResourceRevision: revision, Repair: def.Repair, External: def.External, MaxDispatches: def.MaxDispatches, CostKnown: def.CostKnown, State: StepNotStarted})
 	}
-	if maxDispatches > 6 {
+	if maxDispatches > 6 || externalChecks > 2 {
 		return Plan{}, ErrCapacity
 	}
 	plan.Hash = planHash(plan)
@@ -267,20 +347,24 @@ func planHash(plan Plan) string {
 	type immutableStep struct {
 		ID, DefinitionID, DefinitionRevision, ResourceRef, ResourceRevision string
 		Repair                                                              bool
+		External                                                            bool `json:"External,omitempty"`
+		MaxDispatches                                                       int  `json:"MaxDispatches,omitempty"`
+		CostKnown                                                           bool `json:"CostKnown,omitempty"`
 	}
 	steps := make([]immutableStep, 0, len(plan.Steps))
 	for i := range plan.Steps {
 		s := &plan.Steps[i]
-		steps = append(steps, immutableStep{s.ID, s.DefinitionID, s.DefinitionRevision, s.ResourceRef, s.ResourceRevision, s.Repair})
+		steps = append(steps, immutableStep{s.ID, s.DefinitionID, s.DefinitionRevision, s.ResourceRef, s.ResourceRevision, s.Repair, s.External, s.MaxDispatches, s.CostKnown})
 	}
 	data, err := json.Marshal(struct {
 		ID                   string
+		RequestDigest        string `json:"RequestDigest,omitempty"`
 		Scope                Scope
 		RootID               string
 		CreatedAt, ExpiresAt time.Time
 		Budget               int64
 		Steps                []immutableStep
-	}{plan.ID, plan.Scope, plan.RootID, plan.CreatedAt, plan.ExpiresAt, plan.AdditionalBudgetMicros, steps})
+	}{plan.ID, plan.RequestDigest, plan.Scope, plan.RootID, plan.CreatedAt, plan.ExpiresAt, plan.AdditionalBudgetMicros, steps})
 	if err != nil {
 		return ""
 	}
@@ -300,8 +384,8 @@ func (p *PlanService) encode(plan Plan) (ControlRecord, error) {
 	return ControlRecord{ID: plan.ID, Scope: plan.Scope, Revision: plan.Revision, RunID: plan.RunID, CreatedAt: plan.CreatedAt, ExpiresAt: plan.ExpiresAt, Terminal: controlTerminal(plan), Ciphertext: encrypted, ReservedBytes: 16 << 10}, nil
 }
 func (p *PlanService) read(ctx context.Context, scope Scope, id string) (Plan, error) {
-	if !p.enabled() {
-		return Plan{}, ErrDisabled
+	if p == nil || p.repo == nil || p.cipher == nil {
+		return Plan{}, ErrUnavailable
 	}
 	if !scope.Valid() || !opaqueID(id) {
 		return Plan{}, ErrNotFound
@@ -353,6 +437,9 @@ func (p *PlanService) save(ctx context.Context, old, next Plan) (bool, error) {
 }
 
 func (p *PlanService) check(ctx context.Context, plan Plan, step PlanStep) (CheckDefinition, error) {
+	if !p.enabled() {
+		return CheckDefinition{}, ErrDisabled
+	}
 	if ctx.Err() != nil {
 		return CheckDefinition{}, ctx.Err()
 	}
@@ -375,6 +462,9 @@ func (p *PlanService) check(ctx context.Context, plan Plan, step PlanStep) (Chec
 
 // Authorize rechecks current hash-bound authority before making a waiting plan ready.
 func (p *PlanService) Authorize(ctx context.Context, scope Scope, id string) (Plan, error) {
+	if !p.enabled() {
+		return Plan{}, ErrDisabled
+	}
 	plan, err := p.read(ctx, scope, id)
 	if err != nil {
 		return Plan{}, err
@@ -415,7 +505,10 @@ func (p *PlanService) Cancel(ctx context.Context, scope Scope, id string) (Plan,
 		next.FinishedAt = p.now()
 		for i := range next.Steps {
 			if next.Steps[i].State == StepReserved {
-				next.Steps[i].State = StepUnknown
+				next.Steps[i].State = StepFailed
+				if next.Steps[i].Dispatches > 0 {
+					next.Steps[i].State = StepUnknown
+				}
 			}
 		}
 		ok, err := p.save(ctx, plan, next)
@@ -449,7 +542,7 @@ func controlTerminal(plan Plan) bool {
 	}
 	for i := range plan.Steps {
 		step := &plan.Steps[i]
-		if step.State == StepReserved || step.State == StepUnknown || step.Result != nil && step.Result.EffectState == EffectStateUnknown {
+		if step.State == StepReserved || step.State == StepUnknown || step.Dispatches > 0 && step.Result != nil && step.Result.EffectState == EffectStateUnknown {
 			return false
 		}
 	}
@@ -471,7 +564,7 @@ func validPlan(plan Plan) bool {
 	sends, cost := 0, int64(0)
 	for i := range plan.Steps {
 		step := &plan.Steps[i]
-		if !opaqueID(step.ID) || ids[step.ID] || !codePattern.MatchString(step.DefinitionID) || !codePattern.MatchString(step.DefinitionRevision) || !opaqueID(step.ResourceRevision) || step.ResourceRef != "" && !opaqueID(step.ResourceRef) || step.Dispatches < 0 || step.Dispatches > 6 || step.ReservedCostMicros < 0 || step.ReservedCostMicros > plan.AdditionalBudgetMicros-cost {
+		if !opaqueID(step.ID) || ids[step.ID] || !codePattern.MatchString(step.DefinitionID) || !codePattern.MatchString(step.DefinitionRevision) || !opaqueID(step.ResourceRevision) || step.ResourceRef != "" && !opaqueID(step.ResourceRef) || step.MaxDispatches < 0 || step.MaxDispatches > 6 || step.Dispatches < 0 || step.Dispatches > 6 || step.ReservedCostMicros < 0 || step.ReservedCostMicros > plan.AdditionalBudgetMicros-cost {
 			return false
 		}
 		ids[step.ID] = true
@@ -492,12 +585,15 @@ func validPlan(plan Plan) bool {
 // Execute is synchronous and bounded. Duplicate calls return the existing run;
 // a host may expose asynchronous delivery without changing the durable claim.
 func (p *PlanService) Execute(ctx context.Context, scope Scope, id string) (Plan, error) {
+	if !p.enabled() {
+		return Plan{}, ErrDisabled
+	}
 	plan, err := p.read(ctx, scope, id)
 	if err != nil {
 		return Plan{}, err
 	}
 	if plan.State == PlanRunning || terminalPlan(plan.State) {
-		return p.Get(ctx, scope, id)
+		return p.getAfterRun(ctx, scope, id)
 	}
 	if plan.State != PlanReady {
 		return plan, ErrAuthorization
@@ -505,7 +601,7 @@ func (p *PlanService) Execute(ctx context.Context, scope Scope, id string) (Plan
 	p.mu.Lock()
 	if p.running >= 2 || p.owners[scope.OwnerID] {
 		p.mu.Unlock()
-		current, readErr := p.Get(ctx, scope, id)
+		current, readErr := p.getAfterRun(ctx, scope, id)
 		if readErr == nil && (current.State == PlanRunning || terminalPlan(current.State)) {
 			return current, nil
 		}
@@ -542,7 +638,7 @@ func (p *PlanService) Execute(ctx context.Context, scope Scope, id string) (Plan
 		return Plan{}, err
 	}
 	if !ok {
-		return p.Get(ctx, scope, id)
+		return p.getAfterRun(ctx, scope, id)
 	}
 	deadline := next.StartedAt.Add(p.options.ExecutionTimeout)
 	if next.ExpiresAt.Before(deadline) {
@@ -559,7 +655,7 @@ func (p *PlanService) Execute(ctx context.Context, scope Scope, id string) (Plan
 			return Plan{}, readErr
 		}
 		if current.State != PlanRunning || current.RunID != next.RunID {
-			return p.Get(ctx, scope, id)
+			return p.getAfterRun(ctx, scope, id)
 		}
 		step := current.Steps[index]
 		def, checkErr := p.check(runCtx, current, step)
@@ -577,9 +673,9 @@ func (p *PlanService) Execute(ctx context.Context, scope Scope, id string) (Plan
 			return Plan{}, err
 		}
 		if !ok {
-			return p.Get(ctx, scope, id)
+			return p.getAfterRun(ctx, scope, id)
 		}
-		budget := &DispatchBudget{service: p, scope: scope, planID: id, runID: next.RunID, stepIndex: index, definition: def}
+		budget := &DispatchBudget{service: p, scope: scope, planID: id, runID: next.RunID, stepIndex: index, definition: def, authorization: runCtx}
 		result, runErr := def.Run(WithDispatchBudget(runCtx, budget), scope, step.ResourceRef, budget)
 		result = Normalize(result)
 		if runErr != nil && result.Outcome == OutcomeUnverified {
@@ -588,16 +684,18 @@ func (p *PlanService) Execute(ctx context.Context, scope Scope, id string) (Plan
 		if runCtx.Err() != nil {
 			runErr = runCtx.Err()
 		}
-		if def.Repair && runErr == nil {
+		verified := def.Repair && runErr == nil
+		if verified {
 			result, runErr = def.Verify(WithDispatchBudget(runCtx, budget), scope, step.ResourceRef, budget, result)
 			result = Normalize(result)
 		}
-		current, readErr = p.read(context.WithoutCancel(ctx), scope, id)
+		p.observeCheck(def, result, runErr != nil, verified)
+		current, readErr = p.readAfterRun(ctx, scope, id)
 		if readErr != nil {
 			return Plan{}, readErr
 		}
 		if current.State != PlanRunning {
-			return p.Get(ctx, scope, id)
+			return p.getAfterRun(ctx, scope, id)
 		}
 		if runErr != nil || result.Outcome == OutcomeUnknown || result.EffectState == EffectStateUnknown {
 			return p.finish(ctx, current, PlanInterrupted, index, result)
@@ -615,28 +713,49 @@ func (p *PlanService) Execute(ctx context.Context, scope Scope, id string) (Plan
 			return Plan{}, err
 		}
 		if !ok {
-			return p.Get(ctx, scope, id)
+			return p.getAfterRun(ctx, scope, id)
 		}
 	}
-	current, err := p.read(context.WithoutCancel(ctx), scope, id)
+	current, err := p.readAfterRun(ctx, scope, id)
 	if err != nil {
 		return Plan{}, err
 	}
 	return p.finish(ctx, current, PlanCompleted, -1, Result{})
 }
 
+// readAfterRun finishes local bookkeeping after caller cancellation with a
+// replacement deadline. Pool starvation must not hold execution slots forever.
+func (p *PlanService) readAfterRun(ctx context.Context, scope Scope, id string) (Plan, error) {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 100*time.Millisecond)
+	defer cancel()
+	return p.read(cleanup, scope, id)
+}
+
+// getAfterRun bounds fallback status reads after a claim or native callback,
+// including concurrent cancellation and completion CAS conflicts.
+func (p *PlanService) getAfterRun(ctx context.Context, scope Scope, id string) (Plan, error) {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 100*time.Millisecond)
+	defer cancel()
+	return p.Get(cleanup, scope, id)
+}
+
 func controlResult(result Result) Result {
-	r := Normalize(result)
-	r.Facts = nil
+	r := OwnerProjection(result)
 	r.CauseEvidence = nil
 	r.NextActions = nil
 	return r
 }
 func (p *PlanService) finish(ctx context.Context, plan Plan, state PlanState, index int, result Result) (Plan, error) {
 	if plan.State != PlanRunning {
-		return p.Get(ctx, plan.Scope, plan.ID)
+		return p.getAfterRun(ctx, plan.Scope, plan.ID)
 	}
 	next := plan
+	// A reviewed callback cannot send without a durable reservation. A failed
+	// local check or rejected pre-dispatch action must not consume an immortal
+	// unknown-effect slot; canonical original-operation fences remain separate.
+	if state == PlanInterrupted && index >= 0 && plan.Steps[index].Dispatches == 0 {
+		state = PlanFailed
+	}
 	next.State = state
 	next.FinishedAt = p.now()
 	next.Steps = append([]PlanStep(nil), plan.Steps...)
@@ -664,6 +783,7 @@ type budgetKey struct{}
 
 // DispatchBudget persists each upstream send and estimated-cost reservation before dispatch.
 type DispatchBudget struct {
+	authorization context.Context
 	service       *PlanService
 	scope         Scope
 	planID, runID string
@@ -672,9 +792,46 @@ type DispatchBudget struct {
 	mu            sync.Mutex
 }
 
+// Reservations returns the persisted send reservations for this exact run step.
+// It describes admission, not successful delivery or an invoice measurement.
+func (b *DispatchBudget) Reservations(ctx context.Context) (int, error) {
+	if b == nil {
+		return 0, ErrInvalid
+	}
+	plan, err := b.service.read(ctx, b.scope, b.planID)
+	if err != nil {
+		return 0, err
+	}
+	if plan.RunID != b.runID || b.stepIndex >= len(plan.Steps) {
+		return 0, ErrStalePlan
+	}
+	return plan.Steps[b.stepIndex].Dispatches, nil
+}
+
 // WithDispatchBudget attaches the current plan step admission boundary.
 func WithDispatchBudget(ctx context.Context, b *DispatchBudget) context.Context {
 	return context.WithValue(ctx, budgetKey{}, b)
+}
+
+// DispatchBudgetFrom returns the host-bound budget for native transports.
+func DispatchBudgetFrom(ctx context.Context) *DispatchBudget {
+	budget, ok := ctx.Value(budgetKey{}).(*DispatchBudget)
+	if !ok {
+		return nil
+	}
+	return budget
+}
+
+// HasDispatchBudget reports whether native sends must use diagnostic admission.
+func HasDispatchBudget(ctx context.Context) bool { return DispatchBudgetFrom(ctx) != nil }
+
+// DispatchBudgetID isolates diagnostic transport sessions from ordinary pools.
+func DispatchBudgetID(ctx context.Context) string {
+	budget := DispatchBudgetFrom(ctx)
+	if budget == nil {
+		return ""
+	}
+	return budget.planID + ":" + budget.definition.ID
 }
 
 // ReserveDispatch reserves an upstream send against the current durable plan budget.
@@ -692,6 +849,16 @@ func (b *DispatchBudget) Reserve(ctx context.Context, costMicros int64) error {
 	if b == nil || costMicros < 0 {
 		return ErrInvalid
 	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	checkCtx := ctx
+	if b.authorization != nil {
+		checkCtx = b.authorization
+		if checkCtx.Err() != nil {
+			return checkCtx.Err()
+		}
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for attempt := 0; attempt < 4; attempt++ {
@@ -702,11 +869,14 @@ func (b *DispatchBudget) Reserve(ctx context.Context, costMicros int64) error {
 		if plan.State != PlanRunning || plan.RunID != b.runID || b.stepIndex >= len(plan.Steps) {
 			return ErrStalePlan
 		}
+		if plan.StartedAt.IsZero() || !plan.StartedAt.Add(b.service.options.ExecutionTimeout).After(b.service.now()) {
+			return ErrStalePlan
+		}
 		step := plan.Steps[b.stepIndex]
 		if step.State != StepReserved {
 			return ErrStalePlan
 		}
-		if _, err = b.service.check(ctx, plan, step); err != nil {
+		if _, err = b.service.check(checkCtx, plan, step); err != nil {
 			return err
 		}
 		if plan.Dispatches >= 6 || step.Dispatches >= b.definition.MaxDispatches || costMicros > plan.AdditionalBudgetMicros-plan.ReservedCostMicros || costMicros > b.definition.MaxCostMicros-step.ReservedCostMicros {

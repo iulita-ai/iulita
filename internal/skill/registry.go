@@ -626,3 +626,14 @@ func (r *Registry) hasCapabilities(s Skill) bool {
 	}
 	return true
 }
+
+// IsBuiltin reports host registration provenance without trusting a tool name
+// or manifest. It grants no invocation or native resource authority.
+func (r *Registry) IsBuiltin(name string) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.builtins[name]
+}

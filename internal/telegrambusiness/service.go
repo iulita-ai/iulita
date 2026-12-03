@@ -13,18 +13,20 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/security"
 )
 
 // Service owns isolated connected-account policy; writes are opt-in twice:
 // explicit owner policy/approval AND the server's default-off live interlock.
 type Service struct {
-	repo      Repository
-	api       API
-	generator Generator
-	options   Options
-	mu        sync.Mutex
-	cancels   map[Key]map[string]workCancellation
+	diagnostics *diagnostics.Service
+	repo        Repository
+	api         API
+	generator   Generator
+	options     Options
+	mu          sync.Mutex
+	cancels     map[Key]map[string]workCancellation
 }
 
 type workCancellation struct {
@@ -200,7 +202,9 @@ func metadata(st State) State {
 }
 
 // GetState exposes only metadata after verifying the authenticated owner.
-func (s *Service) GetState(ctx context.Context, owner string, key Key) (*State, error) {
+func (s *Service) GetState(ctx context.Context, owner string, key Key) (nativeState *State, resultErr error) {
+	ctx, diagnostic := s.beginDiagnostic(ctx, Scope{Key: key, OwnerID: owner}, "state")
+	defer func() { diagnostic.finish(resultErr, nil) }()
 	states, e := s.List(ctx, owner)
 	if e != nil {
 		return nil, e
@@ -215,7 +219,9 @@ func (s *Service) GetState(ctx context.Context, owner string, key Key) (*State, 
 }
 
 // Peers enumerates only observed connection-local peer metadata.
-func (s *Service) Peers(ctx context.Context, owner string, key Key) ([]Peer, error) {
+func (s *Service) Peers(ctx context.Context, owner string, key Key) (peers []Peer, resultErr error) {
+	ctx, diagnostic := s.beginDiagnostic(ctx, Scope{Key: key, OwnerID: owner}, "peers")
+	defer func() { diagnostic.finish(resultErr, nil) }()
 	st, e := s.GetState(ctx, owner, key)
 	if e != nil {
 		return nil, e
@@ -231,7 +237,9 @@ func (s *Service) Peers(ctx context.Context, owner string, key Key) ([]Peer, err
 }
 
 // Messages reads retained source content only for an enabled, consented scope.
-func (s *Service) Messages(ctx context.Context, scope Scope) ([]Message, error) {
+func (s *Service) Messages(ctx context.Context, scope Scope) (messages []Message, resultErr error) {
+	ctx, diagnostic := s.beginDiagnostic(ctx, scope, "messages")
+	defer func() { diagnostic.finish(resultErr, nil) }()
 	st, e := s.read(ctx, scope.Key)
 	if e != nil {
 		return nil, e
@@ -256,7 +264,9 @@ func (s *Service) Messages(ctx context.Context, scope Scope) ([]Message, error) 
 }
 
 // Configure changes policy only in the already verified owner's control plane.
-func (s *Service) Configure(ctx context.Context, in ConfigureInput) error {
+func (s *Service) Configure(ctx context.Context, in ConfigureInput) (resultErr error) {
+	ctx, observation := s.beginDiagnostic(ctx, in.Scope, "configure")
+	defer func() { observation.finish(resultErr, nil) }()
 	if in.Scope.validate() != nil {
 		return ErrDenied
 	}
@@ -339,7 +349,9 @@ func (s *Service) Configure(ctx context.Context, in ConfigureInput) error {
 }
 
 // Pause closes admission and invalidates all earlier approvals in the scope.
-func (s *Service) Pause(ctx context.Context, scope Scope, expectedRevision uint64, paused bool) error {
+func (s *Service) Pause(ctx context.Context, scope Scope, expectedRevision uint64, paused bool) (resultErr error) {
+	ctx, observation := s.beginDiagnostic(ctx, scope, "pause")
+	defer func() { observation.finish(resultErr, nil) }()
 	e := s.update(ctx, scope.Key, func(st *State) error {
 		initState(st)
 		if checkErr := s.owner(st, scope); checkErr != nil {
@@ -373,6 +385,8 @@ func (s *Service) Pause(ctx context.Context, scope Scope, expectedRevision uint6
 
 // Reconcile refreshes known connection metadata and cannot bind a new owner.
 func (s *Service) Reconcile(ctx context.Context, key Key) (resultErr error) {
+	ctx, observation := s.beginKeyDiagnostic(ctx, key, 0, "reconcile")
+	defer func() { observation.finish(resultErr, nil) }()
 	started := time.Now()
 	defer func() { s.observeResult("reconcile", "", started, resultErr) }()
 	if s.api == nil || key.Validate() != nil {
@@ -427,6 +441,8 @@ func (s *Service) Reconcile(ctx context.Context, key Key) (resultErr error) {
 // Handle accepts trusted typed events, never SDK Messages. Deferred source
 // intake cannot automatically generate before AdmitProcessCandidate.
 func (s *Service) Handle(ctx context.Context, event Event) (resultErr error) {
+	ctx, observation := s.beginKeyDiagnostic(ctx, event.Key, event.PeerID, "ingress")
+	defer func() { observation.finish(resultErr, nil) }()
 	started := time.Now()
 	deduplicated, quarantined := false, false
 	defer func() {
@@ -722,7 +738,15 @@ func (s *Service) Handle(ctx context.Context, event Event) (resultErr error) {
 func (s *Service) Draft(ctx context.Context, scope Scope) (*Draft, error) {
 	return s.draft(ctx, scope, nil)
 }
-func (s *Service) draft(ctx context.Context, scope Scope, expected *uint64) (*Draft, error) {
+func (s *Service) draft(ctx context.Context, scope Scope, expected *uint64) (draftResult *Draft, resultErr error) {
+	ctx, observation := s.beginDiagnostic(ctx, scope, "draft")
+	defer func() {
+		var proof *diagnostics.Result
+		if draftResult != nil && resultErr == nil {
+			proof = businessStoredProof(draftResult.ID)
+		}
+		observation.finish(resultErr, proof)
+	}()
 	if s.generator == nil || s.options.Budget == nil || scope.PeerID <= 0 {
 		return nil, ErrUnavailable
 	}
@@ -788,7 +812,15 @@ func (s *Service) draft(ctx context.Context, scope Scope, expected *uint64) (*Dr
 }
 
 // Edit invalidates approval and returns the new exact owner-edited draft.
-func (s *Service) Edit(ctx context.Context, scope Scope, id string, revision uint64, text string) (*Draft, error) {
+func (s *Service) Edit(ctx context.Context, scope Scope, id string, revision uint64, text string) (draftResult *Draft, resultErr error) {
+	ctx, observation := s.beginDiagnostic(ctx, scope, "edit_draft")
+	defer func() {
+		var proof *diagnostics.Result
+		if draftResult != nil && resultErr == nil {
+			proof = businessStoredProof(draftResult.ID)
+		}
+		observation.finish(resultErr, proof)
+	}()
 	if text == "" || len(text) > 4000 || !utf8.ValidString(text) || security.RedactSensitiveText(text) != text {
 		return nil, ErrDenied
 	}
@@ -824,7 +856,9 @@ func (s *Service) Edit(ctx context.Context, scope Scope, id string, revision uin
 
 // Purge erases retained content, preserves replay tombstones and cancels work.
 func (s *Service) Purge(ctx context.Context, scope Scope) error { return s.purge(ctx, scope, nil) }
-func (s *Service) purge(ctx context.Context, scope Scope, expected *uint64) error {
+func (s *Service) purge(ctx context.Context, scope Scope, expected *uint64) (resultErr error) {
+	ctx, observation := s.beginDiagnostic(ctx, scope, "purge")
+	defer func() { observation.finish(resultErr, nil) }()
 	e := s.update(ctx, scope.Key, func(st *State) error {
 		if checkErr := s.owner(st, scope); checkErr != nil {
 			return checkErr
@@ -891,7 +925,9 @@ func (s *Service) purge(ctx context.Context, scope Scope, expected *uint64) erro
 }
 
 // Export returns a bounded owner-authorized snapshot, never a public URL.
-func (s *Service) Export(ctx context.Context, scope Scope) ([]byte, error) {
+func (s *Service) Export(ctx context.Context, scope Scope) (exported []byte, resultErr error) {
+	ctx, diagnostic := s.beginDiagnostic(ctx, scope, "export")
+	defer func() { diagnostic.finish(resultErr, nil) }()
 	st, p, _, e := s.scopedContext(ctx, scope)
 	if e != nil {
 		return nil, e

@@ -3,6 +3,8 @@ package weather
 import (
 	"context"
 	"net/http"
+
+	"github.com/iulita-ai/iulita/internal/skill"
 )
 
 type commandGuardKey struct{}
@@ -32,6 +34,9 @@ func (t commandGuardTransport) RoundTrip(req *http.Request) (*http.Response, err
 	if err := CheckCommandGuard(req.Context()); err != nil {
 		return nil, err
 	}
+	if admissionErr := skill.NativeReserve(req.Context()); admissionErr != nil {
+		return nil, admissionErr
+	}
 	return t.base.RoundTrip(req)
 }
 
@@ -39,9 +44,7 @@ func doWeatherRequest(client *http.Client, req *http.Request) (*http.Response, e
 	if err := CheckCommandGuard(req.Context()); err != nil {
 		return nil, err
 	}
-	if _, guarded := req.Context().Value(commandGuardKey{}).(func(context.Context) error); !guarded {
-		return client.Do(req)
-	}
+
 	// Copy only the client configuration; preserve its transport/pool, timeout,
 	// cookie jar and redirect policy. Every redirect still gets a fresh guard.
 	guarded := *client

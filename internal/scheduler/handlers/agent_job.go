@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -52,7 +53,8 @@ const jobSystemPrompt = `You are running an UNATTENDED scheduled job on behalf o
 // use. Mutation-only, meta, and recursion tools are deliberately excluded;
 // approval-gated tools (shell_exec, docker) are also filtered by the Runner.
 // Integration tools that can write (calendar/tasks/todoist) are included so
-// "check my calendar and summarize" works, but the system prompt forbids writes.
+// "check my calendar and summarize" works. The Runner enforces the reviewed
+// action-level read policy independently of prompt text and diagnostic flags.
 var jobToolAllowlist = []string{
 	"datetime", "recall", "session_search", "list_insights", "pdf_read",
 	"websearch", "webfetch", "weather", "openweathermap", "exchange_rate", "geolocation",
@@ -158,15 +160,30 @@ func (h *AgentJobHandler) Handle(ctx context.Context, payload string) (output st
 	}
 	if h.diagnostics != nil && p.UserID != "" && p.DeliveryChatID != "" {
 		// The repository independently checks current owner/route/generation.
-		bound, bindErr := h.diagnostics.BindScope(ctx, diagnostics.Scope{OwnerID: p.UserID, CallerID: p.UserID, ConversationID: p.DeliveryChatID, Domain: diagnostics.DomainPersonal, Private: true})
+		bound := ctx
+		inherited, hasInherited := diagnostics.ScopeFrom(ctx)
+		var bindErr error
+		if hasInherited && inherited.OwnerID == p.UserID && inherited.CallerID == p.UserID && inherited.ConversationID == p.DeliveryChatID && inherited.Domain == diagnostics.DomainPersonal {
+			bindErr = h.diagnostics.CheckScope(ctx, inherited)
+		} else {
+			bound, bindErr = h.diagnostics.BindScope(ctx, diagnostics.Scope{OwnerID: p.UserID, CallerID: p.UserID, ConversationID: p.DeliveryChatID, Domain: diagnostics.DomainPersonal, Private: true})
+		}
 		ctx = bound
 		if bindErr != nil {
 			h.logger.Debug("diagnostic scope unavailable for scheduled firing")
 		}
-		ctx = diagnostics.WithTrace(ctx, diagnostics.Trace{Source: "scheduler"})
+		trace := diagnostics.TraceFrom(ctx)
+		trace.Source = "scheduler"
+		ctx = diagnostics.WithTrace(ctx, trace)
 		var observation diagnostics.Observation
 		ctx, observation = diagnostics.Begin(ctx, diagnostics.FamilyScheduler, "agent_job")
-		defer func() { diagnostics.End(ctx, observation, diagnostics.DefaultResult(handleErr)) }()
+		defer func() {
+			result := diagnostics.DefaultResult(handleErr)
+			if p.JobID > 0 {
+				result.NativeRef = &diagnostics.NativeRef{Kind: "job", ID: strconv.FormatInt(p.JobID, 10)}
+			}
+			diagnostics.End(ctx, observation, result)
+		}()
 	}
 
 	validate := func() error {
@@ -265,7 +282,7 @@ func (h *AgentJobHandler) run(ctx context.Context, p agentJobPayload, memoryBloc
 	}
 	if p.UserID == "" || h.registry == nil {
 		// Legacy admin-global job (or no registry wired): bare prompt, no tools.
-		resp, err := h.provider.Complete(ctx, llm.Request{
+		resp, err := diagnosticComplete(ctx, h.provider, llm.Request{
 			SystemPrompt: "You are a helpful assistant executing a scheduled task. Be concise and actionable.",
 			Message:      p.Prompt,
 			RouteHint:    p.Model, ProfileID: p.ProfileID, Role: role,
@@ -313,7 +330,7 @@ func (h *AgentJobHandler) run(ctx context.Context, p agentJobPayload, memoryBloc
 		ProfileID:    p.ProfileID, Role: role,
 		Tools: jobToolAllowlist,
 	}
-	res := runner.Run(runCtx, spec, agent.Budget{MaxTurns: jobMaxTurns, Timeout: jobTaskTimeout}, nil)
+	res := runner.Run(agent.WithReadOnlyTools(runCtx), spec, agent.Budget{MaxTurns: jobMaxTurns, Timeout: jobTaskTimeout}, nil)
 	if res.Err != nil {
 		return "", fmt.Errorf("agent job run: %w", res.Err)
 	}
@@ -341,7 +358,7 @@ func (h *AgentJobHandler) wakeGateSkips(ctx context.Context, p agentJobPayload, 
 	prompt += "Condition to evaluate: " + p.WakeGatePrompt +
 		"\n\nAnswer with exactly RUN if the task should run now, or SKIP if it should be skipped this time."
 
-	resp, err := h.provider.Complete(ctx, llm.Request{
+	resp, err := diagnosticComplete(ctx, h.provider, llm.Request{
 		SystemPrompt: "Answer with a single word: RUN or SKIP.",
 		Message:      prompt,
 		RouteHint:    llm.RouteHintCheap,

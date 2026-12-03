@@ -55,7 +55,7 @@ func diagnosticValidScope(scope diagnostics.Scope) bool {
 	return diagnosticUUID(scope.OwnerID) && scope.CallerID == scope.OwnerID &&
 		scope.ConversationID != "" && len(scope.ConversationID) <= 512 &&
 		utf8.ValidString(scope.ConversationID) && !strings.ContainsAny(scope.ConversationID, "\x00\r\n") &&
-		len(scope.ResourceID) <= 256 && (scope.Domain == diagnostics.DomainPersonal || scope.Domain == diagnostics.DomainMobile)
+		len(scope.ResourceID) <= 256 && (scope.Domain == diagnostics.DomainPersonal || scope.Domain == diagnostics.DomainMobile || scope.Domain == diagnostics.DomainSecretary)
 }
 
 // diagnosticEpoch reads actual authority, not a supplied user ID or a cached
@@ -71,6 +71,9 @@ func diagnosticEpoch(ctx context.Context, db bun.IDB, scope diagnostics.Scope) (
 	}
 	if n != 1 {
 		return 0, diagnostics.ErrStaleScope
+	}
+	if scope.Domain == diagnostics.DomainSecretary {
+		return diagnosticSecretaryEpoch(ctx, db, scope)
 	}
 	if scope.Domain == diagnostics.DomainMobile {
 		if !diagnosticUUID(scope.ConversationID) || !scope.Private {

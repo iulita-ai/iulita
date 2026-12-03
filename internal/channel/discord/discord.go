@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/bwmarrin/discordgo"
 	"go.uber.org/zap"
 
 	"github.com/iulita-ai/iulita/internal/channel"
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/ratelimit"
 )
 
@@ -21,6 +23,7 @@ type ClearFunc func(ctx context.Context, chatID string) error
 
 // Channel implements channel.InputChannel for Discord.
 type Channel struct {
+	diagnostics       *diagnostics.Service
 	session           *discordgo.Session
 	instanceID        string
 	allowedChannelIDs map[string]struct{}
@@ -37,6 +40,8 @@ func New(token string, allowedChannelIDs []string, clearFn ClearFunc, logger *za
 	if err != nil {
 		return nil, fmt.Errorf("creating discord session: %w", err)
 	}
+
+	session.Client = channel.DiagnosticHTTPClient(session.Client)
 
 	session.Identify.Intents = discordgo.IntentsGuildMessages | discordgo.IntentsDirectMessages | discordgo.IntentMessageContent
 
@@ -109,11 +114,13 @@ func (c *Channel) Start(ctx context.Context, handler channel.MessageHandler) err
 		}
 
 		msg := channel.IncomingMessage{
-			ChatID:            chatID,
-			UserID:            m.Author.ID,
-			ChannelInstanceID: c.instanceID,
-			UserName:          m.Author.Username,
-			Text:              m.Content,
+			ChatID:             chatID,
+			ChannelType:        "discord",
+			ProvenPrivateRoute: m.GuildID == "",
+			UserID:             m.Author.ID,
+			ChannelInstanceID:  c.instanceID,
+			UserName:           m.Author.Username,
+			Text:               m.Content,
 		}
 
 		// Resolve user.
@@ -142,14 +149,17 @@ func (c *Channel) Start(ctx context.Context, handler channel.MessageHandler) err
 			// Show typing indicator.
 			s.ChannelTyping(chatID)
 
-			handlerCtx := context.WithoutCancel(ctx)
+			handlerCtx, request := channel.BeginDiagnosticRequest(context.WithoutCancel(ctx), c.diagnostics, msg)
 			response, err := handler(handlerCtx, msg)
+			defer request.Finish(err)
 			if err != nil {
 				c.logger.Error("discord: handler error", zap.Error(err), zap.String("chat_id", chatID))
 				response = "Sorry, something went wrong."
 			}
 
-			c.sendResponse(chatID, response)
+			if sendErr := c.sendResponseContext(handlerCtx, chatID, response); sendErr != nil {
+				c.logger.Warn("discord delivery unavailable")
+			}
 		}()
 	})
 
@@ -170,52 +180,76 @@ func (c *Channel) Start(ctx context.Context, handler channel.MessageHandler) err
 }
 
 // SendMessage sends a proactive message to a Discord channel.
-func (c *Channel) SendMessage(_ context.Context, chatID string, text string) error {
-	c.sendResponse(chatID, text)
-	return nil
+func (c *Channel) SendMessage(ctx context.Context, chatID, text string) error {
+	return c.sendResponseContext(ctx, chatID, text)
 }
 
 // StartStream sends an initial message and returns edit/done functions for streaming.
-func (c *Channel) StartStream(_ context.Context, chatID string, _ int) (func(string), func(string), error) {
-	sent, err := c.session.ChannelMessageSend(chatID, "...")
-	if err != nil {
-		return nil, nil, fmt.Errorf("sending initial discord message: %w", err)
+func (c *Channel) StartStream(ctx context.Context, chatID string, _ int) (editFn, doneFn func(string), resultErr error) {
+	var sent *discordgo.Message
+	resultErr = channel.DiagnosticDelivery(ctx, "discord_stream_start", func(work context.Context) (bool, error) {
+		var sendErr error
+		sent, sendErr = c.session.ChannelMessageSend(chatID, "...", discordgo.WithContext(work))
+		return sendErr == nil && sent != nil && sent.ID != "", sendErr
+	})
+	if resultErr != nil {
+		return nil, nil, resultErr
 	}
-
-	editFn := func(text string) {
+	if sent == nil || sent.ID == "" {
+		return nil, nil, fmt.Errorf("discord acknowledgement unavailable")
+	}
+	var done atomic.Bool
+	edit := func(text string) error {
+		return channel.DiagnosticDelivery(ctx, "discord_stream_edit", func(work context.Context) (bool, error) {
+			acknowledged, sendErr := c.session.ChannelMessageEdit(chatID, sent.ID, text, discordgo.WithContext(work))
+			return sendErr == nil && acknowledged != nil && acknowledged.ID != "", sendErr
+		})
+	}
+	editFn = func(text string) {
+		if done.Load() {
+			return
+		}
 		if len(text) > maxMessageLen {
 			text = text[:maxMessageLen]
 		}
-		c.session.ChannelMessageEdit(chatID, sent.ID, text)
-	}
-
-	doneFn := func(text string) {
-		if len(text) > maxMessageLen {
-			// Split into multiple messages for final.
-			chunks := splitMessage(text, maxMessageLen)
-			if len(chunks) > 0 {
-				c.session.ChannelMessageEdit(chatID, sent.ID, chunks[0])
-				for _, chunk := range chunks[1:] {
-					c.session.ChannelMessageSend(chatID, chunk)
-				}
-			}
-		} else {
-			c.session.ChannelMessageEdit(chatID, sent.ID, text)
+		if err := edit(text); err != nil {
+			c.logger.Warn("discord stream edit unavailable")
 		}
 	}
-
+	doneFn = func(text string) {
+		if done.Swap(true) {
+			return
+		}
+		chunks := splitMessage(text, maxMessageLen)
+		if len(chunks) == 0 {
+			return
+		}
+		if err := edit(chunks[0]); err != nil {
+			c.logger.Warn("discord stream completion unavailable")
+			return
+		}
+		for _, chunk := range chunks[1:] {
+			if err := c.sendResponseContext(ctx, chatID, chunk); err != nil {
+				return
+			}
+		}
+	}
 	return editFn, doneFn, nil
 }
 
-// sendResponse splits long messages and sends each chunk.
-func (c *Channel) sendResponse(chatID, text string) {
+func (c *Channel) sendResponseContext(ctx context.Context, chatID, text string) error {
 	chunks := splitMessage(text, maxMessageLen)
 	for _, chunk := range chunks {
-		if _, err := c.session.ChannelMessageSend(chatID, chunk); err != nil {
+		if err := channel.DiagnosticDelivery(ctx, "discord_send", func(work context.Context) (bool, error) {
+			sent, sendErr := c.session.ChannelMessageSend(chatID, chunk, discordgo.WithContext(work))
+			return sendErr == nil && sent != nil && sent.ID != "", sendErr
+		}); err != nil {
 			c.logger.Error("discord: failed to send message",
 				zap.Error(err), zap.String("chat_id", chatID))
+			return err
 		}
 	}
+	return nil
 }
 
 // splitMessage splits text into chunks of at most maxLen characters.
@@ -245,3 +279,6 @@ func splitMessage(text string, maxLen int) []string {
 	}
 	return chunks
 }
+
+// SetDiagnostics attaches private request observation before channel startup.
+func (c *Channel) SetDiagnostics(service *diagnostics.Service) { c.diagnostics = service }

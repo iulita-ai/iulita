@@ -31,6 +31,8 @@ const (
 	ConfirmSSHCommand         = "ssh_command"
 	ConfirmInsecureCredential = "insecure_credentials"
 	ConfirmSensitiveEgress    = "sensitive_egress"
+	// ConfirmDiagnosticPlan binds approval to the complete server-created plan.
+	ConfirmDiagnosticPlan = "diagnostic_plan"
 )
 
 // Actor is the verified responder identity. Channel implementations MUST

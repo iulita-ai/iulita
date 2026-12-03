@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/iulita-ai/iulita/internal/skill"
+
 	"go.uber.org/zap"
 
 	"github.com/iulita-ai/iulita/internal/channel"
@@ -474,8 +476,12 @@ func (s *Skill) httpGetWithAuth(ctx context.Context, url, authHeader string) ([]
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", authHeader)
 
+	if admissionErr := skill.NativeReserve(ctx); admissionErr != nil {
+		return nil, admissionErr
+	}
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
+		skill.NativeFailure(ctx, err)
 		return nil, fmt.Errorf("HTTP request failed: %w", err)
 	}
 	defer resp.Body.Close()
@@ -486,6 +492,7 @@ func (s *Skill) httpGetWithAuth(ctx context.Context, url, authHeader string) ([]
 	}
 
 	if resp.StatusCode != http.StatusOK {
+		skill.NativeStatusFailure(ctx, resp.StatusCode)
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(body))
 	}
 
@@ -501,8 +508,12 @@ func (s *Skill) httpGet(ctx context.Context, url string) ([]byte, error) {
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Accept", "application/json")
 
+	if admissionErr := skill.NativeReserve(ctx); admissionErr != nil {
+		return nil, admissionErr
+	}
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
+		skill.NativeFailure(ctx, err)
 		return nil, fmt.Errorf("HTTP request failed: %w", err)
 	}
 	defer resp.Body.Close()
@@ -513,6 +524,7 @@ func (s *Skill) httpGet(ctx context.Context, url string) ([]byte, error) {
 	}
 
 	if resp.StatusCode != http.StatusOK {
+		skill.NativeStatusFailure(ctx, resp.StatusCode)
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(body))
 	}
 
@@ -610,10 +622,14 @@ func (s *Skill) geocode(ctx context.Context, query string) (string, error) {
 	req.Header.Set("User-Agent", nominatimUA)
 	req.Header.Set("Accept", "application/json")
 
+	if admissionErr := skill.NativeReserve(ctx); admissionErr != nil {
+		return "", admissionErr
+	}
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		s.publishGeocode(ctx, "error")
 		s.log().Warn("geocode failed", zap.String("direction", "forward"), zap.String("outcome", "error"), zap.Error(stripURLError(err)))
+		skill.NativeFailure(ctx, err)
 		return "Geocoding service is unreachable right now.", nil
 	}
 	defer resp.Body.Close() //nolint:errcheck
@@ -625,6 +641,7 @@ func (s *Skill) geocode(ctx context.Context, query string) (string, error) {
 		return "Geocoding response could not be read.", nil
 	}
 	if resp.StatusCode != http.StatusOK {
+		skill.NativeStatusFailure(ctx, resp.StatusCode)
 		s.publishGeocode(ctx, "error")
 		s.log().Warn("geocode failed",
 			zap.String("direction", "forward"),

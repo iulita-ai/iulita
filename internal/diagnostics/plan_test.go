@@ -3,6 +3,7 @@ package diagnostics
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -301,7 +302,181 @@ func TestAuthorizationAndDeadlineAreNotExtendedByConfirmationWait(t *testing.T) 
 	}
 	started := time.Now()
 	finished, err := p.Execute(context.Background(), testScope(), plan.ID)
-	if err != nil || time.Since(started) > time.Second || finished.State != PlanInterrupted {
+	if err != nil || time.Since(started) > time.Second || finished.State != PlanFailed {
 		t.Fatalf("deadline extended: %+v %v", finished, err)
+	}
+}
+
+func TestProposalKeySurvivesExpiryRestartAndCleanupWithoutReauthorizingOldHash(t *testing.T) {
+	store := newControl()
+	registry := NewCheckRegistry()
+	def := syntheticDefinition(func(context.Context, Scope, string, *DispatchBudget) (Result, error) {
+		return Success(VerifyAcceptancePredicate, "synthetic-v1", time.Now()), nil
+	})
+	if err := registry.Register(def); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	options := PlanOptions{TTL: time.Second, Clock: func() time.Time { return now }}
+	p := planService(t, store, registry, options)
+	key := "4fd427da-3261-45b7-9e83-9ac7da834ded" // # gitleaks:allow -- public synthetic UUID used only as an idempotency key
+	digest := strings.Repeat("a", 64)
+	requests := []StepRequest{{DefinitionID: def.ID}}
+	first, err := p.ProposeWithKey(context.Background(), testScope(), "root-operation", requests, 0, key, digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(2 * time.Minute)
+	restarted := planService(t, store, registry, options)
+	again, err := restarted.ProposeWithKey(context.Background(), testScope(), "new-root", requests, 0, key, digest)
+	if err != nil || again.ID != first.ID || again.Hash != first.Hash {
+		t.Fatalf("expired key rebound: %+v %v", again, err)
+	}
+	if _, err = restarted.ProposeWithKey(context.Background(), testScope(), "root-operation", requests, 0, key, strings.Repeat("b", 64)); !errors.Is(err, ErrPlanConflict) {
+		t.Fatal("same key changed intent", err)
+	}
+	if _, err = restarted.Execute(context.Background(), testScope(), first.ID); !errors.Is(err, ErrStalePlan) {
+		t.Fatal("expired plan executed", err)
+	}
+	// A terminal retention cleanup may remove the lookup. Even with the same
+	// client key a new creation timestamp/root/step identity changes the hash.
+	store.mu.Lock()
+	delete(store.records, first.ID)
+	store.mu.Unlock()
+	recreated, err := restarted.ProposeWithKey(context.Background(), testScope(), "new-root", requests, 0, key, digest)
+	if err != nil || recreated.ID != first.ID || recreated.Hash == first.Hash {
+		t.Fatalf("old confirmation reused after retention: %+v %v", recreated, err)
+	}
+}
+
+func TestExternalCheckBoundAndDetachedTransportDeadline(t *testing.T) {
+	store := newControl()
+	registry := NewCheckRegistry()
+	now := time.Now().UTC()
+	def := syntheticDefinition(func(ctx context.Context, _ Scope, _ string, budget *DispatchBudget) (Result, error) {
+		now = now.Add(time.Second)
+		// Native transports sometimes derive their own bounded contexts. Even if
+		// the original caller deadline value is lost, the durable claim deadline
+		// and its original authorization context must fence the send.
+		err := budget.Reserve(context.Background(), 0)
+		if !errors.Is(err, ErrStalePlan) {
+			t.Fatalf("detached send survived deadline: %v", err)
+		}
+		return DefaultResult(err), err
+	})
+	def.MaxDispatches = 1
+	def.External = true
+	if err := registry.Register(def); err != nil {
+		t.Fatal(err)
+	}
+	p := planService(t, store, registry, PlanOptions{ExecutionTimeout: time.Millisecond, Clock: func() time.Time { return now }})
+	if _, err := p.Propose(context.Background(), testScope(), "root-operation", []StepRequest{{DefinitionID: def.ID}, {DefinitionID: def.ID}, {DefinitionID: def.ID}}, 0); !errors.Is(err, ErrCapacity) {
+		t.Fatal("three external checks admitted", err)
+	}
+	plan := proposeSynthetic(t, p, 0)
+	finished, err := p.Execute(context.Background(), testScope(), plan.ID)
+	if err != nil || finished.Dispatches != 0 || finished.State != PlanFailed {
+		t.Fatalf("deadline result: %+v %v", finished, err)
+	}
+}
+
+func TestValidateScopeDoesNotDependOnExplanation(t *testing.T) {
+	repo := newMemoryRepository()
+	service, err := NewService(repo, newTestCipher(t), Options{Observe: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := testScope()
+	if err = service.ValidateScope(context.Background(), scope); err != nil {
+		t.Fatal("delivery required explanation feature", err)
+	}
+	if err = service.CheckScope(context.Background(), scope); !errors.Is(err, ErrStaleScope) {
+		t.Fatal(err)
+	}
+	if err = repo.Purge(context.Background(), scope); err != nil {
+		t.Fatal(err)
+	}
+	if err = service.ValidateScope(context.Background(), scope); !errors.Is(err, ErrStaleScope) {
+		t.Fatal("old generation delivered", err)
+	}
+}
+
+func TestZeroDispatchFailureHasTerminalCleanupSlotAndCannotReplay(t *testing.T) {
+	store := newControl()
+	registry := NewCheckRegistry()
+	calls := 0
+	def := syntheticDefinition(func(context.Context, Scope, string, *DispatchBudget) (Result, error) {
+		calls++
+		return DefaultResult(context.DeadlineExceeded), context.DeadlineExceeded
+	})
+	if err := registry.Register(def); err != nil {
+		t.Fatal(err)
+	}
+	service := planService(t, store, registry, PlanOptions{})
+	plan := proposeSynthetic(t, service, 0)
+	finished, err := service.Execute(context.Background(), testScope(), plan.ID)
+	if err != nil || finished.State != PlanFailed || finished.Steps[0].State != StepFailed || finished.Dispatches != 0 {
+		t.Fatalf("zero-dispatch failure unresolved=%+v %v", finished, err)
+	}
+	record, err := store.GetControl(context.Background(), testScope(), plan.ID)
+	if err != nil || !record.Terminal {
+		t.Fatalf("harmless check permanently consumes unknown slot: %+v %v", record, err)
+	}
+	if _, err = service.Execute(context.Background(), testScope(), plan.ID); err != nil || calls != 1 {
+		t.Fatal("terminal no-send check replayed", err, calls)
+	}
+}
+
+func TestInactiveRestartAllowsLocalStatusAndCancelButNoNewAuthorityOrDispatch(t *testing.T) {
+	store := newControl()
+	registry := NewCheckRegistry()
+	entered := make(chan struct{})
+	var captured *DispatchBudget
+	definition := syntheticDefinition(func(ctx context.Context, _ Scope, _ string, budget *DispatchBudget) (Result, error) {
+		captured = budget
+		if err := budget.Reserve(ctx, 0); err != nil {
+			return DefaultResult(err), err
+		}
+		close(entered)
+		<-ctx.Done()
+		return Result{Outcome: OutcomeUnknown, DispatchState: DispatchUnknown, EffectKind: EffectRemoteWrite, EffectState: EffectStateUnknown, Verification: VerificationUnverified}, ctx.Err()
+	})
+	definition.MaxDispatches = 1
+	if err := registry.Register(definition); err != nil {
+		t.Fatal(err)
+	}
+	active := planService(t, store, registry, PlanOptions{})
+	plan := proposeSynthetic(t, active, 0)
+	done := make(chan struct{})
+	go func() { _, _ = active.Execute(context.Background(), testScope(), plan.ID); close(done) }()
+	<-entered
+	active.Close()
+	<-done
+	inactive, err := NewPlanService(store, active.cipher, registry, active.authorize, PlanOptions{Active: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := inactive.Get(context.Background(), testScope(), plan.ID)
+	if err != nil || status.RunID == "" || status.Dispatches != 1 || status.State != PlanInterrupted {
+		t.Fatalf("read disabled with actions: %+v %v", status, err)
+	}
+	if _, err = inactive.Cancel(context.Background(), testScope(), plan.ID); err != nil {
+		t.Fatal("local cancel disabled", err)
+	}
+	if _, err = inactive.Execute(context.Background(), testScope(), plan.ID); !errors.Is(err, ErrDisabled) {
+		t.Fatal("inactive replay admitted", err)
+	}
+	if _, err = inactive.Authorize(context.Background(), testScope(), plan.ID); !errors.Is(err, ErrDisabled) {
+		t.Fatal("inactive consent admitted", err)
+	}
+	if _, err = inactive.ProposeWithKey(context.Background(), testScope(), "new-root", []StepRequest{{DefinitionID: definition.ID}}, 0, "4fd427da-3261-45b7-9e83-9ac7da834ded", strings.Repeat("a", 64)); !errors.Is(err, ErrDisabled) {
+		t.Fatal("inactive proposal admitted", err)
+	}
+	if err = captured.Reserve(context.Background(), 0); err == nil {
+		t.Fatal("closed original run reserved a send")
+	}
+	record, err := store.GetControl(context.Background(), testScope(), plan.ID)
+	if err != nil || record.Terminal {
+		t.Fatal("read/cancel erased unknown replay fence", err)
 	}
 }

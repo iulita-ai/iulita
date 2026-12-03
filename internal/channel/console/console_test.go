@@ -443,8 +443,8 @@ func TestStartStream_NotRunning(t *testing.T) {
 func TestSendMessage_NotRunning(t *testing.T) {
 	ch := New(nil)
 	err := ch.SendMessage(context.Background(), "console", "test")
-	if err != nil {
-		t.Error("SendMessage should not error when program not running")
+	if err == nil {
+		t.Error("missing console UI must report unavailable delivery")
 	}
 }
 

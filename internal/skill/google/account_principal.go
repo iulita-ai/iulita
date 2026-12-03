@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/iulita-ai/iulita/internal/skill"
+
 	"golang.org/x/oauth2"
 	"google.golang.org/api/option"
 )
@@ -55,16 +57,19 @@ type accountTransport struct {
 
 // RoundTrip binds account requests to the owning turn lifetime.
 func (t accountTransport) RoundTrip(request *http.Request) (*http.Response, error) {
-	return t.base.RoundTrip(request.Clone(t.ctx))
+	if err := skill.NativeReserve(t.ctx); err != nil {
+		return nil, err
+	}
+	response, err := t.base.RoundTrip(request.Clone(t.ctx))
+	if response != nil && response.StatusCode >= 400 {
+		skill.NativeStatusFailure(t.ctx, response.StatusCode)
+	}
+	return response, err
 }
 
 func apiOptions(ctx context.Context, source oauth2.TokenSource) []option.ClientOption {
-	if _, scoped := ctx.Value(accountPrincipalKey{}).(string); scoped {
-		client := oauth2.NewClient(ctx, source)
-		// Generated API calls without an explicit .Context still inherit the
-		// native turn's cancellation/deadline. No detached request after Stop.
-		client.Transport = accountTransport{ctx: ctx, base: client.Transport}
-		return []option.ClientOption{option.WithHTTPClient(client)}
-	}
-	return []option.ClientOption{option.WithTokenSource(source)}
+	client := oauth2.NewClient(ctx, source)
+	// Bind both account and legacy requests to the actual invocation lifetime.
+	client.Transport = accountTransport{ctx: ctx, base: client.Transport}
+	return []option.ClientOption{option.WithHTTPClient(client)}
 }

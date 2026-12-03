@@ -4,13 +4,18 @@ package skill
 // names, owner IDs, arguments or manifests. Observed legacy calls remain
 // unverified; counts are not a claim about every action's semantic coverage.
 type DiagnosticCoverage struct {
-	Registered         int `json:"registered"`
-	Enabled            int `json:"enabled"`
-	NativeAdapters     int `json:"native_adapters"`
-	LegacyUnclassified int `json:"legacy_unclassified"`
+	Registered              int `json:"registered"`
+	Enabled                 int `json:"enabled"`
+	NativeAdapters          int `json:"native_adapters"`
+	LegacyUnclassified      int `json:"legacy_unclassified"`
+	BuiltinActions          int `json:"builtin_actions"`
+	VerifiedActions         int `json:"verified_actions"`
+	NativeOutcomeActions    int `json:"native_outcome_actions"`
+	MissingBuiltinContracts int `json:"missing_builtin_contracts"`
 }
 
-// DiagnosticCoverage counts runtime adapter types without exposing external names or user context.
+// DiagnosticCoverage counts reviewed runtime contracts without exposing external names or user context.
+// These denominators describe declared coverage; they never report live provider health.
 func (r *Registry) DiagnosticCoverage() DiagnosticCoverage {
 	if r == nil {
 		return DiagnosticCoverage{}
@@ -23,13 +28,23 @@ func (r *Registry) DiagnosticCoverage() DiagnosticCoverage {
 		if !r.disabled[name] && r.hasCapabilities(s) {
 			coverage.Enabled++
 		}
-		_, reporter := s.(DiagnosticReporter)
-		_, proof := s.(DiagnosticProofDeclarer)
-		_, rich := s.(ResultExecutor)
-		if r.builtins[name] && proof && (reporter || rich) {
+		descriptor, reviewed := ReviewedDiagnosticDescriptor(name)
+		if r.builtins[name] && reviewed {
 			coverage.NativeAdapters++
+			coverage.BuiltinActions += len(descriptor.Actions)
+			for i := range descriptor.Actions {
+				switch descriptor.Actions[i].Level {
+				case DiagnosticVerified:
+					coverage.VerifiedActions++
+				case DiagnosticNative:
+					coverage.NativeOutcomeActions++
+				}
+			}
 		} else {
 			coverage.LegacyUnclassified++
+			if r.builtins[name] {
+				coverage.MissingBuiltinContracts++
+			}
 		}
 	}
 	return coverage

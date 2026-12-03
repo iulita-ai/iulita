@@ -178,8 +178,9 @@ func (c *Channel) HandleRememberCallback(cq *models.CallbackQuery) bool {
 
 // sendResponseWithBookmark sends a response with a 💾 bookmark button on the last chunk.
 // fullText is the complete response (all chunks) saved as the bookmark content.
-func (c *Channel) sendResponseWithBookmark(chatID int64, text string, replyTo int, chatIDStr, userID, locale string) {
-	target, err := c.resolveTarget(context.Background(), chatIDStr)
+
+func (c *Channel) sendResponseWithBookmarkContext(ctx context.Context, chatID int64, text string, replyTo int, chatIDStr, userID, locale string) {
+	target, err := c.resolveTarget(ctx, chatIDStr)
 	if err != nil {
 		return
 	}
@@ -193,17 +194,20 @@ func (c *Channel) sendResponseWithBookmark(chatID int64, text string, replyTo in
 		}
 		if i == len(chunks)-1 {
 			// Last chunk: attach the bookmark + copy buttons.
-			c.sendSingleMessageWithBookmark(chatID, chunk, rt, text, chatIDStr, userID, locale)
+			c.sendSingleMessageWithBookmarkContext(ctx, chatID, chunk, rt, text, chatIDStr, userID, locale)
 		} else {
-			_, _ = c.sendHTML(chatID, chunk, rt, nil, "", target.ThreadID) //nolint:errcheck // sendHTML logs failures
+			if _, sendErr := c.sendHTMLContext(ctx, chatID, chunk, rt, nil, "", target.ThreadID); sendErr != nil {
+				return
+			}
 		}
 	}
 }
 
 // sendSingleMessageWithBookmark sends a message with inline 💾 remember and
 // 📋 copy buttons (the copy button carries the full response, Bot API 7.11).
-func (c *Channel) sendSingleMessageWithBookmark(chatID int64, text string, replyTo int, fullContent, chatIDStr, userID, locale string) {
-	target, err := c.resolveTarget(context.Background(), chatIDStr)
+
+func (c *Channel) sendSingleMessageWithBookmarkContext(ctx context.Context, chatID int64, text string, replyTo int, fullContent, chatIDStr, userID, locale string) {
+	target, err := c.resolveTarget(ctx, chatIDStr)
 	if err != nil {
 		return
 	}
@@ -218,7 +222,7 @@ func (c *Channel) sendSingleMessageWithBookmark(chatID int64, text string, reply
 		fullContent,
 	)
 
-	msgID, err := c.sendHTML(chatID, text, replyTo, markup, "", target.ThreadID)
+	msgID, err := c.sendHTMLContext(ctx, chatID, text, replyTo, markup, "", target.ThreadID)
 	if err != nil {
 		return
 	}

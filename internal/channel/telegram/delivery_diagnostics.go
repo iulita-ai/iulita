@@ -25,7 +25,7 @@ func (c *Channel) SendMessageDiagnostic(ctx context.Context, conversation, text 
 		}
 		r.DispatchState, r.EffectKind, r.EffectState = diagnostics.Dispatched, diagnostics.EffectRemoteWrite, diagnostics.EffectStateUnknown
 		var messageID int
-		messageID, err = c.sendHTML(target.ChatID, chunk, 0, nil, effectParty, target.ThreadID)
+		messageID, err = c.sendHTMLContext(ctx, target.ChatID, chunk, 0, nil, effectParty, target.ThreadID)
 		if err != nil || messageID <= 0 {
 			break
 		}

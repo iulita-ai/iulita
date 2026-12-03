@@ -35,19 +35,32 @@ func DefaultOptions() Options {
 
 // Stats contains finite process counters without owner, route or operation identifiers.
 type Stats struct {
-	MaintenanceFailures uint64 `json:"maintenance_failures"`
-	MaintenanceDegraded bool   `json:"maintenance_degraded"`
-	LastCleanupUnix     int64  `json:"last_cleanup_unix"`
-	Queued              int    `json:"queued"`
-	QueueBytes          int64  `json:"queue_bytes"`
-	Dropped             uint64 `json:"dropped"`
-	Persisted           uint64 `json:"persisted"`
-	WriteFailures       uint64 `json:"write_failures"`
-	Invalid             uint64 `json:"invalid"`
+	LastFlushUnixNano   int64               `json:"last_flush_unix_nano"`
+	WriteLatencyCount   uint64              `json:"write_latency_count"`
+	WriteLatencyNanos   uint64              `json:"write_latency_nanos"`
+	Outcomes            []OutcomeCount      `json:"outcomes,omitempty"`
+	CheckOutcomes       []CheckOutcomeCount `json:"check_outcomes,omitempty"`
+	Aggregates          []AggregateCount    `json:"aggregates,omitempty"`
+	MaintenanceFailures uint64              `json:"maintenance_failures"`
+	MaintenanceDegraded bool                `json:"maintenance_degraded"`
+	LastCleanupUnix     int64               `json:"last_cleanup_unix"`
+	Queued              int                 `json:"queued"`
+	QueueBytes          int64               `json:"queue_bytes"`
+	Dropped             uint64              `json:"dropped"`
+	Persisted           uint64              `json:"persisted"`
+	WriteFailures       uint64              `json:"write_failures"`
+	Invalid             uint64              `json:"invalid"`
 }
 
 // Service maintains a bounded encrypted projection without owning native execution authority.
 type Service struct {
+	lastFlushUnixNano   atomic.Int64
+	writeLatencyCount   atomic.Uint64
+	writeLatencyNanos   atomic.Uint64
+	outcomes            map[outcomeKey]uint64
+	checkOutcomes       map[CheckOutcome]uint64
+	aggregateMu         sync.Mutex
+	aggregates          map[aggregateKey]uint64
 	maintenanceFailures atomic.Uint64
 	maintenanceDegraded atomic.Bool
 	lastCleanupUnix     atomic.Int64
@@ -133,7 +146,8 @@ func (s *Service) Stats() Stats {
 	if s == nil {
 		return Stats{}
 	}
-	return Stats{Queued: len(s.queue), QueueBytes: s.bytes.Load(), Dropped: s.dropped.Load(), Persisted: s.persisted.Load(), WriteFailures: s.writeFailures.Load(), Invalid: s.invalid.Load(), MaintenanceFailures: s.maintenanceFailures.Load(), MaintenanceDegraded: s.maintenanceDegraded.Load(), LastCleanupUnix: s.lastCleanupUnix.Load()}
+	outcomes, checks := s.metricSnapshot()
+	return Stats{Queued: len(s.queue), QueueBytes: s.bytes.Load(), Dropped: s.dropped.Load(), Persisted: s.persisted.Load(), WriteFailures: s.writeFailures.Load(), Invalid: s.invalid.Load(), MaintenanceFailures: s.maintenanceFailures.Load(), MaintenanceDegraded: s.maintenanceDegraded.Load(), LastCleanupUnix: s.lastCleanupUnix.Load(), Aggregates: s.aggregateSnapshot(), LastFlushUnixNano: s.lastFlushUnixNano.Load(), WriteLatencyCount: s.writeLatencyCount.Load(), WriteLatencyNanos: s.writeLatencyNanos.Load(), Outcomes: outcomes, CheckOutcomes: checks}
 }
 
 // Start creates at most two bounded workers. It must be called at bootstrap;
@@ -201,6 +215,9 @@ func (s *Service) Observe(ctx context.Context, observation Observation) bool {
 	if !ok || scope != observation.Scope || observation.Validate() != nil {
 		s.invalid.Add(1)
 		return false
+	}
+	if !observation.FinishedAt.IsZero() {
+		s.recordOutcome(observation.Family, observation.Result.Outcome)
 	}
 	if !s.options.Persist {
 		return true
@@ -296,7 +313,13 @@ func (s *Service) run(ctx context.Context) {
 func (s *Service) flush(batch []StoredRecord) {
 	ctx, cancel := context.WithTimeout(context.Background(), s.options.WriteTimeout)
 	defer cancel()
+	started := time.Now()
 	err := s.repo.SaveBatch(ctx, batch)
+	elapsedNanos := time.Since(started).Nanoseconds()
+	if elapsedNanos > 0 {
+		s.writeLatencyNanos.Add(uint64(elapsedNanos))
+	}
+	s.writeLatencyCount.Add(1)
 	for i := range batch {
 		r := &batch[i]
 		s.bytes.Add(-r.ReservedBytes)
@@ -306,6 +329,7 @@ func (s *Service) flush(batch []StoredRecord) {
 		s.dropped.Add(uint64(len(batch)))
 		return
 	}
+	s.lastFlushUnixNano.Store(s.now().UnixNano())
 	s.persisted.Add(uint64(len(batch)))
 }
 

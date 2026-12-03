@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+
 	gtasks "google.golang.org/api/tasks/v1"
 
 	"github.com/iulita-ai/iulita/internal/skill"
@@ -82,18 +84,24 @@ type tasksInput struct {
 	Account       string `json:"account"`
 }
 
-func (s *TasksSkill) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+// Execute validates and performs the native action with bounded diagnostic evidence.
+func (s *TasksSkill) Execute(ctx context.Context, raw json.RawMessage) (nativeText string, nativeErr error) {
+	ctx, finishNative := skill.NativeAction(ctx, s.Name(), raw)
+	defer func() { finishNative(nativeErr) }()
 	var in tasksInput
 	if err := json.Unmarshal(raw, &in); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("invalid input: %w", err)
 	}
 
 	userID := skill.UserIDFrom(ctx)
 	if userID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "policy_denied")
 		return "", fmt.Errorf("user not identified")
 	}
 
 	if !s.client.HasAccounts(ctx, userID) {
+		skill.NativeBlocked(ctx, diagnostics.CategoryConfiguration, "not_configured")
 		return "No Google account connected. Please connect one in Settings.", nil
 	}
 
@@ -109,31 +117,35 @@ func (s *TasksSkill) Execute(ctx context.Context, raw json.RawMessage) (string, 
 
 	switch in.Action {
 	case "lists":
-		return s.listTaskLists(srv)
+		return s.listTaskLists(ctx, srv)
 	case "list":
-		return s.listTasks(srv, listID, in.ShowCompleted)
+		return s.listTasks(ctx, srv, listID, in.ShowCompleted)
 	case "create":
 		if in.Title == "" {
+			skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 			return "", fmt.Errorf("title is required for create action")
 		}
-		return s.createTask(srv, listID, in.Title, in.Notes, in.Due)
+		return s.createTask(ctx, srv, listID, in.Title, in.Notes, in.Due)
 	case "complete":
 		if in.TaskID == "" {
+			skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 			return "", fmt.Errorf("task_id is required for complete action")
 		}
-		return s.completeTask(srv, listID, in.TaskID)
+		return s.completeTask(ctx, srv, listID, in.TaskID)
 	case "delete":
 		if in.TaskID == "" {
+			skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 			return "", fmt.Errorf("task_id is required for delete action")
 		}
-		return s.deleteTask(srv, listID, in.TaskID)
+		return s.deleteTask(ctx, srv, listID, in.TaskID)
 	default:
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("unknown action %q", in.Action)
 	}
 }
 
-func (s *TasksSkill) listTaskLists(srv *gtasks.Service) (string, error) {
-	resp, err := srv.Tasklists.List().MaxResults(100).Do()
+func (s *TasksSkill) listTaskLists(ctx context.Context, srv *gtasks.Service) (string, error) {
+	resp, err := srv.Tasklists.List().MaxResults(100).Context(ctx).Do()
 	if err != nil {
 		return "", fmt.Errorf("listing task lists: %w", err)
 	}
@@ -150,13 +162,13 @@ func (s *TasksSkill) listTaskLists(srv *gtasks.Service) (string, error) {
 	return b.String(), nil
 }
 
-func (s *TasksSkill) listTasks(srv *gtasks.Service, listID string, showCompleted bool) (string, error) {
+func (s *TasksSkill) listTasks(ctx context.Context, srv *gtasks.Service, listID string, showCompleted bool) (string, error) {
 	call := srv.Tasks.List(listID).MaxResults(100)
 	if showCompleted {
 		call = call.ShowCompleted(true).ShowHidden(true)
 	}
 
-	resp, err := call.Do()
+	resp, err := call.Context(ctx).Do()
 	if err != nil {
 		return "", fmt.Errorf("listing tasks: %w", err)
 	}
@@ -202,7 +214,7 @@ func (s *TasksSkill) listTasks(srv *gtasks.Service, listID string, showCompleted
 	return b.String(), nil
 }
 
-func (s *TasksSkill) createTask(srv *gtasks.Service, listID, title, notes, due string) (string, error) {
+func (s *TasksSkill) createTask(ctx context.Context, srv *gtasks.Service, listID, title, notes, due string) (string, error) {
 	task := &gtasks.Task{
 		Title:  title,
 		Notes:  notes,
@@ -213,16 +225,21 @@ func (s *TasksSkill) createTask(srv *gtasks.Service, listID, title, notes, due s
 		// Parse YYYY-MM-DD and convert to RFC3339.
 		d, err := time.Parse("2006-01-02", due)
 		if err != nil {
+			skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 			return "", fmt.Errorf("invalid due date format (use YYYY-MM-DD): %w", err)
 		}
 		task.Due = d.UTC().Format(time.RFC3339)
 	}
 
-	created, err := srv.Tasks.Insert(listID, task).Do()
+	created, err := srv.Tasks.Insert(listID, task).Context(ctx).Do()
 	if err != nil {
 		return "", fmt.Errorf("creating task: %w", err)
 	}
 
+	if created == nil || created.Id == "" {
+		skill.NativeIncomplete(ctx)
+		return "", fmt.Errorf("google task identity missing")
+	}
 	result := fmt.Sprintf("Task created: %s [id: %s]", created.Title, created.Id)
 	if due != "" {
 		result += fmt.Sprintf(" (due: %s)", due)
@@ -230,23 +247,31 @@ func (s *TasksSkill) createTask(srv *gtasks.Service, listID, title, notes, due s
 	return result, nil
 }
 
-func (s *TasksSkill) completeTask(srv *gtasks.Service, listID, taskID string) (string, error) {
-	task, err := srv.Tasks.Get(listID, taskID).Do()
+func (s *TasksSkill) completeTask(ctx context.Context, srv *gtasks.Service, listID, taskID string) (string, error) {
+	task, err := srv.Tasks.Get(listID, taskID).Context(ctx).Do()
 	if err != nil {
 		return "", fmt.Errorf("getting task: %w", err)
 	}
 
+	if task == nil || task.Id != taskID {
+		skill.NativeIncomplete(ctx)
+		return "", fmt.Errorf("google task identity mismatch")
+	}
 	task.Status = "completed"
-	_, err = srv.Tasks.Update(listID, taskID, task).Do()
+	updated, err := srv.Tasks.Update(listID, taskID, task).Context(ctx).Do()
 	if err != nil {
 		return "", fmt.Errorf("completing task: %w", err)
 	}
 
-	return fmt.Sprintf("Task %q marked as completed.", task.Title), nil
+	if updated == nil || updated.Id != taskID || updated.Status != "completed" {
+		skill.NativeIncomplete(ctx)
+		return "", fmt.Errorf("google task completion acknowledgement missing")
+	}
+	return fmt.Sprintf("Task %q marked as completed:", task.Title), nil
 }
 
-func (s *TasksSkill) deleteTask(srv *gtasks.Service, listID, taskID string) (string, error) {
-	err := srv.Tasks.Delete(listID, taskID).Do()
+func (s *TasksSkill) deleteTask(ctx context.Context, srv *gtasks.Service, listID, taskID string) (string, error) {
+	err := srv.Tasks.Delete(listID, taskID).Context(ctx).Do()
 	if err != nil {
 		return "", fmt.Errorf("deleting task: %w", err)
 	}

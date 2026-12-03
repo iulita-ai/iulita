@@ -16,6 +16,7 @@ import (
 
 	"github.com/iulita-ai/iulita/internal/bookmark"
 	"github.com/iulita-ai/iulita/internal/channel"
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/i18n"
 	"github.com/iulita-ai/iulita/internal/ratelimit"
 	"github.com/iulita-ai/iulita/internal/security"
@@ -37,6 +38,7 @@ type TranscriptionProvider interface {
 
 // Channel implements channel.InputChannel for Telegram.
 type Channel struct {
+	diagnostics        *diagnostics.Service
 	bot                *bot.Bot
 	http               *http.Client // shared client for file downloads
 	botID              int64
@@ -100,6 +102,9 @@ func (c *Channel) SetStore(s storage.Repository) {
 	c.store = s
 }
 
+// SetDiagnostics installs the private request and final-delivery observer.
+func (c *Channel) SetDiagnostics(service *diagnostics.Service) { c.diagnostics = service }
+
 // SetCompactFunc installs the current-conversation compaction handler.
 func (c *Channel) SetCompactFunc(fn func(context.Context, string) (string, error)) { c.compactFn = fn }
 
@@ -151,7 +156,7 @@ func newChannel(token string, allowedIDs []int64, clearFn ClearFunc, debounceWin
 	}
 	opts := []bot.Option{
 		// Long-poll window for getUpdates; the client must outlive it.
-		bot.WithHTTPClient(60*time.Second, client),
+		bot.WithHTTPClient(60*time.Second, channel.DiagnosticHTTPClient(client)),
 		bot.WithAllowedUpdates(telegramAllowedUpdates()),
 		// Sequential dispatch: preserves the per-update ordering semantics
 		// the debounce/prompt state machines rely on.
@@ -235,6 +240,7 @@ func (c *Channel) Start(ctx context.Context, handler channel.MessageHandler) err
 		target, routeErr := c.resolveTarget(ctx, msg.ChatID)
 		if routeErr != nil {
 			c.finishTopicSeed(ctx, msg, "discarded")
+			channel.FinishSourceDiagnostics(msg, routeErr)
 			c.logger.Warn("Telegram route unavailable")
 			return
 		}
@@ -247,12 +253,14 @@ func (c *Channel) Start(ctx context.Context, handler channel.MessageHandler) err
 		// 👀 ack: the user sees processing started; cleared once the reply lands.
 		c.setReaction(tgChatID, msg.MessageID, "👀")
 
-		handlerCtx, presentation := channel.WithResponsePresentation(context.WithoutCancel(ctx))
+		requestCtx, requestDiagnostic := channel.BeginDiagnosticRequest(context.WithoutCancel(ctx), c.diagnostics, msg)
+		handlerCtx, presentation := channel.WithResponsePresentation(requestCtx)
 		typingCtx, stopTyping := context.WithCancel(handlerCtx)
 		go c.keepTyping(typingCtx, tgChatID)
 
 		c.wg.Add(1)
 		response, err := handler(handlerCtx, msg)
+		defer func() { requestDiagnostic.Finish(err); channel.FinishSourceDiagnostics(msg, err) }()
 		stopTyping()
 		c.wg.Done()
 		c.setReaction(tgChatID, msg.MessageID, "")
@@ -260,7 +268,7 @@ func (c *Channel) Start(ctx context.Context, handler channel.MessageHandler) err
 		// A local pause/delete may have happened while the model or tool was
 		// running. Revalidate immediately before publishing the final answer.
 		target, routeErr = c.resolveTarget(ctx, msg.ChatID)
-		if routeErr != nil {
+		if routeErr != nil || channel.GuardDiagnosticDelivery(handlerCtx) != nil {
 			c.deleteStatusMessage(msg.ChatID, tgChatID)
 			return
 		}
@@ -296,7 +304,7 @@ func (c *Channel) Start(ctx context.Context, handler channel.MessageHandler) err
 					c.sendSingleMessage(tgChatID, i18n.T(localeCtx, "TelegramErrorResponse"), msg.MessageID, target.ThreadID)
 				}
 			} else {
-				if sendErr := c.sendEphemeralHTML(tgChatID, uid, toTelegramHTML(response), msg.MessageID, target.ThreadID); sendErr != nil {
+				if sendErr := c.sendEphemeralHTMLContext(handlerCtx, tgChatID, uid, toTelegramHTML(response), msg.MessageID, target.ThreadID); sendErr != nil {
 					localeCtx := i18n.WithLocale(handlerCtx, i18n.ResolveLocale(msg.Locale, msg.LanguageCode))
 					c.sendSingleMessage(tgChatID, i18n.T(localeCtx, "TelegramErrorResponse"), msg.MessageID, target.ThreadID)
 				}
@@ -319,14 +327,17 @@ func (c *Channel) Start(ctx context.Context, handler channel.MessageHandler) err
 		}
 
 		if c.rememberSvc != nil && response != "" && !skipBookmark && err == nil {
-			c.sendResponseWithBookmark(tgChatID, response, msg.MessageID, msg.ChatID, msg.ResolvedUserID, msg.Locale)
+			c.sendResponseWithBookmarkContext(handlerCtx, tgChatID, response, msg.MessageID, msg.ChatID, msg.ResolvedUserID, msg.Locale)
 		} else {
-			c.sendResponse(tgChatID, response, msg.MessageID, target.ThreadID)
+			c.sendResponseContext(handlerCtx, tgChatID, response, msg.MessageID, target.ThreadID)
 		}
 	}
 
 	debounce := newDebouncer(c.debounceWindow, processMsg)
-	debounce.onDiscard = func(msg channel.IncomingMessage) { c.finishTopicSeed(ctx, msg, "cleared") }
+	debounce.onDiscard = func(msg channel.IncomingMessage) {
+		c.finishTopicSeed(ctx, msg, "cleared")
+		channel.FinishSourceDiagnostics(msg, diagnostics.ErrUnavailable)
+	}
 	if c.debounceWindow > 0 {
 		c.logger.Info("message debouncing enabled", zap.Duration("window", c.debounceWindow))
 	}
@@ -344,6 +355,7 @@ func (c *Channel) Start(ctx context.Context, handler channel.MessageHandler) err
 	// dispatch processes one update. Reaction updates are handled inline; the
 	// library's long-poll loop owns fetching and offset management.
 	dispatch := func(update models.Update) {
+		ctx := ctx
 		if handled, businessErr := c.handleBusinessUpdate(ctx, &update); handled {
 			if businessErr != nil && c.logger != nil {
 				c.logger.Warn("Telegram account ingress rejected")
@@ -493,10 +505,19 @@ func (c *Channel) Start(ctx context.Context, handler channel.MessageHandler) err
 			c.sendSingleMessage(update.Message.Chat.ID, notice, update.Message.ID, update.Message.MessageThreadID)
 			return
 		}
+		// Retain the native principal and original epoch across media and debounce.
+		ctx, msg.Diagnostics = channel.BeginDiagnosticRequest(ctx, c.diagnostics, msg)
+		queued := false
+		defer func() {
+			if !queued {
+				channel.FinishSourceDiagnostics(msg, nil)
+			}
+		}()
 		if c.handleDayCommand(ctx, update.Message) {
 			return
 		}
 		if c.queueWeatherCommand(ctx, update.Message, chatID, debounce) {
+			queued = true
 			return
 		}
 		// Handle /clear command.
@@ -620,7 +641,9 @@ func (c *Channel) Start(ctx context.Context, handler channel.MessageHandler) err
 				if err != nil {
 					c.logger.Error("failed to download voice message", zap.Error(err), zap.String("chat_id", chatID))
 				} else {
-					transcribed, terr := transcriber.Transcribe(ctx, data, audioFormat(mime))
+					callCtx, observation := diagnostics.Begin(ctx, diagnostics.FamilyMedia, "transcribe")
+					transcribed, terr := transcriber.Transcribe(callCtx, data, audioFormat(mime))
+					diagnostics.End(callCtx, observation, transcription.DiagnosticResult(terr))
 					if terr != nil {
 						c.logger.Error("failed to transcribe voice message", zap.Error(terr), zap.String("chat_id", chatID))
 					} else if transcribed != "" {
@@ -667,6 +690,7 @@ func (c *Channel) Start(ctx context.Context, handler channel.MessageHandler) err
 			return
 		}
 
+		queued = true
 		msg.Text = security.RedactPaymentData(msg.Text)
 		if c.topicsEnabled && update.Message.MessageThreadID == 0 && update.Message.Chat.Type == models.ChatTypePrivate && !strings.HasPrefix(strings.TrimSpace(msg.Text), "/") {
 			source := *update.Message
@@ -677,6 +701,8 @@ func (c *Channel) Start(ctx context.Context, handler channel.MessageHandler) err
 			debounce.control("topic-prepare:"+strconv.FormatInt(update.Message.Chat.ID, 10), false, func() {
 				if c.prepareTopicTurn(ctx, &source, &msg) {
 					debounce.add(msg)
+				} else {
+					channel.FinishSourceDiagnostics(msg, diagnostics.ErrUnavailable)
 				}
 			})
 			return
@@ -778,14 +804,17 @@ func (c *Channel) SendMessage(ctx context.Context, chatID, text string) error {
 
 // sendResponse splits long messages into chunks and sends each as HTML.
 // replyTo is the message ID to reply to (0 = no reply).
-func (c *Channel) sendResponse(chatID int64, text string, replyTo int, threadID ...int) {
+
+func (c *Channel) sendResponseContext(ctx context.Context, chatID int64, text string, replyTo int, threadID ...int) {
 	for i, chunk := range telegramHTMLChunks(text) {
 		// Only reply-to the first chunk.
 		rt := 0
 		if i == 0 {
 			rt = replyTo
 		}
-		_, _ = c.sendHTML(chatID, chunk, rt, nil, "", threadID...) //nolint:errcheck // sendHTML logs failures
+		if _, err := c.sendHTMLContext(ctx, chatID, chunk, rt, nil, "", threadID...); err != nil {
+			return
+		}
 	}
 }
 
@@ -938,14 +967,16 @@ func (c *Channel) isSupportedDocument(mimeType string) bool {
 }
 
 // downloadFile fetches file bytes from Telegram servers.
-func (c *Channel) downloadFile(ctx context.Context, fileID string) ([]byte, error) {
+func (c *Channel) downloadFile(ctx context.Context, fileID string) (downloaded []byte, resultErr error) {
+	ctx, observation := diagnostics.Begin(ctx, diagnostics.FamilyMedia, "telegram_download")
+	defer func() { diagnostics.End(ctx, observation, diagnostics.DefaultResult(resultErr)) }()
 	f, err := c.bot.GetFile(ctx, &bot.GetFileParams{FileID: fileID})
 	if err != nil {
 		return nil, fmt.Errorf("getting file: %w", sanitizeTGError(err))
 	}
 	url := c.bot.FileDownloadLink(f)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
 	if err != nil {
 		return nil, fmt.Errorf("creating request: %w", err)
 	}

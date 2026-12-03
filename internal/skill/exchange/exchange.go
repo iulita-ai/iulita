@@ -9,6 +9,9 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+	"github.com/iulita-ai/iulita/internal/skill"
+
 	"github.com/iulita-ai/iulita/internal/llm"
 )
 
@@ -71,18 +74,24 @@ type apiResponse struct {
 	Rates map[string]float64 `json:"rates"`
 }
 
-func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+// Execute validates and performs the native action with bounded diagnostic evidence.
+func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (nativeText string, nativeErr error) {
+	ctx, finishNative := skill.NativeAction(ctx, s.Name(), raw)
+	defer func() { finishNative(nativeErr) }()
 	var in exchangeInput
 	if err := json.Unmarshal(raw, &in); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("invalid input: %w", err)
 	}
 
 	in.From = strings.TrimSpace(strings.ToUpper(in.From))
 	if in.From == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "Please specify the source currency code (e.g. USD, EUR).", nil
 	}
 
 	if strings.TrimSpace(in.To) == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "Please specify the target currency code(s) (e.g. EUR or EUR,GBP).", nil
 	}
 
@@ -92,6 +101,7 @@ func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error
 
 	targets := parseTargets(in.To)
 	if len(targets) == 0 {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "Please specify at least one target currency code.", nil
 	}
 
@@ -106,6 +116,7 @@ func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error
 	for _, to := range targets {
 		rate, ok := rates.Rates[to]
 		if !ok {
+			skill.NativePartial(ctx)
 			fmt.Fprintf(&b, "  %s: currency code not found\n", to)
 			continue
 		}
@@ -126,6 +137,9 @@ func (s *Skill) fetchRates(ctx context.Context, base string) (*apiResponse, erro
 		return nil, fmt.Errorf("creating request: %w", err)
 	}
 
+	if admissionErr := skill.NativeReserve(ctx); admissionErr != nil {
+		return nil, admissionErr
+	}
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("fetching exchange rates: %w", err)
@@ -138,14 +152,20 @@ func (s *Skill) fetchRates(ctx context.Context, base string) (*apiResponse, erro
 	}
 
 	if resp.StatusCode != http.StatusOK {
+		skill.NativeStatusFailure(ctx, resp.StatusCode)
 		return nil, fmt.Errorf("exchange rate API returned status %d: %s", resp.StatusCode, string(body))
 	}
 
 	var result apiResponse
 	if err := json.Unmarshal(body, &result); err != nil {
+		skill.NativeIncomplete(ctx)
 		return nil, fmt.Errorf("parsing exchange rate response: %w", err)
 	}
 
+	if result.Base == "" || len(result.Rates) == 0 {
+		skill.NativeIncomplete(ctx)
+		return nil, fmt.Errorf("exchange rate response incomplete")
+	}
 	return &result, nil
 }
 

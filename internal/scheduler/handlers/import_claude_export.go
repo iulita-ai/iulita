@@ -213,7 +213,7 @@ func embedChunks(ctx context.Context, embed llm.EmbeddingProvider, chunks []stri
 		if end > len(chunks) {
 			end = len(chunks)
 		}
-		sub, err := embed.Embed(ctx, chunks[start:end])
+		sub, err := diagnosticEmbedding(ctx, embed, chunks[start:end])
 		if err != nil {
 			return nil, err
 		}

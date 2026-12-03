@@ -5,7 +5,7 @@ Outcome, request dispatch, possible side effects and verification are separate
 fields. A missing error, a shell exit code of zero or a generated answer alone
 does not prove a user's business goal or message delivery.
 
-This release provides passive inspection. It includes a shared invocation path
+This release provides private inspection, reviewed active checks and bounded recovery plans. It includes a shared invocation path
 for the assistant, delegated agents and native mobile tools; native SSH, HTTP,
 MCP and LLM classifications; full-result duplicate-call preservation; scheduled
 computation/delivery separation; and a bounded encrypted SQLite journal.
@@ -20,16 +20,41 @@ enabled = true
 enabled = true
 [diagnostics.explain]
 enabled = true
+[diagnostics.active]
+enabled = true
+[diagnostics.recovery]
+enabled = true
 ```
 
 Environment equivalents are `IULITA_DIAGNOSTICS_OBSERVE_ENABLED`,
-`IULITA_DIAGNOSTICS_PERSIST_ENABLED` and `IULITA_DIAGNOSTICS_EXPLAIN_ENABLED`.
-Dashboard-saved flags take effect after restart. Persistence requires the
-application encryption key; it fails closed without one. Observation alone
-does not retain history. Active checks and automatic repairs are unavailable
-in the application until their native adapters pass separate authorization,
-budget, replay and verification tests. Setting either corresponding flag is
-rejected at startup. The durable plan library is preparation for those stages.
+`IULITA_DIAGNOSTICS_PERSIST_ENABLED`, `IULITA_DIAGNOSTICS_EXPLAIN_ENABLED`,
+`IULITA_DIAGNOSTICS_ACTIVE_ENABLED` and `IULITA_DIAGNOSTICS_RECOVERY_ENABLED`.
+These flags require restart; the runtime configuration editor rejects live
+changes. Persistence requires the application encryption key and fails closed
+without one. Observation alone does not retain history. Active checks require
+observe, persist and explain; recovery also requires active. Invalid flag
+combinations are rejected. All five flags default to false.
+
+`diagnostic_plan` and the dashboard propose server-selected steps for an existing
+native resource. Review the exact target, binding, plan hash, expiry and bounds
+before execution. Native confirmation is one-shot. Plans last ten minutes;
+execution lasts at most 120 seconds plus bounded local cleanup. Limits are five
+steps, two external checks and six reserved upstream sends including refresh,
+retries and control calls. Unknown costs make an external check unavailable.
+
+Recovery uses only existing-grant OAuth refresh, idle connection reconnect,
+reviewed safe reads and reconciliation of an existing native operation. Every
+repair has a separate verifier. An unknown mutation is never automatically
+replayed. Cancellation prevents future sends and cannot prove a remote stop.
+It does not change models, credentials, permissions, infrastructure or code.
+
+SSH connectivity uses the matching worker release, pinned trust and existing
+grant, without a remote command. Its supported active subset is one canonical
+numeric hop, with fresh stage permits before TCP and authentication and five
+reservations. Hostname/multihop probes are explicitly unsupported. Generic MCP
+external checks remain unavailable unless a reviewed host cost contract exists;
+read-only metadata is still available. Opaque external tool semantics remain
+unverified. Coverage inventories describe reviewed contracts, not live health.
 
 Use `/doctor`, `/doctor last` or `/doctor <attempt-id>` in the authenticated
 private Telegram chat or topic, or open **Diagnostics** in the dashboard.
@@ -40,9 +65,21 @@ to select the tool; its native response is returned without another synthesis.
 
 Authenticated API endpoints:
 
-- `GET /api/diagnostics?conversation_id=...&domain=personal|mobile&cursor=...`
+- `GET /api/diagnostics?conversation_id=...&domain=personal|mobile|secretary&cursor=...`
 - `GET /api/diagnostics/<attempt-id>` with the same scope selectors
+- `GET /api/diagnostics/summary`, `/operations`, `/operations/<attempt-id>`
+- `GET /api/diagnostics/capabilities` and `/plans/<plan-id>`
+- `POST /api/diagnostics/plans`, `/plans/<plan-id>/execute`, `/plans/<plan-id>/cancel`
+- `POST /api/diagnostics/exports/preview` then `/exports` with matching snapshot hash/generation
+- `GET /api/diagnostics/metrics` for a current authenticated administrator
 - `GET /api/diagnostic-status` for administrator aggregate counters only
+
+Secretary scope also requires its native connection `resource_id`; peer and
+account conversation IDs have distinct generations. Export contains sanitized
+metadata and version information, without original content or executable code.
+POST requests require current bearer authentication, JSON and browser origin
+checks. Limits are 30 requests/minute per owner, with plan admission 5/minute per
+owner and 20/minute per process.
 
 Ownership always comes from authentication. Administrator status cannot read
 another owner's diagnostics. Cursors are encrypted, scope-bound and expire

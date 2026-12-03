@@ -159,7 +159,12 @@ func toolDigest(t Tool) string {
 }
 
 // Accept admits a message with pinned policy and model configuration.
-func (e *Engine) Accept(ctx context.Context, owner, conversation string, in conversations.Input) (conversations.Turn, bool, error) {
+func (e *Engine) Accept(ctx context.Context, owner, conversation string, in conversations.Input) (turn conversations.Turn, duplicate bool, admissionErr error) {
+	defer func() {
+		if admissionErr != nil && e.diagnostics != nil {
+			e.diagnostics.ObserveAggregate(diagnostics.FamilyRequest, diagnostics.CategoryPolicy)
+		}
+	}()
 	in.ActorDeviceID = AuthorityFrom(ctx).DeviceID
 	return e.Repo.Admit(ctx, owner, conversation, in, func(t conversations.Turn) ([]byte, error) {
 		p, err := e.Resolve(ctx, owner, t.AcceptedSettings.ProfileID)
@@ -316,6 +321,28 @@ func (e *Engine) process(root context.Context, t conversations.Turn, f conversat
 		}
 	}()
 	state := "failed"
+	// Capture the claimed native fence before policy/authority admission. Early
+	// rejections must remain visible without borrowing a personal chat scope.
+	var diagnosticCtx context.Context
+	if e.diagnostics != nil {
+		ctx = diagnostics.WithService(ctx, e.diagnostics)
+		ctx = diagnostics.WithScope(ctx, diagnostics.Scope{OwnerID: f.OwnerID, CallerID: f.OwnerID, ConversationID: f.ConversationID, Domain: diagnostics.DomainMobile, Generation: f.Generation, Private: true})
+		ctx = diagnostics.WithTrace(ctx, diagnostics.Trace{RootID: f.TurnID, Source: "mobile"})
+		var observation diagnostics.Observation
+		ctx, observation = diagnostics.Begin(ctx, diagnostics.FamilyRequest, "request")
+		diagnosticCtx = ctx
+		defer func() {
+			result := diagnostics.DefaultResult(finalizationError)
+			switch state {
+			case "failed":
+				result.Outcome = diagnostics.OutcomeFailed
+				result.Cause = &diagnostics.Cause{Category: diagnostics.CategoryPolicy, Code: "policy_denied"}
+			case "unknown_outcome":
+				result.Outcome = diagnostics.OutcomeUnknown
+			}
+			diagnostics.End(context.WithoutCancel(diagnosticCtx), observation, result)
+		}()
+	}
 	text := ""
 	var authorityVerifier func(context.Context) error
 	defer func() {
@@ -370,23 +397,16 @@ func (e *Engine) process(root context.Context, t conversations.Turn, f conversat
 		defer executionCancel()
 		ctx = skill.WithDeadlineExtender(ctx, acceptedBudget(familyRoot, absoluteBudget))
 	}
+	if diagnosticCtx != nil {
+		ctx = diagnostics.WithService(ctx, e.diagnostics)
+		if captured, ok := diagnostics.ScopeFrom(diagnosticCtx); ok {
+			ctx = diagnostics.WithScope(ctx, captured)
+		}
+		ctx = diagnostics.WithTrace(ctx, diagnostics.TraceFrom(diagnosticCtx))
+	}
 	ctx = WithAuthority(ctx, p.Authority)
 	ctx = WithExternalBinding(ctx, p.ExternalBinding)
 	ctx = skill.WithTurnTaint(ctx)
-	if e.diagnostics != nil {
-		ctx = diagnostics.WithService(ctx, e.diagnostics)
-		ctx = diagnostics.WithScope(ctx, diagnostics.Scope{OwnerID: f.OwnerID, CallerID: f.OwnerID, ConversationID: f.ConversationID, Domain: diagnostics.DomainMobile, Generation: f.Generation, Private: true})
-		ctx = diagnostics.WithTrace(ctx, diagnostics.Trace{RootID: f.TurnID, Source: "mobile"})
-		var observation diagnostics.Observation
-		ctx, observation = diagnostics.Begin(ctx, diagnostics.FamilyRequest, "request")
-		defer func() {
-			result := diagnostics.DefaultResult(finalizationError)
-			if state == "unknown_outcome" {
-				result.Outcome = diagnostics.OutcomeUnknown
-			}
-			diagnostics.End(ctx, observation, result)
-		}()
-	}
 	tools, err := e.toolsFor(ctx, t.OwnerID)
 	if err != nil {
 		return
@@ -491,15 +511,16 @@ func (e *Engine) process(root context.Context, t conversations.Turn, f conversat
 		for _, call := range response.ToolCalls {
 			tool, ok := tools[call.Name]
 			if !ok || p.Tools[call.Name] == "" || !permits(p.Authority, tool) {
-				exchange.Results = append(exchange.Results, llm.ToolResult{ToolCallID: call.ID, Content: "Tool unavailable in this conversation policy.", IsError: true})
+				exchange.Results = append(exchange.Results, mobileAdmissionResult(ctx, call, "Tool unavailable in this conversation policy.", "policy_denied"))
 				continue
 			}
 			if len(call.Input) > 1<<20 || !json.Valid(call.Input) {
+				mobileAdmissionResult(ctx, call, "Invalid tool input.", "invalid_input")
 				return
 			}
 			action, allowed := actionPolicy(p.Authority, tool, call.Input)
 			if !allowed || (tool.Validate != nil && !tool.Validate(call.Input)) {
-				exchange.Results = append(exchange.Results, llm.ToolResult{ToolCallID: call.ID, Content: "Action unavailable in this conversation policy.", IsError: true})
+				exchange.Results = append(exchange.Results, mobileAdmissionResult(ctx, call, "Action unavailable in this conversation policy.", "policy_denied"))
 				continue
 			}
 			// Canonicalize JSON so changed object key ordering or a new model call

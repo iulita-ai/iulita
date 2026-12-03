@@ -15,6 +15,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+
 	"github.com/robfig/cron/v3"
 
 	"github.com/iulita-ai/iulita/internal/domain"
@@ -98,9 +100,12 @@ type input struct {
 }
 
 // Execute dispatches the requested action.
-func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (nativeText string, nativeErr error) {
+	ctx, finishNative := skill.NativeAction(ctx, s.Name(), raw)
+	defer func() { finishNative(nativeErr) }()
 	var in input
 	if err := json.Unmarshal(raw, &in); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("invalid input: %w", err)
 	}
 
@@ -123,6 +128,7 @@ func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error
 	case "delete":
 		return s.deleteJob(ctx, in.ID, userID, isAdmin)
 	default:
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("unknown action %q, use create/list/pause/resume/delete", in.Action)
 	}
 }
@@ -131,21 +137,26 @@ func (s *Skill) create(ctx context.Context, in input, userID, chatID string) (st
 	name := strings.TrimSpace(in.Name)
 	prompt := strings.TrimSpace(in.Prompt)
 	if name == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("name is required for create")
 	}
 	if prompt == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("prompt is required for create")
 	}
 	name = clampRunes(name, maxNameLen)
 	if utf8.RuneCountInString(prompt) > maxPromptLen {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "input_too_large")
 		return "", fmt.Errorf("prompt too long (max %d chars)", maxPromptLen)
 	}
 	if chatID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "policy_denied")
 		return "", fmt.Errorf("cannot determine where to deliver results (no chat in context)")
 	}
 
 	cronExpr, interval, err := normalizeSchedule(in)
 	if err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", err
 	}
 
@@ -162,6 +173,7 @@ func (s *Skill) create(ctx context.Context, in input, userID, chatID string) (st
 		return "", err
 	}
 	if count >= limit {
+		skill.NativeBlocked(ctx, diagnostics.CategoryAccountLimit, "quota_exhausted")
 		return "", fmt.Errorf("you already have %d scheduled jobs (limit %d) — delete one first", count, limit)
 	}
 
@@ -179,6 +191,9 @@ func (s *Skill) create(ctx context.Context, in input, userID, chatID string) (st
 		return "", err
 	}
 
+	if job.ID <= 0 {
+		skill.NativeIncomplete(ctx)
+	}
 	when := interval
 	if cronExpr != "" {
 		when = "cron " + cronExpr
@@ -300,10 +315,12 @@ func (s *Skill) ownedJob(ctx context.Context, id int64, userID string, isAdmin b
 		return nil, fmt.Errorf("id is required")
 	}
 	job, err := s.store.GetAgentJob(ctx, id)
-	if err != nil {
+	if err != nil || job == nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryAuthorization, "access_unavailable")
 		return nil, fmt.Errorf("job #%d not found", id)
 	}
 	if !isAdmin && job.UserID != userID {
+		skill.NativeBlocked(ctx, diagnostics.CategoryAuthorization, "access_unavailable")
 		return nil, fmt.Errorf("job #%d not found", id)
 	}
 	return job, nil

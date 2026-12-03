@@ -9,6 +9,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+	"github.com/iulita-ai/iulita/internal/skill"
+
 	readability "codeberg.org/readeck/go-readability/v2"
 
 	"github.com/iulita-ai/iulita/internal/web"
@@ -58,17 +61,22 @@ type input struct {
 	URL string `json:"url"`
 }
 
-func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+// Execute validates and performs the native action with bounded diagnostic evidence.
+func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (nativeText string, nativeErr error) {
+	ctx, finishNative := skill.NativeAction(ctx, s.Name(), raw)
+	defer func() { finishNative(nativeErr) }()
 	// Bound the entire fetch+parse so slow servers can't block forever.
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
 	var in input
 	if err := json.Unmarshal(raw, &in); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("invalid input: %w", err)
 	}
 
 	if in.URL == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("url is required")
 	}
 
@@ -86,6 +94,9 @@ func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; Iulita/1.0)")
 
+	if admissionErr := skill.NativeReserve(ctx); admissionErr != nil {
+		return "", admissionErr
+	}
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("fetching URL: %w", err)
@@ -93,6 +104,7 @@ func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		skill.NativeStatusFailure(ctx, resp.StatusCode)
 		return "", fmt.Errorf("URL returned status %d", resp.StatusCode)
 	}
 

@@ -47,23 +47,25 @@ func (*unknownWriteFixture) SafeInputSummary(json.RawMessage) string { return "P
 func (*unknownWriteFixture) SuppressResultPreview() bool             { return true }
 
 func TestNonForcedUnknownWriteCannotRunAnotherToolRound(t *testing.T) {
-	for _, outcome := range []diagnostics.Outcome{diagnostics.OutcomeUnknown, diagnostics.OutcomePartial, diagnostics.OutcomeFailed, diagnostics.OutcomeUnverified} {
-		t.Run(string(outcome), func(t *testing.T) {
-			tool := &unknownWriteFixture{diagnosticSkillFixture{outcome: diagnostics.Result{Outcome: outcome, DispatchState: diagnostics.Dispatched, EffectKind: diagnostics.EffectRemoteWrite, EffectState: diagnostics.EffectStateUnknown, Verification: diagnostics.VerificationUnverified}}}
-			registry := skill.NewRegistry()
-			registry.Register(tool)
-			calls := 0
-			provider := &funcProvider{fn: func(context.Context, llm.Request) (llm.Response, error) {
-				calls++
-				return llm.Response{ToolCalls: []llm.ToolCall{{ID: "call", Name: "http_request", Input: json.RawMessage(`{}`)}}}, nil
-			}}
-			a := New(provider, newSynthTestStore(t), registry, "test", "", 200000, zap.NewNop())
-			a.SetDiagnostics(explanationService(t))
-			_, err := a.HandleMessage(context.Background(), newTestMsg("chat", "perform the operation"))
-			if err != nil || calls != 1 || tool.calls != 1 {
-				t.Fatalf("ambiguous write repeated: model=%d tool=%d %v", calls, tool.calls, err)
-			}
-		})
+	for _, dispatch := range []diagnostics.DispatchState{diagnostics.Dispatched, diagnostics.DispatchUnknown} {
+		for _, outcome := range []diagnostics.Outcome{diagnostics.OutcomeUnknown, diagnostics.OutcomePartial, diagnostics.OutcomeFailed, diagnostics.OutcomeUnverified} {
+			t.Run(string(dispatch)+"/"+string(outcome), func(t *testing.T) {
+				tool := &unknownWriteFixture{diagnosticSkillFixture{outcome: diagnostics.Result{Outcome: outcome, DispatchState: dispatch, EffectKind: diagnostics.EffectRemoteWrite, EffectState: diagnostics.EffectStateUnknown, Verification: diagnostics.VerificationUnverified}}}
+				registry := skill.NewRegistry()
+				registry.Register(tool)
+				calls := 0
+				provider := &funcProvider{fn: func(context.Context, llm.Request) (llm.Response, error) {
+					calls++
+					return llm.Response{ToolCalls: []llm.ToolCall{{ID: "call", Name: "http_request", Input: json.RawMessage(`{}`)}}}, nil
+				}}
+				a := New(provider, newSynthTestStore(t), registry, "test", "", 200000, zap.NewNop())
+				a.SetDiagnostics(explanationService(t))
+				_, err := a.HandleMessage(context.Background(), newTestMsg("chat", "perform the operation"))
+				if err != nil || calls != 1 || tool.calls != 1 {
+					t.Fatalf("ambiguous write repeated: model=%d tool=%d %v", calls, tool.calls, err)
+				}
+			})
+		}
 	}
 }
 
@@ -201,5 +203,48 @@ func TestRootScopeIsBoundBeforeCancelledLifecycleAdmission(t *testing.T) {
 	cancel()
 	if _, err := a.HandleMessage(ctx, msg); !errors.Is(err, context.Canceled) || !repo.bound {
 		t.Fatalf("root scope did not precede lifecycle rejection: err=%v bound=%t", err, repo.bound)
+	}
+}
+
+func TestOrdinaryReadNativeFailureCannotBecomeModelDone(t *testing.T) {
+	tool := &diagnosticSkillFixture{outcome: diagnostics.Result{Outcome: diagnostics.OutcomeFailed, DispatchState: diagnostics.Dispatched, EffectKind: diagnostics.EffectNone, EffectState: diagnostics.EffectStateNone, Verification: diagnostics.VerificationFailed, Cause: &diagnostics.Cause{Category: diagnostics.CategoryAuthentication, Code: "authentication_failed"}}}
+	registry := skill.NewRegistry()
+	registry.Register(tool)
+	calls := 0
+	provider := &funcProvider{fn: func(context.Context, llm.Request) (llm.Response, error) {
+		calls++
+		if calls == 1 {
+			return llm.Response{ToolCalls: []llm.ToolCall{{ID: "read", Name: "remember", Input: json.RawMessage(`{}`)}}}, nil
+		}
+		return llm.Response{Content: "Done!"}, nil
+	}}
+	assistant := New(provider, newSynthTestStore(t), registry, "test", "", 200000, zap.NewNop())
+	assistant.SetDiagnostics(explanationService(t))
+	text, err := assistant.HandleMessage(context.Background(), newTestMsg("chat", "check available information"))
+	if err != nil || calls != 1 || tool.calls != 1 || strings.Contains(text, "Done!") || !strings.Contains(text, "authentication") {
+		t.Fatalf("known native failure synthesized as success=%q models=%d err=%v", text, calls, err)
+	}
+}
+
+type failedReadAfterWrite struct{ diagnosticSkillFixture }
+
+func (*failedReadAfterWrite) Name() string { return "google_tasks" }
+
+func TestRootFailureSummaryPreservesEarlierConfirmedWrite(t *testing.T) {
+	write := &diagnosticSkillFixture{outcome: diagnostics.Result{Outcome: diagnostics.OutcomeSucceeded, DispatchState: diagnostics.Dispatched, EffectKind: diagnostics.EffectLocalWrite, EffectState: diagnostics.EffectConfirmed, Verification: diagnostics.VerificationVerified, VerificationScope: diagnostics.VerifyResourceReadback, VerifierRef: "synthetic-write-v1", CheckedAt: time.Now().UTC()}}
+	read := &failedReadAfterWrite{diagnosticSkillFixture{outcome: diagnostics.Result{Outcome: diagnostics.OutcomeFailed, DispatchState: diagnostics.Dispatched, EffectKind: diagnostics.EffectNone, EffectState: diagnostics.EffectStateNone, Verification: diagnostics.VerificationFailed, Cause: &diagnostics.Cause{Category: diagnostics.CategoryAuthentication, Code: "authentication_failed"}}}}
+	registry := skill.NewRegistry()
+	registry.Register(write)
+	registry.Register(read)
+	calls := 0
+	provider := &funcProvider{fn: func(context.Context, llm.Request) (llm.Response, error) {
+		calls++
+		return llm.Response{ToolCalls: []llm.ToolCall{{ID: "write", Name: "remember", Input: json.RawMessage(`{}`)}, {ID: "read", Name: "google_tasks", Input: json.RawMessage(`{"action":"list"}`)}}}, nil
+	}}
+	assistant := New(provider, newSynthTestStore(t), registry, "test", "", 200000, zap.NewNop())
+	assistant.SetDiagnostics(explanationService(t))
+	text, err := assistant.HandleMessage(context.Background(), newTestMsg("chat", "gather information"))
+	if err != nil || calls != 1 || write.calls != 1 || read.calls != 1 || !strings.Contains(text, "verified") || !strings.Contains(text, "authentication") || strings.Count(text, "authentication") != 1 {
+		t.Fatalf("root summary lost evidence or duplicated failure=%q models=%d err=%v", text, calls, err)
 	}
 }

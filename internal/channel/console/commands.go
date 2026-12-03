@@ -1,8 +1,13 @@
 package console
 
 import (
+	"context"
 	"fmt"
 	"strings"
+	"time"
+
+	"github.com/iulita-ai/iulita/internal/channel"
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 
 	"github.com/iulita-ai/iulita/internal/i18n"
 )
@@ -19,6 +24,7 @@ func builtinCommands(m *tuiModel) []slashCommand {
 	return []slashCommand{
 		{"/help", t("CommandHelpDesc"), cmdHelp},
 		{"/status", t("CommandStatusDesc"), cmdStatus},
+		{"/doctor", "Explain recent operations in this console", cmdDoctor},
 		{"/compact", t("CommandCompactDesc"), nil}, // handled async in Update
 		{"/clear", t("CommandClearDesc"), cmdClear},
 		{"/quit", t("CommandQuitDesc"), nil}, // handled specially in Update
@@ -68,6 +74,13 @@ func cmdStatus(m *tuiModel) string {
 }
 
 func cmdClear(m *tuiModel) string {
+	if m.consoleCh != nil && m.consoleCh.clearFn != nil {
+		ctx, cancel := context.WithTimeout(m.ctx, 5*time.Second)
+		defer cancel()
+		if err := m.consoleCh.clearFn(ctx, m.chatID); err != nil {
+			return "Conversation clear unavailable."
+		}
+	}
 	m.messages = m.messages[:0]
 	m.streamBuf = ""
 	m.refreshViewport()
@@ -87,4 +100,29 @@ func trySlashCommand(m *tuiModel, input string) (bool, string) {
 		}
 	}
 	return false, ""
+}
+
+func cmdDoctor(m *tuiModel) string {
+	if m.consoleCh == nil || m.consoleCh.diagnostics == nil || !m.consoleCh.diagnostics.ExplainEnabled() {
+		return "Diagnostics are disabled."
+	}
+	ctx, cancel := context.WithTimeout(m.ctx, 2*time.Second)
+	defer cancel()
+	service := m.consoleCh.diagnostics
+	ctx, request := channel.BeginDiagnosticRequest(ctx, service, channel.IncomingMessage{ChannelType: "console", ChatID: m.chatID, ResolvedUserID: m.userID, ProvenPrivateRoute: true})
+	defer request.Finish(nil)
+	// Explanation can remain enabled while passive observation is disabled.
+	ctx, err := service.BindScope(ctx, diagnostics.Scope{OwnerID: m.userID, CallerID: m.userID, ConversationID: m.chatID, Domain: diagnostics.DomainPersonal, Private: true})
+	if err != nil {
+		return "Diagnostic history is unavailable."
+	}
+	scope, _ := diagnostics.ScopeFrom(ctx)
+	text, err := service.Doctor(ctx, scope, i18n.LocaleFrom(ctx).String())
+	if service.ValidateScope(ctx, scope) != nil {
+		return "Diagnostic history is unavailable."
+	}
+	if err != nil && text == "" {
+		return "Diagnostic history is unavailable."
+	}
+	return text
 }

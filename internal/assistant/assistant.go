@@ -213,9 +213,13 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 	}
 	if a.diagnostics != nil {
 		ctx = diagnostics.WithService(ctx, a.diagnostics)
-		ctx = diagnostics.WithScope(ctx, diagnostics.Scope{})
+		inherited, hasInherited := diagnostics.ScopeFrom(ctx)
+		if !hasInherited || inherited.OwnerID != msg.ResolvedUserID || inherited.CallerID != msg.ResolvedUserID || inherited.ConversationID != msg.ChatID || inherited.Domain != diagnostics.DomainPersonal {
+			ctx = diagnostics.WithScope(ctx, diagnostics.Scope{})
+			hasInherited = false
+		}
 		// Only the resolved application principal may own personal history.
-		if privateMCP && msg.ResolvedUserID != "" {
+		if privateMCP && msg.ResolvedUserID != "" && !hasInherited {
 			boundCtx, bindErr := a.diagnostics.BindScope(ctx, diagnostics.Scope{OwnerID: msg.ResolvedUserID, CallerID: msg.ResolvedUserID, ConversationID: msg.ChatID, Domain: diagnostics.DomainPersonal, Private: true})
 			ctx = boundCtx
 			if bindErr != nil {
@@ -451,15 +455,15 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 	var directiveText string
 	if effectiveUserID != "" {
 		// User is resolved — use user-scoped directive.
-		if d, err := a.store.GetDirectiveByUser(ctx, effectiveUserID); err != nil {
-			a.logger.Error("failed to load directive", zap.Error(err))
+		if d, directiveErr := a.store.GetDirectiveByUser(ctx, effectiveUserID); directiveErr != nil {
+			a.logger.Error("failed to load directive", zap.Error(directiveErr))
 		} else if d != nil {
 			directiveText = d.Content
 		}
 	}
 	if directiveText == "" {
-		if d, err := a.store.GetDirective(ctx, msg.ChatID); err != nil {
-			a.logger.Error("failed to load directive", zap.Error(err))
+		if d, directiveErr := a.store.GetDirective(ctx, msg.ChatID); directiveErr != nil {
+			a.logger.Error("failed to load directive", zap.Error(directiveErr))
 		} else if d != nil {
 			directiveText = d.Content
 		}
@@ -472,10 +476,12 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 	}
 	var recentFacts []domain.Fact
 	if effectiveUserID != "" {
-		recentFacts, _ = a.store.GetRecentFactsByUser(ctx, effectiveUserID, 20)
+		recentFacts = readOptionalDiagnostic(ctx, "read_context", func(work context.Context) ([]domain.Fact, error) {
+			return a.store.GetRecentFactsByUser(work, effectiveUserID, 20)
+		})
 	}
 	if len(recentFacts) == 0 {
-		recentFacts, _ = a.store.GetRecentFacts(ctx, msg.ChatID, 20)
+		recentFacts = readOptionalDiagnostic(ctx, "read_context", func(work context.Context) ([]domain.Fact, error) { return a.store.GetRecentFacts(work, msg.ChatID, 20) })
 	}
 	if len(recentFacts) > 0 {
 		var fb strings.Builder
@@ -498,36 +504,54 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 			if guardErr := a.guardConversation(ctx, msg.ChatID); guardErr != nil {
 				return "", guardErr
 			}
-			queryVec, embeddingErr := a.embedder.Embed(ctx, []string{msg.Text})
+			embeddingCtx, embeddingObservation := diagnostics.Begin(ctx, diagnostics.FamilyLLM, "embedding")
+			queryVec, embeddingErr := a.embedder.Embed(embeddingCtx, []string{msg.Text})
+			diagnostics.End(embeddingCtx, embeddingObservation, llm.DiagnosticResult(embeddingErr))
 			if guardErr := a.guardConversation(ctx, msg.ChatID); guardErr != nil {
 				return "", guardErr
 			}
 			if embeddingErr == nil && len(queryVec) > 0 {
 				if useUserScope {
-					insights, _ = a.store.SearchInsightsHybridByUser(ctx, effectiveUserID, query, queryVec[0], 5, a.vectorWeight)
+					insights = readOptionalDiagnostic(ctx, "read_context", func(work context.Context) ([]domain.Insight, error) {
+						return a.store.SearchInsightsHybridByUser(work, effectiveUserID, query, queryVec[0], 5, a.vectorWeight)
+					})
 				} else {
-					insights, _ = a.store.SearchInsightsHybrid(ctx, msg.ChatID, query, queryVec[0], 5, a.vectorWeight)
+					insights = readOptionalDiagnostic(ctx, "read_context", func(work context.Context) ([]domain.Insight, error) {
+						return a.store.SearchInsightsHybrid(work, msg.ChatID, query, queryVec[0], 5, a.vectorWeight)
+					})
 				}
 			} else {
 				if useUserScope {
-					insights, _ = a.store.SearchInsightsByUser(ctx, effectiveUserID, query, 5)
+					insights = readOptionalDiagnostic(ctx, "read_context", func(work context.Context) ([]domain.Insight, error) {
+						return a.store.SearchInsightsByUser(work, effectiveUserID, query, 5)
+					})
 				} else {
-					insights, _ = a.store.SearchInsights(ctx, msg.ChatID, query, 5)
+					insights = readOptionalDiagnostic(ctx, "read_context", func(work context.Context) ([]domain.Insight, error) {
+						return a.store.SearchInsights(work, msg.ChatID, query, 5)
+					})
 				}
 			}
 		} else {
 			if useUserScope {
-				insights, _ = a.store.SearchInsightsByUser(ctx, effectiveUserID, query, 5)
+				insights = readOptionalDiagnostic(ctx, "read_context", func(work context.Context) ([]domain.Insight, error) {
+					return a.store.SearchInsightsByUser(work, effectiveUserID, query, 5)
+				})
 			} else {
-				insights, _ = a.store.SearchInsights(ctx, msg.ChatID, query, 5)
+				insights = readOptionalDiagnostic(ctx, "read_context", func(work context.Context) ([]domain.Insight, error) {
+					return a.store.SearchInsights(work, msg.ChatID, query, 5)
+				})
 			}
 		}
 	}
 	if len(insights) == 0 {
 		if useUserScope {
-			insights, _ = a.store.GetRecentInsightsByUser(ctx, effectiveUserID, 5)
+			insights = readOptionalDiagnostic(ctx, "read_context", func(work context.Context) ([]domain.Insight, error) {
+				return a.store.GetRecentInsightsByUser(work, effectiveUserID, 5)
+			})
 		} else {
-			insights, _ = a.store.GetRecentInsights(ctx, msg.ChatID, 5)
+			insights = readOptionalDiagnostic(ctx, "read_context", func(work context.Context) ([]domain.Insight, error) {
+				return a.store.GetRecentInsights(work, msg.ChatID, 5)
+			})
 		}
 	}
 	if len(insights) > 0 {
@@ -538,8 +562,16 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 			a.bgWg.Add(1)
 			go func(id int64) {
 				defer a.bgWg.Done()
-				if err := a.store.ReinforceInsight(context.Background(), id); err != nil {
-					a.logger.Debug("failed to reinforce insight", zap.Int64("id", id), zap.Error(err))
+				work, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+				defer cancel()
+				if a.guardConversation(work, msg.ChatID) != nil {
+					return
+				}
+				work, observation := diagnostics.Begin(work, diagnostics.FamilyStorage, "reinforce_insight")
+				reinforceErr := a.store.ReinforceInsight(work, id)
+				diagnostics.End(work, observation, storageDiagnosticResult(reinforceErr, true))
+				if reinforceErr != nil {
+					a.logger.Debug("failed to reinforce insight", zap.Int64("id", id), zap.Error(reinforceErr))
 				}
 			}(d.ID)
 		}
@@ -554,10 +586,12 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 	var techFactsText string
 	var tfs []domain.TechFact
 	if useUserScope {
-		tfs, _ = a.store.GetTechFactsByUser(ctx, effectiveUserID)
+		tfs = readOptionalDiagnostic(ctx, "read_context", func(work context.Context) ([]domain.TechFact, error) {
+			return a.store.GetTechFactsByUser(work, effectiveUserID)
+		})
 	}
 	if len(tfs) == 0 {
-		tfs, _ = a.store.GetTechFacts(ctx, msg.ChatID)
+		tfs = readOptionalDiagnostic(ctx, "read_context", func(work context.Context) ([]domain.TechFact, error) { return a.store.GetTechFacts(work, msg.ChatID) })
 	}
 	if len(tfs) > 0 {
 		var tfb strings.Builder
@@ -953,12 +987,16 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 			if guardErr := a.guardConversation(ctx, msg.ChatID); guardErr != nil {
 				return "", guardErr
 			}
-			if native := result.Diagnostic; native != nil && native.Validate() == nil && native.DispatchState == diagnostics.Dispatched &&
+			if native := result.Diagnostic; native != nil && native.Validate() == nil && (native.DispatchState == diagnostics.Dispatched || native.DispatchState == diagnostics.DispatchUnknown) &&
 				(native.Outcome == diagnostics.OutcomeUnknown || native.Outcome == diagnostics.OutcomePartial || a.explainDiagnostics() && (native.Outcome == diagnostics.OutcomeFailed || native.Outcome == diagnostics.OutcomeUnverified)) && (native.EffectState == diagnostics.EffectStateUnknown || native.EffectState == diagnostics.EffectPartial) {
 				// A further model/tool round must not replay an ambiguous effect,
 				// including a tool intentionally opting out of exploration dedup.
 				exchange.Results = append(exchange.Results, result)
-				return a.finishResponse(ctx, msg.ChatID, effectiveUserID, diagnosticExplanation(ctx, native), true, 0, append(req.ToolExchanges, exchange))
+				return a.finishResponse(ctx, msg.ChatID, effectiveUserID, synthesisFailureExplanation(ctx, append(req.ToolExchanges, exchange), *native), true, 0, append(req.ToolExchanges, exchange))
+			}
+			if a.explainDiagnostics() && !result.PendingApproval && diagnosticFailure(result.Diagnostic) {
+				exchange.Results = append(exchange.Results, result)
+				return a.finishResponse(ctx, msg.ChatID, effectiveUserID, synthesisFailureExplanation(ctx, append(req.ToolExchanges, exchange), *result.Diagnostic), true, 0, append(req.ToolExchanges, exchange))
 			}
 			if response := mcpOutcomeBoundary(ctx, tc.Name, result); response != "" {
 				exchange.Results = append(exchange.Results, result)
@@ -1041,7 +1079,7 @@ func (a *Assistant) executeSkill(ctx context.Context, chatID string, tc llm.Tool
 	if a.guardConversation(ctx, chatID) != nil {
 		return denied()
 	}
-	if skill.RemoteOutputUsedInTurn(ctx) && !remoteAnalysisToolAllowed(tc.Name) {
+	if skill.RemoteOutputUsedInTurn(ctx) && !a.remoteAnalysisInvocationAllowed(ctx, tc) {
 		return llm.ToolResult{ToolCallID: tc.ID, IsError: true, Content: "This tool is blocked after untrusted SSH output. Only SSH diagnostics with fresh command confirmation, status, cancellation, datetime and ask_user are allowed. Start a separate user request for memory, external communication, scheduling or other actions."}
 	}
 
@@ -1077,7 +1115,9 @@ func (a *Assistant) executeSkill(ctx context.Context, chatID string, tc llm.Tool
 			}
 			prompt := a.buildApprovalPrompt(ctx, tc, level)
 			if a.sender != nil {
-				_ = a.sender.SendMessage(ctx, chatID, prompt)
+				if sendErr := a.sender.SendMessage(ctx, chatID, prompt); sendErr != nil {
+					a.logger.Debug("confirmation delivery unavailable")
+				}
 			}
 			return llm.ToolResult{
 				ToolCallID:      tc.ID,
@@ -1304,10 +1344,14 @@ func (a *Assistant) resolveCurrentTime(ctx context.Context, chatID, userID strin
 	if !userTimezone {
 		var techFacts []domain.TechFact
 		if userID != "" {
-			techFacts, _ = a.store.GetTechFactsByCategoryAndUser(ctx, userID, "preferences")
+			techFacts = readOptionalDiagnostic(ctx, "read_context", func(work context.Context) ([]domain.TechFact, error) {
+				return a.store.GetTechFactsByCategoryAndUser(work, userID, "preferences")
+			})
 		}
 		if len(techFacts) == 0 {
-			techFacts, _ = a.store.GetTechFactsByCategory(ctx, chatID, "preferences")
+			techFacts = readOptionalDiagnostic(ctx, "read_context", func(work context.Context) ([]domain.TechFact, error) {
+				return a.store.GetTechFactsByCategory(work, chatID, "preferences")
+			})
 		}
 		for _, tf := range techFacts {
 			if tf.Key == "timezone" && tf.Value != "" {

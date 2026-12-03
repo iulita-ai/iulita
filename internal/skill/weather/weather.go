@@ -102,6 +102,7 @@ func (s *Skill) ExecuteResult(ctx context.Context, raw json.RawMessage) (out ski
 	channel.SetWeatherCard(ctx, nil)
 	var in weatherInput
 	if err := json.Unmarshal(raw, &in); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return out, fmt.Errorf("invalid input: %w", err)
 	}
 

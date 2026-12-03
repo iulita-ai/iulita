@@ -158,6 +158,7 @@ func mergeMessages(msgs []channel.IncomingMessage) channel.IncomingMessage {
 	// to be dropped here, which mis-scoped facts and degraded response
 	// language on merged bursts.
 	merged := channel.IncomingMessage{
+		Diagnostics:        msgs[0].Diagnostics,
 		ChannelType:        msgs[0].ChannelType,
 		ChatID:             msgs[0].ChatID,
 		UserID:             msgs[0].UserID,
@@ -174,6 +175,10 @@ func mergeMessages(msgs []channel.IncomingMessage) channel.IncomingMessage {
 
 	var texts []string
 	for _, m := range msgs {
+		if m.Diagnostics != nil {
+			merged.SourceDiagnostics = append(merged.SourceDiagnostics, m.Diagnostics)
+		}
+		merged.SourceDiagnostics = append(merged.SourceDiagnostics, m.SourceDiagnostics...)
 		if len(m.RelatedMessageIDs) > 0 {
 			merged.RelatedMessageIDs = append(merged.RelatedMessageIDs, m.RelatedMessageIDs...)
 		} else if m.MessageID > 0 {

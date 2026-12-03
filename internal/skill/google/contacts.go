@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+
 	"google.golang.org/api/people/v1"
 
 	"github.com/iulita-ai/iulita/internal/skill"
@@ -67,18 +69,24 @@ type contactsInput struct {
 	Account      string `json:"account"`
 }
 
-func (s *ContactsSkill) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+// Execute validates and performs the native action with bounded diagnostic evidence.
+func (s *ContactsSkill) Execute(ctx context.Context, raw json.RawMessage) (nativeText string, nativeErr error) {
+	ctx, finishNative := skill.NativeAction(ctx, s.Name(), raw)
+	defer func() { finishNative(nativeErr) }()
 	var in contactsInput
 	if err := json.Unmarshal(raw, &in); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("invalid input: %w", err)
 	}
 
 	userID := skill.UserIDFrom(ctx)
 	if userID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "policy_denied")
 		return "", fmt.Errorf("user not identified")
 	}
 
 	if !s.client.HasAccounts(ctx, userID) {
+		skill.NativeBlocked(ctx, diagnostics.CategoryConfiguration, "not_configured")
 		return "No Google account connected. Please connect one in Settings.", nil
 	}
 
@@ -90,34 +98,39 @@ func (s *ContactsSkill) Execute(ctx context.Context, raw json.RawMessage) (strin
 	switch in.Action {
 	case "search":
 		if in.Query == "" {
+			skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 			return "", fmt.Errorf("query is required for search action")
 		}
-		return s.search(srv, in.Query)
+		return s.search(ctx, srv, in.Query)
 	case "birthdays":
 		days := in.DaysAhead
 		if days <= 0 {
 			days = 30
 		}
-		return s.birthdays(srv, days)
+		return s.birthdays(ctx, srv, days)
 	case "detail":
 		if in.ResourceName == "" {
+			skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 			return "", fmt.Errorf("resource_name is required for detail action")
 		}
-		return s.detail(srv, in.ResourceName)
+		return s.detail(ctx, srv, in.ResourceName)
 	default:
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("unknown action %q", in.Action)
 	}
 }
 
-func (s *ContactsSkill) search(srv *people.Service, query string) (string, error) {
+func (s *ContactsSkill) search(ctx context.Context, srv *people.Service, query string) (string, error) {
 	// Warmup search (People API requirement).
-	srv.People.SearchContacts().Query("").ReadMask("names").Do()
+	if _, warmErr := srv.People.SearchContacts().Query("").ReadMask("names").Context(ctx).Do(); warmErr != nil {
+		skill.NativePartial(ctx)
+	}
 
 	resp, err := srv.People.SearchContacts().
 		Query(query).
 		ReadMask("names,emailAddresses,phoneNumbers,organizations").
 		PageSize(10).
-		Do()
+		Context(ctx).Do()
 	if err != nil {
 		return "", fmt.Errorf("searching contacts: %w", err)
 	}
@@ -156,7 +169,7 @@ func (s *ContactsSkill) search(srv *people.Service, query string) (string, error
 	return b.String(), nil
 }
 
-func (s *ContactsSkill) birthdays(srv *people.Service, daysAhead int) (string, error) {
+func (s *ContactsSkill) birthdays(ctx context.Context, srv *people.Service, daysAhead int) (string, error) {
 	// Load all connections with birthday data.
 	var allPeople []*people.Person
 	pageToken := ""
@@ -167,7 +180,7 @@ func (s *ContactsSkill) birthdays(srv *people.Service, daysAhead int) (string, e
 		if pageToken != "" {
 			call = call.PageToken(pageToken)
 		}
-		resp, err := call.Do()
+		resp, err := call.Context(ctx).Do()
 		if err != nil {
 			return "", fmt.Errorf("listing contacts: %w", err)
 		}
@@ -236,14 +249,18 @@ func (s *ContactsSkill) birthdays(srv *people.Service, daysAhead int) (string, e
 	return b.String(), nil
 }
 
-func (s *ContactsSkill) detail(srv *people.Service, resourceName string) (string, error) {
+func (s *ContactsSkill) detail(ctx context.Context, srv *people.Service, resourceName string) (string, error) {
 	p, err := srv.People.Get(resourceName).
 		PersonFields("names,emailAddresses,phoneNumbers,birthdays,organizations,addresses,urls").
-		Do()
+		Context(ctx).Do()
 	if err != nil {
 		return "", fmt.Errorf("getting contact: %w", err)
 	}
 
+	if p == nil || p.ResourceName != resourceName {
+		skill.NativeIncomplete(ctx)
+		return "", fmt.Errorf("google contact identity mismatch")
+	}
 	var b strings.Builder
 	name := getContactName(p)
 	fmt.Fprintf(&b, "**%s**\n\n", name)
