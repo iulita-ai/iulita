@@ -527,6 +527,12 @@ func main() {
 		logger.Info("starting in setup mode — web wizard required")
 	}
 
+	diagnosticService, diagnosticErr := bootstrapDiagnostics(ctx, cfg, cfgStore, store, encryptor)
+	if diagnosticErr != nil {
+		logger.Fatal("diagnostics configuration rejected", zap.Error(diagnosticErr))
+	}
+	defer closeDiagnostics(diagnosticService, logger)
+
 	if validationErr := cfg.ValidateWithModels(validateMode, modelPolicyReady); validationErr != nil {
 		if !cfg.HasAnyLLMProvider() && consoleMode {
 			fmt.Println("No LLM provider configured. Run 'iulita init' to set up.")
@@ -534,12 +540,6 @@ func main() {
 		}
 		log.Fatalf("invalid config: %v", validationErr)
 	}
-
-	diagnosticService, diagnosticErr := bootstrapDiagnostics(ctx, cfg, cfgStore, store, encryptor)
-	if diagnosticErr != nil {
-		logger.Fatal("diagnostics configuration rejected", zap.Error(diagnosticErr))
-	}
-	defer closeDiagnostics(diagnosticService, logger)
 
 	// Auth service — always created so dashboard login works (including setup mode).
 	{

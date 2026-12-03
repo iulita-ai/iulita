@@ -134,7 +134,7 @@ func (s *Service) BindScope(ctx context.Context, scope Scope) (context.Context, 
 	if !scope.Valid() {
 		return ctx, ErrInvalid
 	}
-	if s != nil && (s.options.Persist || s.options.Explain) && s.repo != nil && s.cipher != nil {
+	if s != nil && (s.options.Persist || s.options.Explain) && s.repo != nil {
 		generation, err := s.repo.Epoch(ctx, scope)
 		if err != nil {
 			return WithService(WithScope(ctx, scope), s), err

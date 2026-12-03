@@ -59,11 +59,11 @@ func CoreConfigSchema() []ConfigSection {
 		{
 			Name: "diagnostics", Label: "Self-diagnostics", Description: "Private, bounded execution evidence. Changes require restart.",
 			Fields: []ConfigField{
-				{Key: "diagnostics.observe.enabled", Label: "Observe", Description: "Collect structured execution evidence", Type: FieldBool, Default: "false", Section: "diagnostics", RestartRequired: true},
-				{Key: "diagnostics.persist.enabled", Label: "Encrypted journal", Description: "Persist bounded evidence; requires observation and an encryption key", Type: FieldBool, Default: "false", Section: "diagnostics", RestartRequired: true},
-				{Key: "diagnostics.explain.enabled", Label: "Explain", Description: "Enable private doctor and diagnostic history", Type: FieldBool, Default: "false", Section: "diagnostics", RestartRequired: true},
-				{Key: "diagnostics.active.enabled", Label: "Active checks", Description: "Requires a verified durable plan executor; unavailable until installed", Type: FieldBool, Default: "false", Section: "diagnostics", RestartRequired: true},
-				{Key: "diagnostics.recovery.enabled", Label: "Recovery", Description: "Requires active checks and reviewed recovery adapters", Type: FieldBool, Default: "false", Section: "diagnostics", RestartRequired: true},
+				{Key: "diagnostics.observe.enabled", Label: "Observe", Description: "Collect structured execution evidence", Type: FieldBool, Default: "true", Section: "diagnostics", RestartRequired: true},
+				{Key: "diagnostics.persist.enabled", Label: "Encrypted journal", Description: "Persist bounded evidence; requires observation and an encryption key", Type: FieldBool, Default: "true", Section: "diagnostics", RestartRequired: true},
+				{Key: "diagnostics.explain.enabled", Label: "Explain", Description: "Enable private doctor and diagnostic history", Type: FieldBool, Default: "true", Section: "diagnostics", RestartRequired: true},
+				{Key: "diagnostics.active.enabled", Label: "Active checks", Description: "Available with encryption; each plan requires existing authority and exact confirmation", Type: FieldBool, Default: "true", Section: "diagnostics", RestartRequired: true},
+				{Key: "diagnostics.recovery.enabled", Label: "Recovery", Description: "Available with encryption and active checks; reviewed repairs retain exact confirmation", Type: FieldBool, Default: "true", Section: "diagnostics", RestartRequired: true},
 			},
 		},
 		{

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -256,4 +257,43 @@ func TestDiagnosticResponseRechecksCapturedJWTEpoch(t *testing.T) {
 	if status != 404 || bytes.Contains(data, []byte("server-hash")) {
 		t.Fatalf("revoked JWT released private control state=%d %s", status, data)
 	}
+}
+
+func TestDiagnosticCapabilitiesExplainsOnlyClosedAvailabilityReasons(t *testing.T) {
+	fixture := newDiagnosticHTTPFixture(t)
+	fixture.server.diagnosticRuntime = nil
+	options := diagnostics.DefaultOptions()
+	options.Observe = true
+	options.Explain = true
+	transient, serviceErr := diagnostics.NewService(fixture.store.DiagnosticRepository(), nil, options)
+	if serviceErr != nil {
+		t.Fatal(serviceErr)
+	}
+	t.Cleanup(func() {
+		if closeErr := transient.Close(context.Background()); closeErr != nil {
+			t.Error(closeErr)
+		}
+	})
+	fixture.server.diagnostics = transient
+
+	base := config.DefaultConfig(&config.Paths{DataDir: t.TempDir()})
+	fixture.server.configStore = config.NewStore(base, nil, nil, nil, zap.NewNop())
+	for _, reason := range []string{"encryption_unavailable", "disabled_by_configuration", "PRIVATE-SOURCE-CANARY"} {
+		base.Diagnostics.UnavailableReason = reason
+		status, data := fixture.request(t, "GET", "/api/diagnostics/capabilities", "", 1, nil)
+		if status != 200 || bytes.Contains(data, []byte("PRIVATE-SOURCE-CANARY")) {
+			t.Fatalf("availability projection invalid=%d %s", status, data)
+		}
+		expected := reason
+		if reason == "PRIVATE-SOURCE-CANARY" {
+			expected = "runtime_unavailable"
+		}
+		if !bytes.Contains(data, []byte(`"unavailable_reason":"`+expected+`"`)) {
+			t.Fatalf("availability reason missing=%s", data)
+		}
+	}
+	if _, readErr := transient.Read(context.Background(), fixture.scope, fixture.attempt); !errors.Is(readErr, diagnostics.ErrUnavailable) {
+		t.Fatalf("no-vault history became available: %v", readErr)
+	}
+
 }

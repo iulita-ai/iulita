@@ -8,7 +8,9 @@ The `diagnostic_plan` tool and dashboard can propose a plan, show its status, ex
 
 Reviewed recovery is limited to existing-grant OAuth refresh, reconnecting an idle existing connection, a reviewed safe read, or reconciling an existing operation. Each repair has a separate verifier. An uncertain mutation is fenced against replay, including after restart or history deletion. No repair changes models, keys, permissions, host keys, TLS, infrastructure or application code. Cancellation prevents later dispatch; it does not prove an already sent remote operation stopped.
 
-Enable flags in dependency order, with encrypted storage configured:
+Observation and explanations work by default. Encrypted history, active plans
+and recovery become available automatically when a vault is configured. An
+explicit configuration for an encrypted installation is:
 
 ```toml
 [diagnostics.observe]
@@ -23,10 +25,12 @@ enabled = true
 enabled = true
 ```
 
-All flags default to false. Active checks and recovery require observation, encrypted persistence and explanation. Deployment and feature activation are separate operational actions. The ordinary `--doctor` CLI has its existing broader operator checks; it is distinct from the private history reader.
+Explicit false settings are respected; flag changes require restart. Without a vault, automatic mode keeps observation/explanation and leaves durable history/actions unavailable. Explicitly requiring durable features without encryption fails closed. Available checks/repairs do not start without a requested, authorized plan. Active checks and recovery require observation, encrypted persistence and explanation. Deployment and feature activation are separate operational actions. The ordinary `--doctor` CLI has its existing broader operator checks; it is distinct from the private history reader.
 
 Journal and plan payloads are encrypted. Access is checked against the current owner, conversation, resource and native generation. Clearing or deleting the source invalidates later reads, exports and queued writes. Secretary account and peer histories have separate native scopes; mobile history is isolated from ordinary chat history. Administrators receive finite operational aggregates, not another owner's private history.
 
 Export requires an owner preview and a matching current snapshot hash and generation. It contains sanitized diagnostic records and version metadata, without original messages, files, commands, credentials or executable instructions. Downloaded copies are controlled by their recipient.
 
 When application metrics are enabled, administrators can scrape `/api/diagnostics/metrics` with a current bearer token. It uses a separate registry with finite family/category labels, queue pressure, dropped records, write failures and retention health. Scraping, alerts, storage headroom, backup and rollback must be rehearsed for the actual deployment. A provider outage must not make process liveness fail.
+
+A cached local free-space guard reserves 256 MiB by default. Low space, probe failures or stale evidence pause optional diagnostic writes and new plan/dispatch admission. Existing status, cancellation, terminal recording and cleanup remain available; ordinary native writes keep their existing behavior.

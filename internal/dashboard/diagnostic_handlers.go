@@ -31,14 +31,17 @@ func (s *Server) diagnosticScope(c *fiber.Ctx) (context.Context, diagnostics.Sco
 	}
 	domainName := diagnostics.DomainPersonal
 	resourceID := ""
-	if c.Query("domain") == "mobile" {
+	switch c.Query("domain") {
+	case "mobile":
 		domainName = diagnostics.DomainMobile
-	} else if c.Query("domain") == "secretary" {
+	case "secretary":
 		domainName = diagnostics.DomainSecretary
 		resourceID = c.Query("resource_id")
-	} else if c.Query("domain") != "" && c.Query("domain") != "personal" {
+	case "", "personal":
+	default:
 		return nil, diagnostics.Scope{}, fiber.ErrNotFound
 	}
+
 	conversation := c.Query("conversation_id")
 	if conversation == "" {
 		conversation = "web:" + owner

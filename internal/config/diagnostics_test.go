@@ -24,10 +24,10 @@ func TestDiagnosticsDependencies(t *testing.T) {
 	}
 }
 
-func TestDiagnosticsDefaultsOff(t *testing.T) {
+func TestDiagnosticsDefaultsAvailable(t *testing.T) {
 	c := DefaultConfig(&Paths{DataDir: t.TempDir()})
 	for key, value := range structToMap(c) {
-		if len(key) >= 12 && key[:12] == "diagnostics." && value != false {
+		if len(key) >= 12 && key[:12] == "diagnostics." && value != true {
 			t.Fatalf("%s=%v", key, value)
 		}
 	}

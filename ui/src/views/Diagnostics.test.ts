@@ -47,6 +47,17 @@ describe('Private diagnostics', () => {
     wrapper.unmount()
   })
 
+  it('explains unavailable encryption while passive diagnosis remains enabled', async () => {
+    const current = capabilities()
+    mocks.getDiagnosticCapabilities.mockResolvedValue({ ...current, unavailable_reason: 'encryption_unavailable', runtime: { ...current.runtime, active: false, recovery: false } })
+    const wrapper = mount(Diagnostics); await flushPromises()
+    expect(wrapper.get('[data-testid="availability-notice"]').text()).toContain('Observation and explanations work')
+    expect(wrapper.get('[data-testid="propose-inspect"]').attributes('disabled')).toBeDefined()
+    expect(mocks.proposeDiagnosticPlan).not.toHaveBeenCalled()
+    expect(mocks.executeDiagnosticPlan).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('clears evidence immediately and ignores a response for the previous conversation', async () => {
     let finish!: (value: unknown) => void
     mocks.getDiagnostics.mockReturnValue(new Promise(resolve => { finish = resolve }))

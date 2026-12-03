@@ -489,6 +489,7 @@ func (c *Config) ValidateWithModels(mode ValidateMode, modelsConfigured bool) er
 // Returns the parsed Config, the koanf instance, and whether a config file was loaded.
 func Load(path string, paths *Paths) (*Config, *koanf.Koanf, bool, error) {
 	k := koanf.New(".")
+	diagnosticExplicit := make(map[string]bool)
 
 	// Layer 1: compiled defaults
 	defaults := DefaultConfig(paths)
@@ -505,8 +506,17 @@ func Load(path string, paths *Paths) (*Config, *koanf.Koanf, bool, error) {
 	}
 	if path != "" && !dbManaged {
 		if _, err := os.Stat(path); err == nil {
-			if err := k.Load(file.Provider(path), toml.Parser()); err != nil {
+			layer := koanf.New(".")
+			if err := layer.Load(file.Provider(path), toml.Parser()); err != nil {
 				return nil, nil, false, fmt.Errorf("loading config file %s: %w", path, err)
+			}
+			if err := k.Merge(layer); err != nil {
+				return nil, nil, false, fmt.Errorf("merging config file: %w", err)
+			}
+			for _, key := range diagnosticKeys {
+				if layer.Exists(key) {
+					diagnosticExplicit[key] = true
+				}
 			}
 			configLoaded = true
 		}
@@ -590,6 +600,22 @@ func Load(path string, paths *Paths) (*Config, *koanf.Koanf, bool, error) {
 	if err := k.Unmarshal("", &cfg); err != nil {
 		return nil, nil, false, fmt.Errorf("unmarshaling config: %w", err)
 	}
+	for _, key := range diagnosticKeys {
+		if _, exists := os.LookupEnv("IULITA_" + strings.ToUpper(strings.ReplaceAll(key, ".", "_"))); exists {
+			diagnosticExplicit[key] = true
+		}
+	}
+	cfg.Diagnostics.explicit = make(map[string]bool, len(diagnosticExplicit))
+	for key := range diagnosticExplicit {
+		cfg.Diagnostics.explicit[key] = *cfg.Diagnostics.feature(key)
+	}
+	// Resolve dependency opt-outs before general validation; actual encryption
+	// availability and persisted overrides are applied later during bootstrap.
+	diagnosticDefaults, err := cfg.Diagnostics.resolve(true, nil, false)
+	if err != nil {
+		return nil, nil, false, fmt.Errorf("diagnostics configuration: %w", err)
+	}
+	cfg.Diagnostics = diagnosticDefaults
 
 	return &cfg, k, configLoaded, nil
 }

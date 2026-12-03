@@ -11,7 +11,9 @@ MCP and LLM classifications; full-result duplicate-call preservation; scheduled
 computation/delivery separation; and a bounded encrypted SQLite journal.
 Tools without a reviewed semantic adapter are explicitly unverified.
 
-All new features default to **disabled**. Enable in order, then restart:
+Observation and explanations are enabled by default. With configured encryption,
+persistence, active plans and recovery become available automatically. Explicit
+configuration for an encrypted installation is:
 
 ```toml
 [diagnostics.observe]
@@ -33,7 +35,10 @@ These flags require restart; the runtime configuration editor rejects live
 changes. Persistence requires the application encryption key and fails closed
 without one. Observation alone does not retain history. Active checks require
 observe, persist and explain; recovery also requires active. Invalid flag
-combinations are rejected. All five flags default to false.
+combinations are rejected. Explicit false settings are preserved. Without encryption, automatic mode keeps
+observation/explanation and disables durable history/actions; explicitly requiring
+durable features without a vault fails closed. No check or repair starts merely
+because its capability is available.
 
 `diagnostic_plan` and the dashboard propose server-selected steps for an existing
 native resource. Review the exact target, binding, plan hash, expiry and bounds
@@ -93,7 +98,10 @@ Diagnostic SQL and cleanup each have a 50 ms budget; ordinary SQLite settings
 are unchanged. The queue is bounded by 512 records and 4 MiB. Records are at
 most 8 KiB before encryption. Retention is 14 days with 100,000 rows/128 MiB
 logical global limits and 10,000 rows/16 MiB per owner. Physical database and
-WAL space require separate operational headroom. Cleanup runs independently
+WAL space have a cached filesystem admission guard, with a default 256 MiB reserve.
+Low, unavailable or stale free-space evidence pauses optional projection writes
+and new plan/dispatch admission; existing status, cancellation, terminal fences
+and cleanup remain available. Native ordinary writes are unaffected. Cleanup runs independently
 of persistence being enabled.
 
 Clearing a conversation advances its durable generation and deletes its

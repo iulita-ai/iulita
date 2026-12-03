@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/iulita-ai/iulita/internal/domain"
@@ -23,6 +24,10 @@ type EmbedFunc func(ctx context.Context, texts []string) ([][]float32, error)
 
 // Store implements storage.Repository using SQLite via bun.
 type Store struct {
+	diagnosticHeadroomMu sync.RWMutex
+	diagnosticHeadroom   *diagnosticHeadroomGuard
+	diagnosticClosed     bool
+	diagnosticMemory     bool
 	db                   *bun.DB
 	diagnosticDB         *bun.DB
 	securityReservations *semaphore.Weighted
@@ -73,8 +78,8 @@ func New(path string) (*Store, error) {
 	ctx := context.Background()
 
 	// Enable WAL mode for concurrent read/write support.
-	if _, err := db.ExecContext(ctx, `PRAGMA journal_mode=WAL`); err != nil {
-		return nil, fmt.Errorf("enabling WAL mode: %w", err)
+	if _, walErr := db.ExecContext(ctx, `PRAGMA journal_mode=WAL`); walErr != nil {
+		return nil, fmt.Errorf("enabling WAL mode: %w", walErr)
 	}
 
 	// Performance tuning: safe with WAL mode, significant speedup.
@@ -85,8 +90,8 @@ func New(path string) (*Store, error) {
 		`PRAGMA temp_store=MEMORY`,  // temp tables in RAM (faster FTS5, sorts)
 	}
 	for _, p := range pragmas {
-		if _, err := db.ExecContext(ctx, p); err != nil {
-			return nil, fmt.Errorf("setting pragma %q: %w", p, err)
+		if _, pragmaErr := db.ExecContext(ctx, p); pragmaErr != nil {
+			return nil, fmt.Errorf("setting pragma %q: %w", p, pragmaErr)
 		}
 	}
 
@@ -99,7 +104,7 @@ func New(path string) (*Store, error) {
 	}
 	diagnosticSQL.SetMaxOpenConns(1)
 	diagnosticSQL.SetMaxIdleConns(1)
-	return &Store{db: db, diagnosticDB: bun.NewDB(diagnosticSQL, sqlitedialect.New()), securityReservations: semaphore.NewWeighted(1), writeReservations: semaphore.NewWeighted(1)}, nil
+	return &Store{db: db, diagnosticDB: bun.NewDB(diagnosticSQL, sqlitedialect.New()), securityReservations: semaphore.NewWeighted(1), writeReservations: semaphore.NewWeighted(1), diagnosticMemory: path == ":memory:"}, nil
 }
 
 func (s *Store) RunMigrations(ctx context.Context) error {
@@ -604,6 +609,8 @@ func (s *Store) GetHistoryBefore(ctx context.Context, chatID string, beforeID in
 	return msgs, nil
 }
 
+// ClearHistory erases conversation history and invalidates late diagnostic writes
+// in the same canonical lifecycle transaction.
 func (s *Store) ClearHistory(ctx context.Context, chatID string) error {
 	if err := domain.CheckLegacyChatID(chatID); err != nil {
 		return err
@@ -635,7 +642,9 @@ func (s *Store) DeleteMessagesBefore(ctx context.Context, chatID string, beforeI
 	return nil
 }
 
+// Close stops the diagnostic probe and closes both SQLite connection pools.
 func (s *Store) Close() error {
+	s.closeDiagnosticHeadroom()
 	var diagnosticErr error
 	if s.diagnosticDB != nil {
 		diagnosticErr = s.diagnosticDB.Close()

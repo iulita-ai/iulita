@@ -12,6 +12,7 @@
     <n-card :title="copy.controls" size="small">
       <n-space vertical>
         <n-text :depth="3">{{ copy.boundary }}</n-text>
+        <n-alert v-if="availabilityNotice" type="info" data-testid="availability-notice">{{ availabilityNotice }}</n-alert>
         <n-space>
           <n-select v-model:value="resourceKind" :options="resourceKinds" style="width: 190px" />
           <n-input v-if="resourceKind !== 'journal'" v-model:value="resourceRef" :placeholder="copy.reference" data-testid="target-ref" />
@@ -123,6 +124,15 @@ function clearPrivateState() {
   exportPreview.value = null; exportSelection = {}; resourceKind.value = 'journal'; resourceRef.value = ''
   error.value = false; loading.value = false; capLoading.value = false; busy.value = false; executing.value = false
 }
+const availabilityNotice = computed(() => {
+ switch(capabilities.value?.unavailable_reason) {
+  case 'encryption_unavailable': return locale.value.startsWith('ru') ? 'Сбор и объяснение ошибок работают. Для приватной истории и активных планов требуется настроенное шифрование.' : 'Observation and explanations work. Private history and active plans require configured encryption.'
+  case 'disabled_by_configuration': return locale.value.startsWith('ru') ? 'Активные действия явно отключены в настройках.' : 'Active actions are explicitly disabled in configuration.'
+  case 'runtime_unavailable': return locale.value.startsWith('ru') ? 'Контур активных действий пока недоступен.' : 'The active diagnostic runtime is unavailable.'
+  default: return ''
+ }
+})
+
 watch([conversation, domain, resource], clearPrivateState)
 watch([resourceKind, resourceRef], () => { if (!busy.value) { plan.value = null; consented.value = false; executeKey = ''; capabilities.value = null; target.value = {}; targetLabel.value = ''; capabilityRequest++ } })
 onBeforeUnmount(clearPrivateState)

@@ -89,6 +89,9 @@ func (r *diagnosticRepository) CreateControl(ctx context.Context, record diagnos
 	if !validDiagnosticControl(record) || record.Revision != 1 {
 		return diagnostics.ErrInvalid
 	}
+	if err := r.CheckDiagnosticAdmission(ctx); err != nil {
+		return err
+	}
 	return r.store.diagnosticWrite(ctx, func(ctx context.Context, db bun.IDB) error {
 		epoch, err := diagnosticEpoch(ctx, db, record.Scope)
 		if err != nil {

@@ -176,7 +176,19 @@ func (s *Server) handleDiagnosticCapabilities(c *fiber.Ctx) error {
 	if claims != nil {
 		role = string(claims.Role)
 	}
-	return c.JSON(fiber.Map{"runtime": capabilities, "tools": s.registry.DiagnosticInventoryFor(ctx, scope.OwnerID, role)})
+	reason := ""
+	if !capabilities.Active {
+		reason = "runtime_unavailable"
+		if s.configStore != nil {
+			if base := s.configStore.Base(); base != nil {
+				switch base.Diagnostics.UnavailableReason {
+				case "encryption_unavailable", "disabled_by_configuration":
+					reason = base.Diagnostics.UnavailableReason
+				}
+			}
+		}
+	}
+	return c.JSON(fiber.Map{"runtime": capabilities, "unavailable_reason": reason, "tools": s.registry.DiagnosticInventoryFor(ctx, scope.OwnerID, role)})
 }
 
 func (s *Server) handleDiagnosticSummary(c *fiber.Ctx) error {

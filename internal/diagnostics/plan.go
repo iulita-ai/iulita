@@ -289,6 +289,9 @@ func (p *PlanService) propose(ctx context.Context, scope Scope, rootID string, r
 	if !p.enabled() {
 		return Plan{}, ErrDisabled
 	}
+	if err := p.admitStorage(ctx); err != nil {
+		return Plan{}, err
+	}
 	if !scope.Valid() || scope.Generation == 0 || !opaqueID(rootID) || len(requests) == 0 || len(requests) > 5 || budgetMicros < 0 {
 		return Plan{}, ErrInvalid
 	}
@@ -439,6 +442,9 @@ func (p *PlanService) save(ctx context.Context, old, next Plan) (bool, error) {
 func (p *PlanService) check(ctx context.Context, plan Plan, step PlanStep) (CheckDefinition, error) {
 	if !p.enabled() {
 		return CheckDefinition{}, ErrDisabled
+	}
+	if err := p.admitStorage(ctx); err != nil {
+		return CheckDefinition{}, err
 	}
 	if ctx.Err() != nil {
 		return CheckDefinition{}, ctx.Err()

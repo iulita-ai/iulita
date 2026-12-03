@@ -223,6 +223,9 @@ func (r *diagnosticRepository) SaveBatch(ctx context.Context, records []diagnost
 	if len(records) == 0 {
 		return nil
 	}
+	if err := r.CheckDiagnosticAdmission(ctx); err != nil {
+		return err
+	}
 	return r.store.diagnosticWrite(ctx, func(ctx context.Context, db bun.IDB) error {
 		epochs := make(map[string]uint64, len(records))
 		type quotaUsage struct{ RowCount, Bytes int64 }

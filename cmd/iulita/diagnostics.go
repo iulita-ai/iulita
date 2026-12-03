@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"strconv"
 	"time"
 
 	"github.com/iulita-ai/iulita/internal/diagnosticruntime"
@@ -24,26 +23,24 @@ import (
 )
 
 func bootstrapDiagnostics(ctx context.Context, cfg *config.Config, values *config.Store, store *sqlite.Store, encryptor *config.Encryptor) (*diagnostics.Service, error) {
-	for _, entry := range []struct {
-		key string
-		dst *bool
-	}{
-		{"diagnostics.observe.enabled", &cfg.Diagnostics.Observe.Enabled},
-		{"diagnostics.persist.enabled", &cfg.Diagnostics.Persist.Enabled},
-		{"diagnostics.explain.enabled", &cfg.Diagnostics.Explain.Enabled},
-		{"diagnostics.active.enabled", &cfg.Diagnostics.Active.Enabled},
-		{"diagnostics.recovery.enabled", &cfg.Diagnostics.Recovery.Enabled},
-	} {
-		if value, ok := values.GetEffective(entry.key); ok {
-			parsed, err := strconv.ParseBool(value)
-			if err != nil {
-				return nil, fmt.Errorf("invalid boolean for %s", entry.key)
-			}
-			*entry.dst = parsed
+	resolved, resolveErr := cfg.Diagnostics.Resolve(encryptor != nil, func(key string) (string, bool) {
+		if values == nil || !values.HasOverride(key) {
+			return "", false
 		}
+		value, ok := values.Get(key)
+		if !ok {
+			return "unreadable", true
+		}
+		return value, true
+	})
+	if resolveErr != nil {
+		return nil, resolveErr
 	}
-	if err := cfg.Diagnostics.Validate(); err != nil {
-		return nil, err
+	cfg.Diagnostics = resolved
+	if resolved.Persist.Enabled {
+		if err := store.SetDiagnosticHeadroom(ctx, cfg.Storage.Path, sqlite.DefaultDiagnosticMinFreeBytes); err != nil {
+			return nil, fmt.Errorf("initialize diagnostic storage admission: %w", err)
+		}
 	}
 	options := diagnostics.DefaultOptions()
 	options.Observe, options.Persist, options.Explain = cfg.Diagnostics.Observe.Enabled, cfg.Diagnostics.Persist.Enabled, cfg.Diagnostics.Explain.Enabled

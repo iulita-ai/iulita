@@ -958,7 +958,7 @@ export interface DiagnosticTool {
   tool: string; state: string; reviewed: boolean; builtin: boolean
   descriptor: { revision: string; actions: { action: string; coverage: string; verification_scope?: string; active_limit?: string; recovery_limit?: string; postcondition_limit?: string; check_ids: string[]; repair_ids: string[] }[] }
 }
-export interface DiagnosticCapabilities { runtime: { active: boolean; recovery: boolean; target: DiagnosticTarget; checks: DiagnosticCapability[] }; tools: DiagnosticTool[] }
+export interface DiagnosticCapabilities { unavailable_reason?: string; runtime: { active: boolean; recovery: boolean; target: DiagnosticTarget; checks: DiagnosticCapability[] }; tools: DiagnosticTool[] }
 export interface DiagnosticPlan {
   id: string; hash: string; revision: number; state: string; run_id?: string; expires_at: string
   additional_budget_micros: number; reserved_cost_micros: number; dispatches: number
