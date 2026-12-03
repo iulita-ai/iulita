@@ -74,7 +74,7 @@ func ListModels(baseURL, apiKey string, httpClient *http.Client) ([]string, erro
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("models endpoint returned status %d", resp.StatusCode)
+		return nil, &llm.DiagnosticHTTPError{Status: resp.StatusCode}
 	}
 
 	var result struct {
@@ -161,7 +161,7 @@ func (p *Provider) Complete(ctx context.Context, req llm.Request) (llm.Response,
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return llm.Response{}, fmt.Errorf("openai returned status %d", resp.StatusCode)
+		return llm.Response{}, &llm.DiagnosticHTTPError{Status: resp.StatusCode}
 	}
 
 	var chatResp chatResponse

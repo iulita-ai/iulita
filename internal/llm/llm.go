@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/domain"
 )
 
@@ -26,9 +27,11 @@ type ToolResult struct {
 	ToolCallID      string
 	Content         string
 	IsError         bool
-	PendingApproval bool // tool has not executed; never treat this as success
-	Terminal        bool `json:"-"` // trusted native operation ends this turn, including errors
-	Verbatim        bool `json:"-"` // skip mutating postprocessing; never from provider text
+	PendingApproval bool                     // tool has not executed; never treat this as success
+	Terminal        bool                     `json:"-"` // trusted native operation ends this turn, including errors
+	Verbatim        bool                     `json:"-"` // skip mutating postprocessing; never from provider text
+	Diagnostic      *diagnostics.Result      `json:"-"` // host-owned facts; never a model/provider field
+	Observation     *diagnostics.Observation `json:"-"` // original timing/identity retained across dedup
 }
 
 // ToolExchange records one round of tool use: the assistant's response

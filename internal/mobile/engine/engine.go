@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/iulita-ai/iulita/internal/defaults"
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/llm"
 	"github.com/iulita-ai/iulita/internal/mobile/conversations"
@@ -37,6 +38,12 @@ type Tool struct {
 	// Execute returns only ordinary chat-safe output. Phone tools may return
 	// task IDs/template statuses, never observations or free-form phone summaries.
 	Execute func(context.Context, conversations.Fence, json.RawMessage) (string, error)
+	// ExecuteResult is a reviewed host-only path. It preserves semantic evidence
+	// without changing the existing string wire contract or native journal.
+	ExecuteResult           func(context.Context, conversations.Fence, json.RawMessage) (skill.Result, error)
+	NormalizeResult         func(context.Context, json.RawMessage, string, error) *diagnostics.Result
+	RequiredDiagnosticProof func(json.RawMessage) diagnostics.VerificationScope
+	StrictDiagnosticProof   bool
 }
 
 // Profile pins a model binding and revision for accepted execution.
@@ -91,6 +98,7 @@ type policy struct {
 
 // Engine executes accepted mobile turns under durable fencing and policy.
 type Engine struct {
+	diagnostics        *diagnostics.Service
 	Profiles           func() []llm.AvailableProfile
 	Repo               *conversations.Repository
 	Resolve            Resolver
@@ -104,6 +112,10 @@ type Engine struct {
 	started            chan struct{}
 	startOnce          sync.Once
 }
+
+// SetDiagnostics attaches observation before the execution runtime starts.
+// Every accepted turn still derives ownership and generation from its fence.
+func (e *Engine) SetDiagnostics(service *diagnostics.Service) { e.diagnostics = service }
 
 // New constructs the subsystem with explicit dependencies and limits.
 func New(repo *conversations.Repository, resolve Resolver, system string, tools []Tool) (*Engine, error) {
@@ -361,6 +373,20 @@ func (e *Engine) process(root context.Context, t conversations.Turn, f conversat
 	ctx = WithAuthority(ctx, p.Authority)
 	ctx = WithExternalBinding(ctx, p.ExternalBinding)
 	ctx = skill.WithTurnTaint(ctx)
+	if e.diagnostics != nil {
+		ctx = diagnostics.WithService(ctx, e.diagnostics)
+		ctx = diagnostics.WithScope(ctx, diagnostics.Scope{OwnerID: f.OwnerID, CallerID: f.OwnerID, ConversationID: f.ConversationID, Domain: diagnostics.DomainMobile, Generation: f.Generation, Private: true})
+		ctx = diagnostics.WithTrace(ctx, diagnostics.Trace{RootID: f.TurnID, Source: "mobile"})
+		var observation diagnostics.Observation
+		ctx, observation = diagnostics.Begin(ctx, diagnostics.FamilyRequest, "request")
+		defer func() {
+			result := diagnostics.DefaultResult(finalizationError)
+			if state == "unknown_outcome" {
+				result.Outcome = diagnostics.OutcomeUnknown
+			}
+			diagnostics.End(ctx, observation, result)
+		}()
+	}
 	tools, err := e.toolsFor(ctx, t.OwnerID)
 	if err != nil {
 		return
@@ -418,6 +444,9 @@ func (e *Engine) process(root context.Context, t conversations.Turn, f conversat
 		return
 	}
 	directReply := "Запрос телефону не создан: действие недоступно или отклонено."
+	// Freeze host evidence for same-turn canonical dedup. A durable string-only
+	// outcome from an older execution cannot create fresh verification evidence.
+	invocations := map[string]skill.Result{}
 	for round := 0; round < 10; round++ {
 		if e.Repo.CheckFence(ctx, f) != nil {
 			return
@@ -434,8 +463,14 @@ func (e *Engine) process(root context.Context, t conversations.Turn, f conversat
 			}
 			response.ToolCalls = []llm.ToolCall{directCall}
 		} else {
-			response, err = profile.Provider.Complete(ctx, req)
+			callCtx, observation := diagnostics.Begin(ctx, diagnostics.FamilyLLM, "completion")
+			response, err = profile.Provider.Complete(callCtx, req)
+			native := llm.DiagnosticResult(err)
+			diagnostics.End(callCtx, observation, native)
 			if err != nil {
+				if e.diagnostics != nil && e.diagnostics.ExplainEnabled() {
+					text, state = diagnostics.RenderResult(native, "ru"), "completed"
+				}
 				return
 			}
 		}
@@ -487,7 +522,22 @@ func (e *Engine) process(root context.Context, t conversations.Turn, f conversat
 				return
 			}
 			if op.State == "succeeded" {
-				if call.Name == p.RequiredTool && successfulOutcome(op.Outcome) {
+				cached, known := invocations[id]
+				if !known {
+					unverified := diagnostics.DefaultResult(nil)
+					cached = skill.Result{Text: op.Outcome, Diagnostic: &unverified}
+				}
+				cached = cloneInvocation(cached)
+				native := cached.Diagnostic
+				if tool.StrictDiagnosticProof && negativeToolOutcome(native) {
+					text, state = diagnostics.RenderResult(*native, "ru"), "completed"
+					return
+				}
+				if call.Name == p.RequiredTool && tool.StrictDiagnosticProof && !requiredToolOutcome(tool, call.Input, op.Outcome, native) {
+					text, state = unverifiedRequiredResult(native), "completed"
+					return
+				}
+				if call.Name == p.RequiredTool && requiredToolOutcome(tool, call.Input, op.Outcome, native) {
 					requiredSucceeded = true
 					req.ForceTool = ""
 				}
@@ -499,7 +549,7 @@ func (e *Engine) process(root context.Context, t conversations.Turn, f conversat
 						return
 					}
 				}
-				exchange.Results = append(exchange.Results, llm.ToolResult{ToolCallID: call.ID, Content: op.Outcome})
+				exchange.Results = append(exchange.Results, llm.ToolResult{ToolCallID: call.ID, Content: op.Outcome, Diagnostic: native, Observation: cached.Observation})
 				continue
 			}
 			if op.State == "failed" {
@@ -549,7 +599,8 @@ func (e *Engine) process(root context.Context, t conversations.Turn, f conversat
 			}
 			// Started is committed BEFORE the external call. From this point any
 			// ambiguous error is terminal; no model-driven mutation retry follows.
-			result, err := e.executeTool(callCtx, f, tool, id, call.Input, action.Confirmation)
+			invocation, err := e.executeToolResult(callCtx, f, tool, id, call.Input, action.Confirmation)
+			result := invocation.Text
 			if err != nil {
 				var rejection Rejection
 				if errors.As(err, &rejection) {
@@ -579,11 +630,20 @@ func (e *Engine) process(root context.Context, t conversations.Turn, f conversat
 			if err = e.Repo.FinishTool(ctx, f, id, "succeeded", result); err != nil {
 				return
 			}
-			if call.Name == p.RequiredTool && successfulOutcome(result) {
+			invocations[id] = cloneInvocation(invocation)
+			if tool.StrictDiagnosticProof && negativeToolOutcome(invocation.Diagnostic) {
+				text, state = diagnostics.RenderResult(*invocation.Diagnostic, "ru"), "completed"
+				return
+			}
+			if call.Name == p.RequiredTool && tool.StrictDiagnosticProof && !requiredToolOutcome(tool, call.Input, result, invocation.Diagnostic) {
+				text, state = unverifiedRequiredResult(invocation.Diagnostic), "completed"
+				return
+			}
+			if call.Name == p.RequiredTool && requiredToolOutcome(tool, call.Input, result, invocation.Diagnostic) {
 				requiredSucceeded = true
 				req.ForceTool = ""
 			}
-			exchange.Results = append(exchange.Results, llm.ToolResult{ToolCallID: call.ID, Content: result})
+			exchange.Results = append(exchange.Results, llm.ToolResult{ToolCallID: call.ID, Content: result, Diagnostic: invocation.Diagnostic, Observation: invocation.Observation})
 		}
 		req.ToolExchanges = append(req.ToolExchanges, exchange)
 	}

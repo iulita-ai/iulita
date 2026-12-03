@@ -52,6 +52,7 @@ type Config struct {
 	Notify        NotifyConfig        `koanf:"notify"`
 	Metrics       MetricsConfig       `koanf:"metrics"`
 	Transcription TranscriptionConfig `koanf:"transcription"`
+	Diagnostics   DiagnosticsConfig   `koanf:"diagnostics"`
 }
 
 // CostConfig controls LLM cost tracking and limits.
@@ -456,6 +457,9 @@ func (c *Config) Validate(mode ValidateMode) error {
 // ValidateWithModels accepts a separately validated, encrypted model policy
 // without requiring a duplicate legacy vendor key in the flat configuration.
 func (c *Config) ValidateWithModels(mode ValidateMode, modelsConfigured bool) error {
+	if err := c.Diagnostics.Validate(); err != nil {
+		return err
+	}
 	if err := c.Mobile.Validate(); err != nil {
 		return err
 	}
@@ -593,6 +597,11 @@ func Load(path string, paths *Paths) (*Config, *koanf.Koanf, bool, error) {
 // structToMap converts the defaults struct to a flat dotted-key map for koanf.
 func structToMap(cfg *Config) map[string]interface{} {
 	m := make(map[string]interface{})
+	m["diagnostics.observe.enabled"] = cfg.Diagnostics.Observe.Enabled
+	m["diagnostics.persist.enabled"] = cfg.Diagnostics.Persist.Enabled
+	m["diagnostics.explain.enabled"] = cfg.Diagnostics.Explain.Enabled
+	m["diagnostics.active.enabled"] = cfg.Diagnostics.Active.Enabled
+	m["diagnostics.recovery.enabled"] = cfg.Diagnostics.Recovery.Enabled
 
 	// App
 	m["app.system_prompt"] = cfg.App.SystemPrompt

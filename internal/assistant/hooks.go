@@ -6,6 +6,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/iulita-ai/iulita/internal/channel"
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/skill"
 )
 
@@ -24,7 +25,10 @@ type PostprocessorHook interface {
 // runPreHooks executes all registered preprocessor hooks in order.
 func (a *Assistant) runPreHooks(ctx context.Context, msg *channel.IncomingMessage) {
 	for _, h := range a.preHooks {
-		if err := h.Process(ctx, msg); err != nil {
+		callCtx, observation := diagnostics.Begin(ctx, diagnostics.FamilyLocal, "preprocess")
+		err := h.Process(callCtx, msg)
+		diagnostics.End(callCtx, observation, diagnostics.DefaultResult(err))
+		if err != nil {
 			a.logger.Warn("pre-hook failed", zap.String("hook", h.Name()), zap.Error(err))
 		}
 	}
@@ -36,7 +40,10 @@ func (a *Assistant) runPostHooks(ctx context.Context, response *string) {
 		return
 	}
 	for _, h := range a.postHooks {
-		if err := h.Process(ctx, response); err != nil {
+		callCtx, observation := diagnostics.Begin(ctx, diagnostics.FamilyLocal, "postprocess")
+		err := h.Process(callCtx, response)
+		diagnostics.End(callCtx, observation, diagnostics.DefaultResult(err))
+		if err != nil {
 			a.logger.Warn("post-hook failed", zap.String("hook", h.Name()), zap.Error(err))
 		}
 	}

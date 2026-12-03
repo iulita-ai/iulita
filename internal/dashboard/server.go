@@ -13,6 +13,7 @@ import (
 	"github.com/iulita-ai/iulita/internal/auth"
 	"github.com/iulita-ai/iulita/internal/config"
 	"github.com/iulita-ai/iulita/internal/credential"
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/llm"
 	"github.com/iulita-ai/iulita/internal/mcpclient"
@@ -145,6 +146,7 @@ type CredentialManager interface {
 
 // Config holds dependencies for the dashboard server.
 type Config struct {
+	Diagnostics            *diagnostics.Service
 	MCP                    *mcpclient.Service
 	MCPOAuthRedirect       string
 	RemoteAccess           *remoteaccess.Service
@@ -185,6 +187,7 @@ type Config struct {
 
 // Server serves the dashboard API and embedded SPA.
 type Server struct {
+	diagnostics            *diagnostics.Service
 	mcp                    *mcpclient.Service
 	mcpOAuthRedirect       string
 	terminalTickets        *terminalTicketStore
@@ -228,7 +231,8 @@ type Server struct {
 // New creates a new dashboard server.
 func New(cfg Config) *Server {
 	s := &Server{
-		mcp: cfg.MCP, mcpOAuthRedirect: cfg.MCPOAuthRedirect,
+		diagnostics: cfg.Diagnostics,
+		mcp:         cfg.MCP, mcpOAuthRedirect: cfg.MCPOAuthRedirect,
 		terminalTickets:        newTerminalTicketStore(),
 		remoteConfirms:         newRemoteConfirmations(),
 		remoteAccess:           cfg.RemoteAccess,
@@ -365,6 +369,11 @@ func New(cfg Config) *Server {
 
 	if s.mcp != nil && s.authService != nil {
 		s.registerMCP(api)
+	}
+	if s.diagnostics != nil && s.authService != nil {
+		api.Get("/diagnostics", s.handleDiagnostics)
+		api.Get("/diagnostics/:id", s.handleDiagnostic)
+		api.Get("/diagnostic-status", s.handleDiagnosticStatus)
 	}
 	if s.telegramBusiness != nil && s.authService != nil {
 		s.registerTelegramBusiness(api)

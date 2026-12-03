@@ -15,6 +15,7 @@ import (
 	"github.com/iulita-ai/iulita/internal/agent"
 	"github.com/iulita-ai/iulita/internal/channel"
 	"github.com/iulita-ai/iulita/internal/defaults"
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/eventbus"
 	"github.com/iulita-ai/iulita/internal/i18n"
@@ -57,6 +58,7 @@ type Assistant struct {
 	preHooks             []PreprocessorHook
 	postHooks            []PostprocessorHook
 	bus                  *eventbus.Bus
+	diagnostics          *diagnostics.Service
 	embedder             llm.EmbeddingProvider
 	vectorWeight         float64
 	memoryTriggers       []string // lowercased keywords that force remember tool
@@ -174,7 +176,7 @@ func (a *Assistant) dynamicSystemPrompt(directive, facts, insights, techFacts, c
 }
 
 // HandleMessage implements channel.MessageHandler.
-func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessage) (string, error) {
+func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessage) (reply string, turnErr error) {
 	if msg.ChannelType == "telegram" && !msg.ProvenPrivateRoute {
 		locale := msg.Locale
 		if locale == "" {
@@ -197,8 +199,40 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 	if err := domain.CheckLegacyChatID(msg.ChatID); err != nil {
 		return "", err
 	}
-	ctx, stopConversation, lifecycleErr := a.beginConversation(ctx, msg.ChatID)
+	effectiveUserID := msg.ResolvedUserID
+	if effectiveUserID == "" {
+		effectiveUserID = msg.UserID
+	}
+	// This proof is shared with the existing MCP admission boundary below.
+	privateMCP := msg.ChatID == "web:"+effectiveUserID
+	if msg.ChannelType == "telegram" {
+		privateMCP = msg.ProvenPrivateRoute
+	}
+	if id, err := strconv.ParseInt(msg.ChatID, 10, 64); err == nil && id > 0 && msg.ChatID == msg.UserID {
+		privateMCP = true
+	}
+	if a.diagnostics != nil {
+		ctx = diagnostics.WithService(ctx, a.diagnostics)
+		ctx = diagnostics.WithScope(ctx, diagnostics.Scope{})
+		// Only the resolved application principal may own personal history.
+		if privateMCP && msg.ResolvedUserID != "" {
+			boundCtx, bindErr := a.diagnostics.BindScope(ctx, diagnostics.Scope{OwnerID: msg.ResolvedUserID, CallerID: msg.ResolvedUserID, ConversationID: msg.ChatID, Domain: diagnostics.DomainPersonal, Private: true})
+			ctx = boundCtx
+			if bindErr != nil {
+				// An uncaptured generation permits transient observation only.
+				a.logger.Warn("diagnostic scope epoch unavailable")
+			}
+		}
+		var root diagnostics.Observation
+		ctx, root = diagnostics.Begin(ctx, diagnostics.FamilyRequest, "request")
+		rootCtx := ctx
+		defer func() { diagnostics.End(context.WithoutCancel(rootCtx), root, diagnostics.DefaultResult(turnErr)) }()
+	}
+	requestTrace := diagnostics.TraceFrom(ctx)
+	queueCtx, queueObservation := diagnostics.Begin(ctx, diagnostics.FamilyQueue, "conversation_admission")
+	ctx, stopConversation, lifecycleErr := a.beginConversation(queueCtx, msg.ChatID)
 	if lifecycleErr != nil {
+		finishQueueObservation(queueCtx, queueObservation, lifecycleErr)
 		return "", lifecycleErr
 	}
 	defer stopConversation()
@@ -207,10 +241,12 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	release, lockErr := a.lockConversation(ctx, msg.ChatID)
+	finishQueueObservation(ctx, queueObservation, lockErr)
 	if lockErr != nil {
 		return "", lockErr
 	}
 	defer release()
+	ctx = diagnostics.WithTrace(ctx, requestTrace)
 
 	if guardErr := a.guardConversation(ctx, msg.ChatID); guardErr != nil {
 		return "", guardErr
@@ -222,21 +258,8 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 
 	// Enrich context with caller identity for skills.
 	ctx = skill.WithChatID(ctx, msg.ChatID)
-	// Use resolved iulita user ID if available, otherwise fall back to platform user ID.
-	effectiveUserID := msg.ResolvedUserID
-	if effectiveUserID == "" {
-		effectiveUserID = msg.UserID
-	}
 	ctx = skill.WithUserID(ctx, effectiveUserID)
 	ctx = interact.WithTurnActor(ctx, interact.Actor{UserID: effectiveUserID, Channel: msg.ChannelType, ChannelInstance: msg.ChannelInstanceID, ExternalID: msg.UserID})
-	// MCP accepts only proven private legacy routes. Unknown channel formats fail closed.
-	privateMCP := msg.ChatID == "web:"+effectiveUserID
-	if msg.ChannelType == "telegram" {
-		privateMCP = msg.ProvenPrivateRoute
-	}
-	if id, err := strconv.ParseInt(msg.ChatID, 10, 64); err == nil && id > 0 && msg.ChatID == msg.UserID {
-		privateMCP = true
-	}
 	ctx = mcpclient.WithScope(ctx, mcpclient.Scope{OwnerID: effectiveUserID, CallerID: "main", ConversationID: msg.ChatID, Private: privateMCP})
 
 	// Inject user role for admin-gated skills.
@@ -268,6 +291,9 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 				}
 				if result.Terminal && !result.PendingApproval {
 					return a.finishResponse(ctx, msg.ChatID, effectiveUserID, result.Content, true, 0, nil)
+				}
+				if diagnosticFailure(result.Diagnostic) && !result.PendingApproval && a.explainDiagnostics() {
+					return a.finishResponse(ctx, msg.ChatID, effectiveUserID, diagnosticExplanation(ctx, result.Diagnostic), true, 0, nil)
 				}
 				response := i18n.T(ctx, "ApprovalExecuted", map[string]any{"Tool": pending.tc.Name, "Result": result.Content})
 				a.saveAssistantResponse(ctx, msg.ChatID, response)
@@ -313,7 +339,10 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 		Content:   security.RedactSensitiveText(content),
 		CreatedAt: time.Now(),
 	}
-	if err := a.store.SaveMessage(ctx, userMsg); err != nil {
+	storeCtx, storeObservation := diagnostics.Begin(ctx, diagnostics.FamilyStorage, "save_user_message")
+	storeErr := a.store.SaveMessage(storeCtx, userMsg)
+	diagnostics.End(storeCtx, storeObservation, storageDiagnosticResult(storeErr, true))
+	if err := storeErr; err != nil {
 		a.logger.Error("failed to save user message", zap.Error(err))
 		return "", err
 	}
@@ -353,7 +382,9 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 	if topicContext(msg) {
 		loadLimit = 0
 	}
-	history, err := a.store.GetHistory(ctx, msg.ChatID, loadLimit)
+	storeCtx, storeObservation = diagnostics.Begin(ctx, diagnostics.FamilyStorage, "read_history")
+	history, err := a.store.GetHistory(storeCtx, msg.ChatID, loadLimit)
+	diagnostics.End(storeCtx, storeObservation, storageDiagnosticResult(err, false))
 	for i := range history {
 		history[i].Content = security.RedactSensitiveText(history[i].Content)
 	}
@@ -696,6 +727,7 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 		// Telegram must classify a complete answer before any public delivery.
 		// Use streaming for the final call when no tools are expected.
 		useStreaming := a.streaming && a.streamSender != nil && len(req.Tools) == 0
+		llmCtx, llmObservation := diagnostics.Begin(ctx, diagnostics.FamilyLLM, "completion")
 		if sp, ok := a.provider.(llm.StreamingProvider); ok && useStreaming {
 			a.notifyStatus(ctx, msg.ChatID, channel.StatusEvent{Type: "stream_start"})
 			var editFn func(string)
@@ -711,7 +743,7 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 			}
 			if streamErr == nil {
 				var accumulated strings.Builder
-				lastResp, err = sp.CompleteStream(ctx, req, func(chunk string) {
+				lastResp, err = sp.CompleteStream(llmCtx, req, func(chunk string) {
 					accumulated.WriteString(chunk)
 					if accumulated.Len() >= 30 && a.guardConversation(ctx, msg.ChatID) == nil {
 						editFn(accumulated.String())
@@ -721,11 +753,13 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 					doneFn(lastResp.Content)
 				}
 			} else {
-				lastResp, err = a.provider.Complete(ctx, req)
+				lastResp, err = a.provider.Complete(llmCtx, req)
 			}
 		} else {
-			lastResp, err = a.provider.Complete(ctx, req)
+			lastResp, err = a.provider.Complete(llmCtx, req)
 		}
+		llmFailure := modelDiagnosticResult(err)
+		diagnostics.End(llmCtx, llmObservation, llmFailure)
 		if guardErr := a.guardConversation(ctx, msg.ChatID); guardErr != nil {
 			return "", guardErr
 		}
@@ -750,7 +784,10 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 				i-- // retry same iteration
 				continue
 			}
-			a.logger.Error("LLM completion failed", zap.Error(err), zap.Int("iteration", i))
+			a.logger.Error("LLM completion failed", zap.String("code", diagnosticCauseCode(llmFailure)), zap.Int("iteration", i))
+			if a.explainDiagnostics() {
+				return a.finishResponse(ctx, msg.ChatID, effectiveUserID, synthesisFailureExplanation(ctx, req.ToolExchanges, llmFailure), true, 0, req.ToolExchanges)
+			}
 			return "", err
 		}
 		compressedThisTurn = false
@@ -827,13 +864,14 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 		// Terminal operations are exclusive. Reject every call before running
 		// any tool (including reads/approvals), keeping the wire exchange valid.
 		if a.hasTerminalCall(lastResp.ToolCalls) && len(lastResp.ToolCalls) != 1 {
+			combined := terminalCombinedMessage(ctx, lastResp.ToolCalls)
 			if terminalReplan {
-				return a.finishResponse(ctx, msg.ChatID, effectiveUserID, i18n.T(ctx, "TranslationCombined"), true, 0, nil)
+				return a.finishResponse(ctx, msg.ChatID, effectiveUserID, combined, true, 0, nil)
 			}
 			terminalReplan = true
 			ex := llm.ToolExchange{AssistantText: lastResp.Content, ToolCalls: lastResp.ToolCalls, ReasoningContent: lastResp.ReasoningContent, ProfileID: lastResp.ProfileID}
 			for _, tc := range lastResp.ToolCalls {
-				ex.Results = append(ex.Results, llm.ToolResult{ToolCallID: tc.ID, IsError: true, Content: "error: translation must be the only tool in a batch; no calls were executed. Ask the user to separate translation and other actions."})
+				ex.Results = append(ex.Results, llm.ToolResult{ToolCallID: tc.ID, IsError: true, Content: combined})
 			}
 			req.ToolExchanges = append(req.ToolExchanges, ex)
 			continue
@@ -863,14 +901,16 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 					skipDedup = true
 				}
 			}
-			if cachedResult, isDup := ledger.IsDuplicate(tc); isDup && !skipDedup {
+			if cachedResult, isDup := ledger.DuplicateResult(tc); isDup && !skipDedup {
 				a.logger.Info("duplicate tool call, returning cached result",
 					zap.String("skill", tc.Name))
-				exchange.Results = append(exchange.Results, llm.ToolResult{
-					ToolCallID: tc.ID,
-					Content:    cachedResult,
-					IsError:    false,
-				})
+				exchange.Results = append(exchange.Results, cachedResult)
+				if tc.Name == requiredTool && !cachedResult.PendingApproval {
+					requiredToolSucceeded = a.requiredToolSatisfied(tc.Name, tc.Input, cachedResult)
+					if !requiredToolSucceeded && a.explainDiagnostics() {
+						return a.finishResponse(ctx, msg.ChatID, effectiveUserID, requiredDiagnosticExplanation(ctx, cachedResult.Diagnostic), true, 0, append(req.ToolExchanges, exchange))
+					}
+				}
 				continue
 			}
 
@@ -913,9 +953,20 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 			if guardErr := a.guardConversation(ctx, msg.ChatID); guardErr != nil {
 				return "", guardErr
 			}
+			if native := result.Diagnostic; native != nil && native.Validate() == nil && native.DispatchState == diagnostics.Dispatched &&
+				(native.Outcome == diagnostics.OutcomeUnknown || native.Outcome == diagnostics.OutcomePartial || a.explainDiagnostics() && (native.Outcome == diagnostics.OutcomeFailed || native.Outcome == diagnostics.OutcomeUnverified)) && (native.EffectState == diagnostics.EffectStateUnknown || native.EffectState == diagnostics.EffectPartial) {
+				// A further model/tool round must not replay an ambiguous effect,
+				// including a tool intentionally opting out of exploration dedup.
+				exchange.Results = append(exchange.Results, result)
+				return a.finishResponse(ctx, msg.ChatID, effectiveUserID, diagnosticExplanation(ctx, native), true, 0, append(req.ToolExchanges, exchange))
+			}
 			if response := mcpOutcomeBoundary(ctx, tc.Name, result); response != "" {
 				exchange.Results = append(exchange.Results, result)
 				return a.finishResponse(ctx, msg.ChatID, effectiveUserID, response, true, 0, append(req.ToolExchanges, exchange))
+			}
+			if tc.Name == requiredTool && !a.requiredToolSatisfied(tc.Name, tc.Input, result) && !result.PendingApproval && a.explainDiagnostics() {
+				exchange.Results = append(exchange.Results, result)
+				return a.finishResponse(ctx, msg.ChatID, effectiveUserID, requiredDiagnosticExplanation(ctx, result.Diagnostic), true, 0, append(req.ToolExchanges, exchange))
 			}
 			if terminal && !result.PendingApproval {
 				if requiredTool != "" && requiredTool != tc.Name && !requiredToolSucceeded {
@@ -923,7 +974,7 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 				}
 				return a.finishResponse(ctx, msg.ChatID, effectiveUserID, result.Content, true, 0, req.ToolExchanges)
 			}
-			if tc.Name == requiredTool && !result.IsError && !result.PendingApproval {
+			if tc.Name == requiredTool && a.requiredToolSatisfied(tc.Name, tc.Input, result) {
 				requiredToolSucceeded = true
 			}
 			if s, ok := a.registry.Get(tc.Name); ok {
@@ -971,9 +1022,21 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 	return "", fmt.Errorf("tool use loop exceeded %d iterations", maxIterations)
 }
 
-func (a *Assistant) executeSkill(ctx context.Context, chatID string, tc llm.ToolCall, iteration int) llm.ToolResult {
+func (a *Assistant) executeSkill(ctx context.Context, chatID string, tc llm.ToolCall, iteration int) (wireResult llm.ToolResult) {
+	var invocation *skill.Result
+	defer func() {
+		if invocation != nil {
+			wireResult.Diagnostic, wireResult.Observation = invocation.Diagnostic, invocation.Observation
+			return
+		}
+		attachAdmissionDiagnostic(ctx, tc.Name, &wireResult)
+	}()
 	denied := func() llm.ToolResult {
-		return llm.ToolResult{ToolCallID: tc.ID, IsError: true, Terminal: true, Content: "Conversation unavailable; operation not executed."}
+		message := "Conversation unavailable; operation not executed."
+		if invocation != nil {
+			message = "Conversation unavailable; operation result is not available."
+		}
+		return llm.ToolResult{ToolCallID: tc.ID, IsError: true, Terminal: true, Content: message}
 	}
 	if a.guardConversation(ctx, chatID) != nil {
 		return denied()
@@ -983,7 +1046,11 @@ func (a *Assistant) executeSkill(ctx context.Context, chatID string, tc llm.Tool
 	}
 
 	if a.isTerminalTool(tc.Name) && !channel.CapsFrom(ctx).Has(channel.CapVerbatim) {
-		return llm.ToolResult{ToolCallID: tc.ID, Content: i18n.T(ctx, "TranslationChannelUnavailable"), IsError: true, Terminal: true}
+		message := terminalErrorMessage(ctx, tc.Name, diagnostics.ErrUnavailable)
+		if tc.Name == "translate" {
+			message = i18n.T(ctx, "TranslationChannelUnavailable")
+		}
+		return llm.ToolResult{ToolCallID: tc.ID, Content: message, IsError: true, Terminal: true}
 	}
 	s, ok := a.registry.Get(tc.Name)
 	if !ok {
@@ -1056,13 +1123,9 @@ func (a *Assistant) executeSkill(ctx context.Context, chatID string, tc llm.Tool
 	if a.guardConversation(ctx, chatID) != nil {
 		return denied()
 	}
-	if rich, ok := s.(skill.ResultExecutor); ok {
-		var result skill.Result
-		result, err = rich.ExecuteResult(ctx, tc.Input)
-		output, verbatim = result.Text, result.Verbatim
-	} else {
-		output, err = s.Execute(ctx, tc.Input)
-	}
+	result, callErr := skill.Invoke(ctx, s, tc.Input)
+	invocation = &result
+	output, verbatim, err = result.Text, result.Verbatim, callErr
 	if a.guardConversation(ctx, chatID) != nil {
 		return denied()
 	}
@@ -1100,7 +1163,7 @@ func (a *Assistant) executeSkill(ctx context.Context, chatID string, tc llm.Tool
 	if err != nil && terminal {
 		// Only the stable category leaves a specialized operation boundary.
 		a.logger.Warn("terminal skill failed", zap.String("skill", tc.Name), zap.String("code", terminalErrorCode(err)))
-		return llm.ToolResult{ToolCallID: tc.ID, Content: translationErrorMessage(ctx, err), IsError: true, Terminal: true}
+		return llm.ToolResult{ToolCallID: tc.ID, Content: terminalErrorMessage(ctx, tc.Name, err), IsError: true, Terminal: true}
 	}
 	if err != nil {
 		a.logger.Error("skill execution failed", zap.String("skill", tc.Name), zap.String("error", security.RedactSensitiveText(err.Error())))
@@ -1661,7 +1724,10 @@ func (a *Assistant) saveAssistantResponse(ctx context.Context, chatID, content s
 		Content:   security.RedactSensitiveText(content),
 		CreatedAt: time.Now(),
 	}
-	if err := a.store.SaveMessage(ctx, assistantMsg); err != nil {
+	storeCtx, storeObservation := diagnostics.Begin(ctx, diagnostics.FamilyStorage, "save_assistant_message")
+	storeErr := a.store.SaveMessage(storeCtx, assistantMsg)
+	diagnostics.End(storeCtx, storeObservation, storageDiagnosticResult(storeErr, true))
+	if err := storeErr; err != nil {
 		a.logger.Error("failed to save assistant message", zap.Error(err))
 		return 0
 	}

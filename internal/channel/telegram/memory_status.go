@@ -35,7 +35,7 @@ func (c *Channel) handleRegisteredCommand(ctx context.Context, m *models.Message
 		return false
 	}
 	owner := msg.ResolvedUserID
-	if name == "/status" {
+	if name == "/status" || name == "/doctor" {
 		if owner == "" || !msg.ProvenPrivateRoute || m.From == nil || m.Chat.Type != models.ChatTypePrivate || m.From.ID != m.Chat.ID || msg.UserID != strconv.FormatInt(m.From.ID, 10) {
 			return true
 		}
@@ -47,8 +47,12 @@ func (c *Channel) handleRegisteredCommand(ctx context.Context, m *models.Message
 	commandCtx := i18n.WithLocale(ctx, i18n.ResolveLocale(msg.Locale, msg.LanguageCode))
 	commandCtx = skill.WithChatID(commandCtx, msg.ChatID)
 	commandCtx = skill.WithUserID(commandCtx, owner)
+	if name == "/doctor" {
+		commandCtx = doctorArgument(commandCtx, fields)
+		commandCtx = doctorDeliveryContext(commandCtx)
+	}
 	if response := fn(commandCtx, msg.ChatID); response != "" {
-		if name == "/status" {
+		if name == "/status" || name == "/doctor" {
 			c.sendWeatherText(commandCtx, msg.ChatID, owner, response)
 		} else {
 			c.sendResponse(m.Chat.ID, response, 0, m.MessageThreadID)

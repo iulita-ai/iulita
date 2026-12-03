@@ -23,6 +23,7 @@ import (
 	slackch "github.com/iulita-ai/iulita/internal/channel/slack"
 	"github.com/iulita-ai/iulita/internal/channel/telegram"
 	"github.com/iulita-ai/iulita/internal/channel/webchat"
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/eventbus"
 	"github.com/iulita-ai/iulita/internal/ratelimit"
@@ -524,11 +525,23 @@ func (m *Manager) SetBotPhoto(ctx context.Context, instanceID string, data []byt
 // SendMessage routes the message to the channel instance associated with chatID.
 // Falls back to the first running channel if no specific instance is found.
 func (m *Manager) SendMessage(ctx context.Context, chatID string, text string) error {
+	_, err := m.SendMessageDiagnostic(ctx, chatID, text)
+	return err
+}
+
+// SendMessageDiagnostic routes one send and preserves the selected transport's native proof.
+func (m *Manager) SendMessageDiagnostic(ctx context.Context, chatID, text string) (diagnostics.Result, error) {
+	callCtx, observation := diagnostics.Begin(ctx, diagnostics.FamilyDelivery, "send")
 	sender := m.senderFor(ctx, chatID)
 	if sender == nil {
-		return fmt.Errorf("no running channel available to send message to chat %s", chatID)
+		err := fmt.Errorf("no running channel available")
+		result := diagnostics.Result{Outcome: diagnostics.OutcomeBlocked, DispatchState: diagnostics.NotDispatched, EffectKind: diagnostics.EffectNone, EffectState: diagnostics.EffectStateNone, Verification: diagnostics.VerificationNotApplicable, Cause: &diagnostics.Cause{Category: diagnostics.CategoryConfiguration, Code: "delivery_unconfirmed"}}
+		diagnostics.End(callCtx, observation, result)
+		return result, err
 	}
-	return sender.SendMessage(ctx, chatID, text)
+	result, err := channel.SendMessageDiagnostic(callCtx, sender, chatID, text)
+	diagnostics.End(callCtx, observation, result)
+	return result, err
 }
 
 // StartStream opens a streaming session on the channel instance associated with chatID.

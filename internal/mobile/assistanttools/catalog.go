@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	httpengine "github.com/iulita-ai/iulita/internal/httpfetch"
 	"github.com/iulita-ai/iulita/internal/mcpclient"
 	"github.com/iulita-ai/iulita/internal/mobile/conversations"
@@ -38,8 +39,15 @@ type availability interface {
 
 // Catalog is evaluated at admission and before dispatch, not only at startup.
 func Catalog(registry *skill.Registry, memoryTriggers ...string) engine.CatalogFactory {
+	return CatalogWithDiagnostics(registry, nil, memoryTriggers...)
+}
+
+// CatalogWithDiagnostics preserves the reviewed catalog and native authority;
+// observation is scoped to the real mobile fence, never a legacy chat identity.
+func CatalogWithDiagnostics(registry *skill.Registry, service *diagnostics.Service, memoryTriggers ...string) engine.CatalogFactory {
 	memoryTriggers = append([]string(nil), memoryTriggers...)
 	return func(e *engine.Engine) engine.Catalog {
+		e.SetDiagnostics(service)
 		e.SelectRequiredTool = func(text string) string {
 			if skill.MatchMemoryTrigger(text, memoryTriggers) {
 				return "remember"
@@ -153,19 +161,22 @@ func Catalog(registry *skill.Registry, memoryTriggers ...string) engine.CatalogF
 						if json.Unmarshal(input, &in) != nil {
 							return "", engine.Rejection{}
 						}
-						return e.Repo.AccountKnowledge(ctx, f, engine.OperationID(ctx), name, in)
+						text, err := e.Repo.AccountKnowledge(ctx, f, engine.OperationID(ctx), name, in)
+						return reportMobileRepositoryResult(ctx, text, err, name == "remember" || name == "forget" || (name == "directives" && in.Action != "get"))
 					case "reminders":
 						var in conversations.ReminderInput
 						if json.Unmarshal(input, &in) != nil {
 							return "", engine.Rejection{}
 						}
-						return e.Repo.Reminders(ctx, f, engine.OperationID(ctx), in, conversations.ApprovalAuthority(engine.AuthorityFrom(ctx)))
+						text, err := e.Repo.Reminders(ctx, f, engine.OperationID(ctx), in, conversations.ApprovalAuthority(engine.AuthorityFrom(ctx)))
+						return reportMobileRepositoryResult(ctx, text, err, in.Action != "list")
 					case "session_search":
 						var in conversations.KnowledgeInput
 						if json.Unmarshal(input, &in) != nil {
 							return "", engine.Rejection{}
 						}
-						return e.Repo.SearchCurrentHistory(ctx, f, in.Query, in.Limit)
+						text, err := e.Repo.SearchCurrentHistory(ctx, f, in.Query, in.Limit)
+						return reportMobileRepositoryResult(ctx, text, err, false)
 					}
 					// Owner only. Deliberately no legacy ChatID or fallback identity.
 					ctx = skill.WithUserID(ctx, f.OwnerID)
@@ -188,6 +199,13 @@ func Catalog(registry *skill.Registry, memoryTriggers ...string) engine.CatalogF
 					if err == nil && callCtx.Err() != nil {
 						err = callCtx.Err()
 					}
+					// Normalize the native envelope before compacting/truncating the
+					// ordinary chat text; projection cannot reconstruct lost proof.
+					if reporter, ok := s.(skill.DiagnosticReporter); ok {
+						if capture, ok := ctx.Value(diagnosticCaptureKey{}).(*diagnosticCapture); ok {
+							capture.result = reporter.DiagnosticResult(callCtx, input, result, err)
+						}
+					}
 					if err != nil {
 						if ctx.Err() != nil {
 							return "", ctx.Err()
@@ -205,6 +223,7 @@ func Catalog(registry *skill.Registry, memoryTriggers ...string) engine.CatalogF
 							action = p.Actions[""]
 						}
 						if action.Effect == "read" {
+							reportMobileReadFailure(ctx, err)
 							return `{"status":"lookup_failed","message":"Account lookup failed; do not invent a result or infer that the phone is offline."}`, nil
 						}
 						return "", errors.New("account action outcome could not be verified")
@@ -225,6 +244,9 @@ func Catalog(registry *skill.Registry, memoryTriggers ...string) engine.CatalogF
 						out = append(out, t)
 					}
 				}
+			}
+			for i := range out {
+				out[i] = observeMobileTool(out[i], registry, service)
 			}
 			return out, nil
 		}

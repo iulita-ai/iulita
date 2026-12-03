@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -43,6 +44,47 @@ type TransportResult struct {
 	Truncated      bool
 	Dispatched     bool
 	ErrorCode      string
+	ErrorStage     string
+	ErrorHop       int
+}
+
+// ConnectionError deliberately contains only stable codes and a one-based hop.
+// Credentials, endpoint addresses and library error text never cross this boundary.
+type ConnectionError struct {
+	Code, Stage string
+	Hop         int
+}
+
+func (e *ConnectionError) Error() string { return "SSH connection failed: " + e.Code }
+
+var errHostKeyMismatch = errors.New("SSH host key does not match pinned trust")
+
+func connectionError(err error, fallback, stage string, hop int) error {
+	code := fallback
+	var dns *net.DNSError
+	var network net.Error
+	switch {
+	case errors.Is(err, errHostKeyMismatch):
+		code = "host_key_mismatch"
+	case errors.Is(err, context.Canceled):
+		code = "cancelled"
+	case errors.Is(err, context.DeadlineExceeded):
+		code = "connection_timeout"
+	case errors.As(err, &dns):
+		code = "dns_failed"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		code = "connection_refused"
+	case errors.As(err, &network) && network.Timeout():
+		code = "connection_timeout"
+	case stage == "handshake" && err != nil &&
+		strings.HasPrefix(err.Error(), "ssh: handshake failed: ssh: unable to authenticate, attempted methods [") &&
+		strings.HasSuffix(err.Error(), "], no supported methods remain"):
+		// x/crypto/ssh v0.58.0 has no exported client-auth rejection type.
+		// Recognize only its own terminal authentication failure, never generic
+		// handshake loss or remote server-provided descriptions.
+		code = "authentication_rejected"
+	}
+	return &ConnectionError{Code: code, Stage: stage, Hop: hop}
 }
 
 // NativeTransport performs no pooling, agent forwarding, PTY, or automatic retries.
@@ -92,7 +134,7 @@ func endpointConfig(e TransportEndpoint) (*ssh.ClientConfig, error) {
 				return nil
 			}
 		}
-		return errors.New("SSH host key does not match pinned trust")
+		return errHostKeyMismatch
 	}}, nil
 }
 
@@ -110,6 +152,11 @@ func (NativeTransport) Run(parent context.Context, req TransportRequest) (result
 	}
 	client, connection, e := ConnectNative(parent, req.Endpoints, req.Timeout)
 	if e != nil {
+		var cause *ConnectionError
+		if errors.As(e, &cause) {
+			result.ErrorStage, result.ErrorHop = cause.Stage, cause.Hop
+			return fail(cause.Code)
+		}
 		return fail("connect_failed")
 	}
 	defer closeTransport(connection)
@@ -206,19 +253,19 @@ func closeTransport(connection io.Closer) {
 // ConnectNative establishes pinned, authenticated multi-hop SSH connections.
 func ConnectNative(parent context.Context, endpoints []TransportEndpoint, timeout time.Duration) (*ssh.Client, io.Closer, error) {
 	if len(endpoints) < 1 || len(endpoints) > 4 {
-		return nil, nil, errors.New("invalid route")
+		return nil, nil, &ConnectionError{Code: "invalid_route", Stage: "configuration"}
 	}
 	configs := make([]*ssh.ClientConfig, len(endpoints))
 	seen := map[string]bool{}
 	for i, e := range endpoints {
 		config, configErr := endpointConfig(e)
 		if configErr != nil {
-			return nil, nil, fmt.Errorf("invalid_configuration")
+			return nil, nil, &ConnectionError{Code: "invalid_configuration", Stage: "configuration", Hop: i + 1}
 		}
 		configs[i] = config
 		address := net.JoinHostPort(e.Address, strconv.Itoa(e.Port))
 		if seen[address] {
-			return nil, nil, fmt.Errorf("route_cycle")
+			return nil, nil, &ConnectionError{Code: "route_cycle", Stage: "configuration", Hop: i + 1}
 		}
 		seen[address] = true
 	}
@@ -226,7 +273,7 @@ func ConnectNative(parent context.Context, endpoints []TransportEndpoint, timeou
 		timeout = 60 * time.Second
 	}
 	if timeout > time.Hour {
-		return nil, nil, fmt.Errorf("invalid_timeout")
+		return nil, nil, &ConnectionError{Code: "invalid_timeout", Stage: "configuration"}
 	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
 
@@ -238,7 +285,7 @@ func ConnectNative(parent context.Context, endpoints []TransportEndpoint, timeou
 	}()
 	root, e := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(endpoints[0].Address, strconv.Itoa(endpoints[0].Port)))
 	if e != nil {
-		return nil, nil, fmt.Errorf("connect_failed")
+		return nil, nil, connectionError(e, "connect_failed", "connect", 1)
 	}
 
 	defer func() {
@@ -260,7 +307,7 @@ func ConnectNative(parent context.Context, endpoints []TransportEndpoint, timeou
 		connectDeadline = deadline
 	}
 	if e = root.SetDeadline(connectDeadline); e != nil {
-		return nil, nil, fmt.Errorf("connect_failed")
+		return nil, nil, connectionError(e, "connect_failed", "connect", 1)
 	}
 	var clients []*ssh.Client
 	connection := root
@@ -270,28 +317,31 @@ func ConnectNative(parent context.Context, endpoints []TransportEndpoint, timeou
 			hopDeadline = connectDeadline
 		}
 		if e = root.SetDeadline(hopDeadline); e != nil {
-			return nil, nil, fmt.Errorf("connect_failed")
+			return nil, nil, connectionError(e, "connect_failed", "connect", i+1)
 		}
 		address := net.JoinHostPort(ep.Address, strconv.Itoa(ep.Port))
 		if i > 0 {
 			connection, e = clients[i-1].Dial("tcp", address)
 			if e != nil {
-				return nil, nil, fmt.Errorf("jump_failed")
+				return nil, nil, connectionError(e, "jump_failed", "jump", i+1)
 			}
 		}
 		clientConn, channels, requests, handshakeErr := ssh.NewClientConn(connection, address, configs[i])
 		if handshakeErr != nil {
 			closeTransport(root)
 			closeTransport(connection)
-			return nil, nil, fmt.Errorf("handshake_failed")
+			if ctx.Err() != nil {
+				handshakeErr = ctx.Err()
+			}
+			return nil, nil, connectionError(handshakeErr, "handshake_failed", "handshake", i+1)
 		}
 		clients = append(clients, ssh.NewClient(clientConn, channels, requests))
 	}
 	if e = root.SetDeadline(time.Time{}); e != nil {
-		return nil, nil, fmt.Errorf("connect_failed")
+		return nil, nil, connectionError(e, "connect_failed", "connect", len(endpoints))
 	}
 	if ctx.Err() != nil {
-		return nil, nil, fmt.Errorf("cancelled")
+		return nil, nil, connectionError(ctx.Err(), "cancelled", "connect", len(endpoints))
 	}
 	success = true
 	return clients[len(clients)-1], &nativeConnection{root: root, clients: clients, cancel: cancel, done: watchDone}, nil

@@ -312,6 +312,11 @@ func (s *Store) isKnownKey(key string) bool {
 
 // restartOnlyKeys are keys that cannot be hot-reloaded and require a restart.
 var restartOnlyKeys = map[string]bool{
+	"diagnostics.observe.enabled":                  true,
+	"diagnostics.persist.enabled":                  true,
+	"diagnostics.explain.enabled":                  true,
+	"diagnostics.active.enabled":                   true,
+	"diagnostics.recovery.enabled":                 true,
 	"telegram.business_live_writes":                true,
 	"telegram.business_daily_financial_operations": true,
 	"telegram.business_daily_stars":                true,

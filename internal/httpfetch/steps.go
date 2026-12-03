@@ -2,12 +2,15 @@ package httpfetch
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/iulita-ai/iulita/internal/web"
@@ -352,10 +355,28 @@ func classifyTransportError(method string, err error) (outcome Outcome, code str
 	if errors.Is(err, context.DeadlineExceeded) {
 		return OutcomeTimedOut, "timeout"
 	}
-	if !isSafeMethod(method) {
-		return OutcomeOutcomeUnknown, "transport_error_after_send"
+	// Retain typed connection evidence before the public error is sanitized.
+	// This describes the observed failure without granting replay authority.
+	code = "transport_error"
+	var dns *net.DNSError
+	var unknown x509.UnknownAuthorityError
+	var hostname x509.HostnameError
+	var invalid x509.CertificateInvalidError
+	switch {
+	case errors.As(err, &dns):
+		code = "dns_failed"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		code = "tcp_refused"
+	case errors.As(err, &unknown), errors.As(err, &hostname), errors.As(err, &invalid):
+		code = "tls_validation_failed"
 	}
-	return OutcomeTransportError, "transport_error"
+	if !isSafeMethod(method) {
+		if code == "transport_error" {
+			code = "transport_error_after_send"
+		}
+		return OutcomeOutcomeUnknown, code
+	}
+	return OutcomeTransportError, code
 }
 
 // sanitizeTransportErr strips URLs (userinfo, query, path) from error text —

@@ -17,6 +17,7 @@ import (
 
 	"github.com/iulita-ai/iulita/internal/agent"
 	"github.com/iulita-ai/iulita/internal/channel"
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/eventbus"
 	"github.com/iulita-ai/iulita/internal/llm"
@@ -75,13 +76,14 @@ type agentJobPayload struct {
 // user-owned jobs it runs a full agentic loop (tools + user memory) scoped to the
 // owning user; legacy admin-global jobs (UserID == "") run as a bare prompt.
 type AgentJobHandler struct {
-	remote   *remoteaccess.Service
-	store    storage.Repository
-	provider llm.Provider
-	registry *skill.Registry
-	bus      *eventbus.Bus
-	sender   channel.MessageSender
-	logger   *zap.Logger
+	diagnostics *diagnostics.Service
+	remote      *remoteaccess.Service
+	store       storage.Repository
+	provider    llm.Provider
+	registry    *skill.Registry
+	bus         *eventbus.Bus
+	sender      channel.MessageSender
+	logger      *zap.Logger
 }
 
 // NewAgentJobHandler constructs the handler. provider should be the routing
@@ -92,6 +94,9 @@ func NewAgentJobHandler(store storage.Repository, provider llm.Provider, registr
 
 // SetRemoteAccess attaches the shared owner-scoped SSH dispatcher.
 func (h *AgentJobHandler) SetRemoteAccess(s *remoteaccess.Service) { h.remote = s }
+
+// SetDiagnostics attaches passive evidence without changing job authority or retries.
+func (h *AgentJobHandler) SetDiagnostics(s *diagnostics.Service) { h.diagnostics = s }
 
 // RemoteRunbookPromptPrefix selects deterministic typed SSH scheduling without an LLM.
 const RemoteRunbookPromptPrefix = "iulita-ssh-runbook-v1:"
@@ -146,10 +151,22 @@ func (h *AgentJobHandler) runRemote(ctx context.Context, p agentJobPayload) (str
 func (h *AgentJobHandler) Type() string { return TaskTypeAgentJob }
 
 // Handle runs one firing of an agent job.
-func (h *AgentJobHandler) Handle(ctx context.Context, payload string) (string, error) {
+func (h *AgentJobHandler) Handle(ctx context.Context, payload string) (output string, handleErr error) {
 	var p agentJobPayload
 	if err := json.Unmarshal([]byte(payload), &p); err != nil {
 		return "", fmt.Errorf("invalid payload: %w", err)
+	}
+	if h.diagnostics != nil && p.UserID != "" && p.DeliveryChatID != "" {
+		// The repository independently checks current owner/route/generation.
+		bound, bindErr := h.diagnostics.BindScope(ctx, diagnostics.Scope{OwnerID: p.UserID, CallerID: p.UserID, ConversationID: p.DeliveryChatID, Domain: diagnostics.DomainPersonal, Private: true})
+		ctx = bound
+		if bindErr != nil {
+			h.logger.Debug("diagnostic scope unavailable for scheduled firing")
+		}
+		ctx = diagnostics.WithTrace(ctx, diagnostics.Trace{Source: "scheduler"})
+		var observation diagnostics.Observation
+		ctx, observation = diagnostics.Begin(ctx, diagnostics.FamilyScheduler, "agent_job")
+		defer func() { diagnostics.End(ctx, observation, diagnostics.DefaultResult(handleErr)) }()
 	}
 
 	validate := func() error {
@@ -215,8 +232,20 @@ func (h *AgentJobHandler) Handle(ctx context.Context, payload string) (string, e
 	}
 	if p.DeliveryChatID != "" && h.sender != nil {
 		msg := fmt.Sprintf("**%s**\n\n%s", p.JobName, content)
-		if sendErr := h.sender.SendMessage(ctx, p.DeliveryChatID, msg); sendErr != nil {
+		deliveryCtx, delivery := diagnostics.Begin(ctx, diagnostics.FamilyDelivery, "send")
+		proof, sendErr := channel.SendMessageDiagnostic(deliveryCtx, h.sender, p.DeliveryChatID, msg)
+		if sendErr != nil {
 			h.logger.Error("failed to deliver agent job result", zap.Int64("job_id", p.JobID), zap.Error(sendErr))
+			proof.Cause = &diagnostics.Cause{Category: diagnostics.CategoryUnknown, Code: "delivery_unconfirmed"}
+		}
+		diagnostics.End(deliveryCtx, delivery, proof)
+		if sendErr != nil {
+			// Keep the firing terminal: a queue retry would repeat the completed
+			// computation and any native actions in it merely to resend a reply.
+			return `{"status":"completed","delivery":"unconfirmed"}`, nil
+		}
+		if !proof.Confirmed(diagnostics.VerifyProviderAck) {
+			return `{"status":"completed","delivery":"unverified"}`, nil
 		}
 	}
 

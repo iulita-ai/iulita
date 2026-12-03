@@ -164,6 +164,8 @@ type Execution struct {
 	FinishedAt    time.Time `json:"finished_at"`
 	ExitCode      *int      `json:"exit_code,omitempty"`
 	ErrorCode     string    `json:"error_code,omitempty"`
+	ErrorStage    string    `json:"error_stage,omitempty"`
+	ErrorHop      int       `json:"error_hop,omitempty"`
 	Truncated     bool      `json:"truncated"`
 	StdoutBytes   int       `json:"stdout_bytes"`
 	StderrBytes   int       `json:"stderr_bytes"`
@@ -1040,6 +1042,8 @@ func (s *Service) executeWithTransport(ctx context.Context, sc Scope, req Execut
 	x.FinishedAt = time.Now()
 	x.ExitCode = result.ExitCode
 	x.ErrorCode = result.ErrorCode
+	x.ErrorStage = result.ErrorStage
+	x.ErrorHop = result.ErrorHop
 	x.Truncated = result.Truncated
 	x.StdoutBytes = len(result.Stdout)
 	x.StderrBytes = len(result.Stderr)

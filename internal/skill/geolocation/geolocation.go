@@ -234,6 +234,7 @@ func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error
 			return s.geocode(ctx, strings.TrimSpace(in.Query))
 		}
 	default:
+		geolocationDiagnostic(ctx, "invalid")
 		return fmt.Sprintf("Unknown action %q — use action=\"geocode\" for place-name lookups.", in.Action), nil
 	}
 
@@ -249,14 +250,17 @@ func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error
 
 	// Validate and reject non-public IPs to prevent SSRF.
 	if msg := validatePublicIP(ip); msg != "" {
+		geolocationDiagnostic(ctx, "invalid")
 		return msg, nil
 	}
 
 	result, err := s.geoLookup(ctx, ip)
 	if err != nil {
+		geolocationDiagnostic(ctx, "error")
 		return fmt.Sprintf("Unable to determine location for IP %s: %s. The service may be temporarily unavailable.", ip, err), nil
 	}
 
+	geolocationDiagnostic(ctx, "ok")
 	return formatResult(result), nil
 }
 
@@ -570,9 +574,11 @@ func (s *Skill) geocode(ctx context.Context, query string) (string, error) {
 	enabled := s.geocodeEnabled
 	s.mu.RUnlock()
 	if !enabled {
+		geolocationDiagnostic(ctx, "disabled")
 		return "Place-name lookup (geocoding) is turned off on this server.", nil
 	}
 	if query == "" {
+		geolocationDiagnostic(ctx, "invalid")
 		return "No place name given to geocode.", nil
 	}
 	start := time.Now()
@@ -666,6 +672,7 @@ func (s *Skill) geocode(ctx context.Context, query string) (string, error) {
 
 // publishGeocode emits the geocode observability event (nil-bus safe).
 func (s *Skill) publishGeocode(ctx context.Context, outcome string) {
+	geolocationDiagnostic(ctx, outcome)
 	if s.bus == nil {
 		return
 	}

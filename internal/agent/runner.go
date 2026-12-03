@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/iulita-ai/iulita/internal/channel"
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/eventbus"
 	"github.com/iulita-ai/iulita/internal/llm"
@@ -25,6 +27,7 @@ const maxSpecSystemPrompt = 4000
 // the tools assigned to the agent type.
 type Runner struct {
 	executionGuard func(context.Context) error
+	diagnostics    *diagnostics.Service
 	provider       llm.Provider
 	registry       *skill.Registry
 	notifier       channel.StatusNotifier
@@ -59,6 +62,10 @@ func (r *Runner) SetUserID(userID string) {
 	r.userID = userID
 }
 
+// SetDiagnostics attaches passive diagnostics for standalone runner entrypoints.
+// Nested runners inherit the authenticated scope and root trace from context.
+func (r *Runner) SetDiagnostics(service *diagnostics.Service) { r.diagnostics = service }
+
 // SetExecutionGuard attaches live authorization for a scheduled run. Set it
 // before Run; each runner owns its callback and does not mutate other runners.
 func (r *Runner) SetExecutionGuard(guard func(context.Context) error) { r.executionGuard = guard }
@@ -75,8 +82,16 @@ func (r *Runner) checkExecution(ctx context.Context) error {
 // Run executes the sub-agent and returns a result.
 // sharedTokens is a shared atomic counter decremented by each sub-agent's token usage.
 // A nil sharedTokens pointer means no shared budget is tracked.
-func (r *Runner) Run(ctx context.Context, spec AgentSpec, budget Budget, sharedTokens *atomic.Int64) AgentResult {
+func (r *Runner) Run(ctx context.Context, spec AgentSpec, budget Budget, sharedTokens *atomic.Int64) (result AgentResult) {
 	start := time.Now()
+	if r.diagnostics != nil {
+		ctx = diagnostics.WithService(ctx, r.diagnostics)
+	}
+	trace := diagnostics.TraceFrom(ctx)
+	trace.Source = "subagent"
+	ctx = diagnostics.WithTrace(ctx, trace)
+	ctx, observation := diagnostics.Begin(ctx, diagnostics.FamilyAgent, "run")
+	defer func() { diagnostics.End(ctx, observation, diagnostics.DefaultResult(result.Err)) }()
 
 	// Ensure a per-turn taint holder exists so the search→post interlock works on
 	// entry points that bypass the conversation loop (e.g. agent jobs). Idempotent:
@@ -84,7 +99,7 @@ func (r *Runner) Run(ctx context.Context, spec AgentSpec, budget Budget, sharedT
 	if !skill.HasTurnTaint(ctx) {
 		ctx = skill.WithTurnTaint(ctx)
 	}
-	result := AgentResult{
+	result = AgentResult{
 		ID:   spec.ID,
 		Type: spec.Type,
 	}
@@ -170,14 +185,16 @@ turnLoop:
 		}
 
 		var err error
-		lastResp, err = r.provider.Complete(ctx, req)
+		callCtx, callObservation := diagnostics.Begin(ctx, diagnostics.FamilyLLM, "completion")
+		lastResp, err = r.provider.Complete(callCtx, req)
+		diagnostics.End(callCtx, callObservation, llm.DiagnosticResult(err))
 		if guardErr := r.checkExecution(ctx); guardErr != nil {
 			result.Err = guardErr
 			executionStopped = true
 			break
 		}
 		if err != nil {
-			result.Err = fmt.Errorf("LLM call failed (turn %d): %w", turn, err)
+			result.Err = fmt.Errorf("LLM call failed (turn %d)", turn)
 			break
 		}
 
@@ -256,6 +273,16 @@ turnLoop:
 				break turnLoop
 			}
 			exchange.Results = append(exchange.Results, toolResult)
+			if service := diagnostics.ServiceFrom(ctx); service != nil && service.ExplainEnabled() && toolResult.Diagnostic != nil {
+				switch toolResult.Diagnostic.Outcome {
+				case diagnostics.OutcomeFailed, diagnostics.OutcomeUnknown, diagnostics.OutcomePartial, diagnostics.OutcomeCancelled:
+					// A failed/ambiguous native action is evidence, not an invitation
+					// to repeat a mutation in the next model round.
+					result.Output = diagnostics.RenderResult(*toolResult.Diagnostic, "en")
+					result.Err = errors.New("tool operation did not complete successfully")
+					break turnLoop
+				}
+			}
 		}
 
 		req.ToolExchanges = append(req.ToolExchanges, exchange)
@@ -351,7 +378,18 @@ func (r *Runner) executeTool(ctx context.Context, tc llm.ToolCall) llm.ToolResul
 	}
 	return result
 }
-func (r *Runner) executeToolChecked(ctx context.Context, tc llm.ToolCall) (llm.ToolResult, error) {
+func (r *Runner) executeToolChecked(ctx context.Context, tc llm.ToolCall) (wireResult llm.ToolResult, executionErr error) {
+	var invocation *skill.Result
+	defer func() {
+		if invocation != nil {
+			wireResult.Diagnostic, wireResult.Observation = invocation.Diagnostic, invocation.Observation
+			return
+		}
+		native := diagnostics.Result{Outcome: diagnostics.OutcomeBlocked, DispatchState: diagnostics.NotDispatched, EffectKind: diagnostics.EffectNone, EffectState: diagnostics.EffectStateNone, Verification: diagnostics.VerificationNotApplicable, Cause: &diagnostics.Cause{Category: diagnostics.CategoryPolicy, Code: "access_unavailable"}}
+		callCtx, observation := diagnostics.Begin(ctx, diagnostics.FamilyForTool(tc.Name), "admission")
+		finished := diagnostics.End(callCtx, observation, native)
+		wireResult.Diagnostic, wireResult.Observation = &native, &finished
+	}()
 	denied := func(err error) (llm.ToolResult, error) {
 		return llm.ToolResult{ToolCallID: tc.ID, IsError: true, Content: "error: execution no longer authorized"}, err
 	}
@@ -391,7 +429,9 @@ func (r *Runner) executeToolChecked(ctx context.Context, tc llm.ToolCall) (llm.T
 	if err := r.checkExecution(ctx); err != nil {
 		return denied(err)
 	}
-	output, err := s.Execute(ctx, tc.Input)
+	result, err := skill.Invoke(ctx, s, tc.Input)
+	invocation = &result
+	output := result.Text
 	if guardErr := r.checkExecution(ctx); guardErr != nil {
 		return denied(guardErr)
 	}
@@ -415,10 +455,10 @@ func (r *Runner) executeToolChecked(ctx context.Context, tc llm.ToolCall) (llm.T
 
 	if err != nil {
 		r.logger.Error("sub-agent: skill execution failed",
-			zap.String("skill", tc.Name), zap.Error(err))
+			zap.String("skill", tc.Name))
 		return llm.ToolResult{
 			ToolCallID: tc.ID,
-			Content:    fmt.Sprintf("error: %v", err),
+			Content:    "error: tool operation failed",
 			IsError:    true,
 		}, nil
 	}

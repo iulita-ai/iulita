@@ -71,7 +71,27 @@ func (s *Store) ListUsers(ctx context.Context) ([]domain.User, error) {
 }
 
 func (s *Store) DeleteUser(ctx context.Context, id string) error {
-	_, err := s.db.NewDelete().Model((*domain.User)(nil)).Where("id = ?", id).Exec(ctx)
+	err := s.runWriteTransaction(ctx, func(ctx context.Context, tx bun.IDB) error {
+		exists, e := tableExists(ctx, tx, "diagnostic_operations")
+		if e != nil {
+			return e
+		}
+		if exists {
+			// Keep an opaque terminal fence even if an administrator later
+			// reuses the deleted UUID. Old queued observations cannot revive it.
+			if _, e = tx.ExecContext(ctx, `INSERT OR IGNORE INTO diagnostic_owner_tombstones(owner_id) VALUES(?)`, id); e != nil {
+				return e
+			}
+			if _, e = tx.ExecContext(ctx, `DELETE FROM diagnostic_operations WHERE owner_id=?`, id); e != nil {
+				return e
+			}
+			if _, e = tx.ExecContext(ctx, `UPDATE diagnostic_controls SET ciphertext='',reserved_bytes=length(id)+length(owner_id)+length(conversation_id)+length(scope_key)+length(run_id)+512 WHERE owner_id=?`, id); e != nil {
+				return e
+			}
+		}
+		_, e = tx.NewDelete().Model((*domain.User)(nil)).Where("id = ?", id).Exec(ctx)
+		return e
+	})
 	if err != nil {
 		return fmt.Errorf("deleting user: %w", err)
 	}

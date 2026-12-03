@@ -61,6 +61,7 @@ import (
 	"github.com/iulita-ai/iulita/internal/skill/craft"
 	"github.com/iulita-ai/iulita/internal/skill/datetime"
 	"github.com/iulita-ai/iulita/internal/skill/delegate"
+	diagnoseskill "github.com/iulita-ai/iulita/internal/skill/diagnose"
 	"github.com/iulita-ai/iulita/internal/skill/directives"
 	"github.com/iulita-ai/iulita/internal/skill/exchange"
 	"github.com/iulita-ai/iulita/internal/skill/filesummary"
@@ -532,6 +533,12 @@ func main() {
 		log.Fatalf("invalid config: %v", validationErr)
 	}
 
+	diagnosticService, diagnosticErr := bootstrapDiagnostics(ctx, cfg, cfgStore, store, encryptor)
+	if diagnosticErr != nil {
+		logger.Fatal("diagnostics configuration rejected", zap.Error(diagnosticErr))
+	}
+	defer closeDiagnostics(diagnosticService, logger)
+
 	// Auth service — always created so dashboard login works (including setup mode).
 	{
 		tokenExpiry := 24 * time.Hour
@@ -564,6 +571,7 @@ func main() {
 		}
 
 		dashSrv := dashboard.New(dashboard.Config{
+			Diagnostics:  diagnosticService,
 			Address:      address,
 			Store:        store,
 			StaticFS:     staticFS,
@@ -587,6 +595,7 @@ func main() {
 		logger.Info("shutdown signal received")
 		closeModelRuntime(modelManager, logger)
 		bus.Shutdown()
+		closeDiagnostics(diagnosticService, logger)
 		if err := store.Close(); err != nil {
 			logger.Error("failed to close storage", zap.Error(err))
 		}
@@ -936,6 +945,7 @@ func main() {
 
 	// Skills
 	registry := skill.NewRegistry()
+	registry.Register(diagnoseskill.New(diagnosticService))
 	registry.Register(askuser.New())
 
 	var caps []string
@@ -1543,6 +1553,7 @@ func main() {
 
 	// Assistant
 	asst := assistant.New(llmProvider, store, registry, cfg.App.SystemPrompt, cfg.App.DefaultTimezone, cfg.Claude.ContextWindow, logger)
+	asst.SetDiagnostics(diagnosticService)
 	asst.SetModelInfo(primaryModel, primaryProvider)
 	// Extended skill deadlines (HTTP consent waits, downloads) stay cancellable
 	// by application shutdown instead of detaching from everything.
@@ -2040,6 +2051,7 @@ func main() {
 				reqs, in, out, in+out)
 		})
 		tg.RegisterStatusCommand()
+		tg.RegisterDoctorCommand(diagnosticService)
 		tg.RegisterCommand("/help", "Show available commands", func(_ context.Context, _ string) string {
 			var names []string
 			for _, s := range registry.EnabledSkills() {
@@ -2070,7 +2082,7 @@ func main() {
 		if err != nil || accountPath != settings.AccountDB {
 			logger.Fatal("mobile account database mismatch")
 		}
-		service, err := mobileruntime.NewWithCatalog(ctx, settings, cfg.Mobile, browseroauth.PasswordAccounts{Users: store}, routingProvider, cfg.App.SystemPrompt, version.String(), assistanttools.Catalog(registry, cfg.Skills.Memory.Triggers...), mobileexternal.Adapter{Store: store, Sender: mgr})
+		service, err := mobileruntime.NewWithCatalog(ctx, settings, cfg.Mobile, browseroauth.PasswordAccounts{Users: store}, routingProvider, cfg.App.SystemPrompt, version.String(), assistanttools.CatalogWithDiagnostics(registry, diagnosticService, cfg.Skills.Memory.Triggers...), mobileexternal.Adapter{Store: store, Sender: mgr})
 		if err != nil {
 			logger.Fatal("mobile runtime initialization failed")
 		}
@@ -2187,6 +2199,7 @@ func main() {
 	}, logger)
 	agentJobWorker.SetEventBus(bus)
 	sshJobHandler := handlers.NewAgentJobHandler(store, llmProvider, registry, bus, mgr, logger)
+	sshJobHandler.SetDiagnostics(diagnosticService)
 	sshJobHandler.SetRemoteAccess(remoteAccessService)
 	agentJobWorker.Register(sshJobHandler)
 	wg.Add(1)
@@ -2269,6 +2282,7 @@ func main() {
 			dashSkillMgr = &extSkillMgrAdapter{mgr: extMgr}
 		}
 		dashSrv := dashboard.New(dashboard.Config{
+			Diagnostics:       diagnosticService,
 			Address:           cfg.Server.Address,
 			Store:             store,
 			Registry:          registry,
@@ -2363,6 +2377,7 @@ func main() {
 	}
 
 	// Phase 7: Close storage last (after all components have stopped).
+	closeDiagnostics(diagnosticService, logger)
 	if err := store.Close(); err != nil {
 		logger.Error("failed to close storage", zap.Error(err))
 	}

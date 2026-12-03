@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"errors"
 	"time"
+
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 )
 
 // AttemptMetadata binds an adapter to immutable profile identity. No prompt,
@@ -24,6 +26,7 @@ type Attempt struct {
 	Status                                string
 	Usage                                 Usage
 	UsageAvailable, ChargeUnknown, Cached bool
+	Diagnostic                            *diagnostics.Result `json:"-"`
 }
 
 // AttemptObserver consumes an attempt without prompts, reasoning or credentials.
@@ -122,5 +125,17 @@ func (p *ObservingProvider) record(ctx context.Context, req Request, resp *Respo
 		resp.Usage = Usage{}
 	}
 	resp.UsageObserved = true
+	native := DiagnosticResult(err)
+	native.UsageAttemptRef = a.AttemptID
+	a.Diagnostic = &native
+	if diagnostics.ServiceFrom(ctx) != nil {
+		action := "provider_request"
+		if a.Cached {
+			action = "cached_completion"
+			native.DispatchState = diagnostics.NotDispatched
+		}
+		callCtx, observation := diagnostics.BeginAt(ctx, diagnostics.FamilyLLM, action, a.StartedAt)
+		diagnostics.End(callCtx, observation, native)
+	}
 	p.observe(context.WithoutCancel(ctx), a)
 }

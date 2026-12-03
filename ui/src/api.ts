@@ -931,7 +931,33 @@ export interface ImportUploadResult {
   finished_at?: string
 }
 
+export interface DiagnosticObservation {
+  attempt_id: string
+  root_id: string
+  parent_attempt_id?: string
+  family: string
+  action: string
+  observed_at: string
+  observation_quality: string
+  result: {
+    outcome: string
+    dispatch_state: string
+    effect_state: string
+    verification: string
+    verification_scope?: string
+    cause?: { category: string; code: string; stage?: string; hop?: number; root_cause_known: boolean }
+    facts?: { key: string; number?: number; bool?: boolean; code?: string }[]
+  }
+}
+export interface DiagnosticPage { items: DiagnosticObservation[]; next_cursor?: string; observation_quality: string }
+
 export const api = {
+  getDiagnostics: (conversation = '', cursor = '', domain = 'personal') => {
+    const query = new URLSearchParams({ domain })
+    if (conversation) query.set('conversation_id', conversation)
+    if (cursor) query.set('cursor', cursor)
+    return get<DiagnosticPage>('/api/diagnostics?' + query.toString())
+  },
   // Auth
   login: (username: string, password: string) =>
     publicPost<LoginResponse>('/api/auth/login', { username, password }),
