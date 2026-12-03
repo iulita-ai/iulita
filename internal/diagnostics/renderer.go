@@ -62,6 +62,8 @@ func RenderResult(result Result, locale string) string {
 	if r.Cause != nil {
 		if ru {
 			switch r.Cause.Code {
+			case "ssh_tool_not_invoked":
+				message = "Проверка SSH не выполнена: модель не вызвала нужный инструмент в этом запросе. Данных для вывода о состоянии сервера или кластера нет."
 			case "ssh_request_invalid":
 				message = "Запрос SSH отклонён: неверные параметры команды или времени ожидания."
 			case "ssh_route_unavailable":
@@ -131,6 +133,8 @@ func RenderResult(result Result, locale string) string {
 			}
 		} else {
 			switch r.Cause.Code {
+			case "ssh_tool_not_invoked":
+				message = "The SSH check was not performed: the model did not invoke the required tool in this request. There is no evidence for a conclusion about server or cluster health."
 			case "ssh_request_invalid":
 				message = "The SSH request was rejected because command or timeout parameters are invalid."
 			case "ssh_route_unavailable":
