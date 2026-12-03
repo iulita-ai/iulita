@@ -103,9 +103,9 @@ func (o *OpenAI) Transcribe(ctx context.Context, audio []byte, format string) (s
 
 	if resp.StatusCode != http.StatusOK {
 		if hasRequestGuard(ctx) {
-			return "", errGuardedTranscription
+			return "", &responseError{status: resp.StatusCode, cause: errGuardedTranscription}
 		}
-		return "", fmt.Errorf("transcription API error %d: %s", resp.StatusCode, string(respBody))
+		return "", &responseError{status: resp.StatusCode, cause: fmt.Errorf("transcription API error %d: %s", resp.StatusCode, string(respBody))}
 	}
 
 	var result struct {

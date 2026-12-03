@@ -1,6 +1,8 @@
 package console
 
 import (
+	"context"
+
 	"github.com/iulita-ai/iulita/internal/channel"
 	"github.com/iulita-ai/iulita/internal/skill/interact"
 )
@@ -16,6 +18,7 @@ type statusMsg channel.StatusEvent
 
 // responseMsg delivers a non-streaming response.
 type responseMsg struct {
+	ctx  context.Context
 	text string
 	err  error
 }
@@ -36,4 +39,17 @@ type compactResultMsg struct {
 type promptMsg struct {
 	question string
 	options  []interact.Option
+}
+
+// guardedStreamMsg keeps local UI publication attached to its original authority.
+type guardedStreamMsg struct {
+	ctx   context.Context
+	text  string
+	final bool
+}
+
+// guardedProactiveMsg preserves cancellation and epoch until local publication.
+type guardedProactiveMsg struct {
+	ctx  context.Context
+	text string
 }

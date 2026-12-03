@@ -45,6 +45,7 @@ func (s *Store) EnsureTelegramBusiness(ctx context.Context) error {
 	for _, statement := range []string{
 		`CREATE TABLE IF NOT EXISTS telegram_business_connections (instance_id TEXT NOT NULL, bot_id BIGINT NOT NULL, connection_id TEXT NOT NULL, owner_id TEXT NOT NULL, revision BIGINT NOT NULL, metadata TEXT NOT NULL, payload TEXT NOT NULL, updated_at DATETIME NOT NULL, PRIMARY KEY(instance_id,bot_id,connection_id))`,
 		`CREATE INDEX IF NOT EXISTS telegram_business_owner ON telegram_business_connections(owner_id,instance_id,bot_id,connection_id)`,
+		`CREATE INDEX IF NOT EXISTS telegram_business_diagnostic_scope ON telegram_business_connections(owner_id,json_extract(metadata,'$.connection.diagnostic_id')) WHERE json_valid(metadata)`,
 		`CREATE TABLE IF NOT EXISTS telegram_business_poll (instance_id TEXT NOT NULL, bot_id BIGINT NOT NULL, next_offset BIGINT NOT NULL DEFAULT 0, updated_at DATETIME NOT NULL, lease_owner TEXT NOT NULL DEFAULT '', lease_until DATETIME NOT NULL, PRIMARY KEY(instance_id,bot_id))`,
 		`CREATE TABLE IF NOT EXISTS telegram_business_poll_entries (instance_id TEXT NOT NULL, bot_id BIGINT NOT NULL, update_id BIGINT NOT NULL, payload TEXT NOT NULL, created_at DATETIME NOT NULL, PRIMARY KEY(instance_id,bot_id,update_id))`,
 		`CREATE TABLE IF NOT EXISTS telegram_business_budget_usage (scope_key TEXT NOT NULL, day TEXT NOT NULL, attempts BIGINT NOT NULL, input_tokens BIGINT NOT NULL, output_tokens BIGINT NOT NULL, cost_micros BIGINT NOT NULL, PRIMARY KEY(scope_key,day))`,
@@ -228,6 +229,7 @@ func businessMetadata(state *business.State) (*business.State, error) {
 	c := state.Connection
 	metadata := &business.State{
 		Connection: business.Connection{
+			DiagnosticID: c.DiagnosticID, DiagnosticGeneration: c.DiagnosticGeneration,
 			RemoteConnection: business.RemoteConnection{Key: c.Key, OwnerTelegramID: c.OwnerTelegramID, OwnerChatID: c.OwnerChatID, Enabled: c.Enabled, Rights: c.Rights, ObservedAt: c.ObservedAt},
 			OwnerID:          c.OwnerID, Epoch: c.Epoch, ControlUpdateID: c.ControlUpdateID, DeliveryGeneration: c.DeliveryGeneration,
 			VerifiedAt: c.VerifiedAt, Paused: c.Paused, RestoreGeneration: c.RestoreGeneration, Quarantined: c.Quarantined,
@@ -260,7 +262,7 @@ func businessMetadata(state *business.State) (*business.State, error) {
 		if p == nil {
 			return nil, business.ErrDenied
 		}
-		peer := &business.Peer{ID: p.ID, Policy: businessPolicyMetadata(p.Policy), Revision: p.Revision, LastIncomingAt: p.LastIncomingAt, ReplayAfter: p.ReplayAfter, AutoRevision: p.AutoRevision, AutoClaim: p.AutoClaim, OwnerDraftRevision: p.OwnerDraftRevision, ProcessRevision: p.ProcessRevision}
+		peer := &business.Peer{DiagnosticID: p.DiagnosticID, DiagnosticGeneration: p.DiagnosticGeneration, ID: p.ID, Policy: businessPolicyMetadata(p.Policy), Revision: p.Revision, LastIncomingAt: p.LastIncomingAt, ReplayAfter: p.ReplayAfter, AutoRevision: p.AutoRevision, AutoClaim: p.AutoClaim, OwnerDraftRevision: p.OwnerDraftRevision, ProcessRevision: p.ProcessRevision}
 		peer.LastMediaOmitted = p.LastMediaOmitted
 		// Only closed content-free processing codes belong in plaintext metadata.
 		// Arbitrary provider/error text remains forbidden here.
@@ -567,6 +569,9 @@ func (r *TelegramBusinessRepository) update(ctx context.Context, key business.Ke
 			} else if state.Connection.OwnerSecurityEpoch != ownerEpoch {
 				return business.ErrStale
 			}
+		}
+		if diagnosticErr := bindBusinessDiagnosticScopes(ctx, db, &before, state); diagnosticErr != nil {
+			return diagnosticErr
 		}
 		metadata, err := businessMetadata(state)
 		if err != nil {

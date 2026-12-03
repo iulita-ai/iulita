@@ -3,7 +3,10 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/iulita-ai/iulita/internal/domain"
@@ -21,7 +24,12 @@ type EmbedFunc func(ctx context.Context, texts []string) ([][]float32, error)
 
 // Store implements storage.Repository using SQLite via bun.
 type Store struct {
+	diagnosticHeadroomMu sync.RWMutex
+	diagnosticHeadroom   *diagnosticHeadroomGuard
+	diagnosticClosed     bool
+	diagnosticMemory     bool
 	db                   *bun.DB
+	diagnosticDB         *bun.DB
 	securityReservations *semaphore.Weighted
 	writeReservations    *semaphore.Weighted
 	halfLifeDays         float64   // temporal decay half-life for memory ranking
@@ -70,8 +78,8 @@ func New(path string) (*Store, error) {
 	ctx := context.Background()
 
 	// Enable WAL mode for concurrent read/write support.
-	if _, err := db.ExecContext(ctx, `PRAGMA journal_mode=WAL`); err != nil {
-		return nil, fmt.Errorf("enabling WAL mode: %w", err)
+	if _, walErr := db.ExecContext(ctx, `PRAGMA journal_mode=WAL`); walErr != nil {
+		return nil, fmt.Errorf("enabling WAL mode: %w", walErr)
 	}
 
 	// Performance tuning: safe with WAL mode, significant speedup.
@@ -82,12 +90,21 @@ func New(path string) (*Store, error) {
 		`PRAGMA temp_store=MEMORY`,  // temp tables in RAM (faster FTS5, sorts)
 	}
 	for _, p := range pragmas {
-		if _, err := db.ExecContext(ctx, p); err != nil {
-			return nil, fmt.Errorf("setting pragma %q: %w", p, err)
+		if _, pragmaErr := db.ExecContext(ctx, p); pragmaErr != nil {
+			return nil, fmt.Errorf("setting pragma %q: %w", p, pragmaErr)
 		}
 	}
 
-	return &Store{db: db, securityReservations: semaphore.NewWeighted(1), writeReservations: semaphore.NewWeighted(1)}, nil
+	// This separate, single-connection pool shares the same database but never
+	// changes the ordinary pool's five-second busy handler. Diagnostic writes
+	// are optional observations and must yield promptly to native authority.
+	diagnosticSQL, err := sql.Open(sqliteshim.ShimName, strings.Replace(dsn, "busy_timeout(5000)", "busy_timeout(25)", 1))
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("opening diagnostic sqlite pool: %w", err), db.Close())
+	}
+	diagnosticSQL.SetMaxOpenConns(1)
+	diagnosticSQL.SetMaxIdleConns(1)
+	return &Store{db: db, diagnosticDB: bun.NewDB(diagnosticSQL, sqlitedialect.New()), securityReservations: semaphore.NewWeighted(1), writeReservations: semaphore.NewWeighted(1), diagnosticMemory: path == ":memory:"}, nil
 }
 
 func (s *Store) RunMigrations(ctx context.Context) error {
@@ -528,7 +545,7 @@ func (s *Store) RunMigrations(ctx context.Context) error {
 		s.db.ExecContext(ctx, stmt)
 	}
 
-	return nil
+	return s.migrateDiagnostics(ctx)
 }
 
 func (s *Store) SaveMessage(ctx context.Context, msg *domain.ChatMessage) error {
@@ -592,14 +609,19 @@ func (s *Store) GetHistoryBefore(ctx context.Context, chatID string, beforeID in
 	return msgs, nil
 }
 
+// ClearHistory erases conversation history and invalidates late diagnostic writes
+// in the same canonical lifecycle transaction.
 func (s *Store) ClearHistory(ctx context.Context, chatID string) error {
 	if err := domain.CheckLegacyChatID(chatID); err != nil {
 		return err
 	}
-	_, err := s.db.NewDelete().
-		Model((*domain.ChatMessage)(nil)).
-		Where("chat_id = ?", chatID).
-		Exec(ctx)
+	err := s.runWriteTransaction(ctx, func(ctx context.Context, tx bun.IDB) error {
+		if e := invalidateDiagnosticConversation(ctx, tx, chatID); e != nil {
+			return e
+		}
+		_, e := tx.NewDelete().Model((*domain.ChatMessage)(nil)).Where("chat_id = ?", chatID).Exec(ctx)
+		return e
+	})
 	if err != nil {
 		return fmt.Errorf("clearing history: %w", err)
 	}
@@ -620,6 +642,12 @@ func (s *Store) DeleteMessagesBefore(ctx context.Context, chatID string, beforeI
 	return nil
 }
 
+// Close stops the diagnostic probe and closes both SQLite connection pools.
 func (s *Store) Close() error {
-	return s.db.Close()
+	s.closeDiagnosticHeadroom()
+	var diagnosticErr error
+	if s.diagnosticDB != nil {
+		diagnosticErr = s.diagnosticDB.Close()
+	}
+	return errors.Join(diagnosticErr, s.db.Close())
 }

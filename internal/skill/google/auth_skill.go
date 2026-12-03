@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+
 	"github.com/iulita-ai/iulita/internal/skill"
 )
 
@@ -72,9 +74,13 @@ type authInput struct {
 	Value  string `json:"value"`
 }
 
-func (s *AuthSkill) Execute(ctx context.Context, input json.RawMessage) (string, error) {
+// Execute validates and performs the native action with bounded diagnostic evidence.
+func (s *AuthSkill) Execute(ctx context.Context, input json.RawMessage) (nativeText string, nativeErr error) {
+	ctx, finishNative := skill.NativeAction(ctx, s.Name(), input)
+	defer func() { finishNative(nativeErr) }()
 	var in authInput
 	if err := json.Unmarshal(input, &in); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("invalid input: %w", err)
 	}
 
@@ -88,22 +94,26 @@ func (s *AuthSkill) Execute(ctx context.Context, input json.RawMessage) (string,
 		return s.handleListAccounts(ctx, userID)
 	case "upload_credentials":
 		if role != "admin" {
+			skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "access_unavailable")
 			return "Only admin users can upload credentials.", nil
 		}
 		return s.handleUploadCredentials(ctx, userID)
 	case "set_credentials_file":
 		if role != "admin" {
+			skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "access_unavailable")
 			return "Only admin users can modify credentials configuration.", nil
 		}
 		return s.handleSetCredentialsFile(ctx, in.Value, userID)
 	case "set_scopes":
 		if role != "admin" {
+			skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "access_unavailable")
 			return "Only admin users can modify scope configuration.", nil
 		}
 		return s.handleSetScopes(ctx, in.Value, userID)
 	case "get_config":
 		return s.handleGetConfig()
 	default:
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return fmt.Sprintf("Unknown action %q. Use: status, list_accounts, upload_credentials, set_credentials_file, set_scopes, get_config.", in.Action), nil
 	}
 }
@@ -138,6 +148,7 @@ func (s *AuthSkill) handleStatus(ctx context.Context, userID string) (string, er
 func (s *AuthSkill) handleUploadCredentials(ctx context.Context, userID string) (string, error) {
 	docs := skill.DocumentsFrom(ctx)
 	if len(docs) == 0 {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "No file attached. Please send a Google credentials JSON file as a document attachment.", nil
 	}
 
@@ -152,16 +163,19 @@ func (s *AuthSkill) handleUploadCredentials(ctx context.Context, userID string) 
 		}
 	}
 	if data == nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "No JSON file found in attachments. Please send a .json credentials file.", nil
 	}
 
 	// Validate it's a Google credentials file.
 	credType, err := detectCredentialType(data)
 	if err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return fmt.Sprintf("File %q is not a valid Google credentials JSON: %v", filename, err), nil
 	}
 
 	if s.dataDir == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryConfiguration, "not_configured")
 		return "Data directory not configured. Cannot save uploaded file.", nil
 	}
 
@@ -195,6 +209,7 @@ func (s *AuthSkill) handleUploadCredentials(ctx context.Context, userID string) 
 
 func (s *AuthSkill) handleListAccounts(ctx context.Context, userID string) (string, error) {
 	if userID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "access_unavailable")
 		return "No user context available.", nil
 	}
 	return s.client.AccountInfo(ctx, userID)
@@ -202,19 +217,23 @@ func (s *AuthSkill) handleListAccounts(ctx context.Context, userID string) (stri
 
 func (s *AuthSkill) handleSetCredentialsFile(ctx context.Context, path, userID string) (string, error) {
 	if path == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "Please provide a file path in the 'value' field.", nil
 	}
 	if s.cfgStore == nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryConfiguration, "not_configured")
 		return "Config store not available. Set the file path manually in config.toml under skills.google.credentials_file.", nil
 	}
 
 	// Validate file exists and is readable JSON.
 	data, err := os.ReadFile(path)
 	if err != nil {
+		skill.NativeFailure(ctx, err)
 		return fmt.Sprintf("Cannot read file %q: %v\nPlease check the path and try again.", path, err), nil
 	}
 	credType, err := detectCredentialType(data)
 	if err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return fmt.Sprintf("File %q is not a valid Google credentials JSON: %v", path, err), nil
 	}
 
@@ -235,15 +254,18 @@ func (s *AuthSkill) handleSetCredentialsFile(ctx context.Context, path, userID s
 
 func (s *AuthSkill) handleSetScopes(ctx context.Context, value, userID string) (string, error) {
 	if value == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "Please provide a scope preset (readonly, readwrite, full) or a JSON array of scope URLs in the 'value' field.", nil
 	}
 	if s.cfgStore == nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryConfiguration, "not_configured")
 		return "Config store not available. Set scopes manually in config.toml under skills.google.scopes.", nil
 	}
 
 	// Validate the input parses.
 	scopes := ParseScopesConfig(value)
 	if len(scopes) == 0 {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "Could not parse scopes. Use a preset name (readonly, readwrite, full) or a JSON array of URLs.", nil
 	}
 

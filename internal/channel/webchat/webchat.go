@@ -4,6 +4,7 @@ package webchat
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"sync"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/iulita-ai/iulita/internal/auth"
 	"github.com/iulita-ai/iulita/internal/bookmark"
 	"github.com/iulita-ai/iulita/internal/channel"
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 )
 
 // wsIncomingMessage is the JSON structure received from the browser.
@@ -54,6 +56,7 @@ type wsOutgoingMessage struct {
 
 // Channel implements channel.InputChannel and channel.StreamingSender for web chat.
 type Channel struct {
+	diagnostics *diagnostics.Service
 	instanceID  string
 	logger      *zap.Logger
 	bookmarkSvc bookmark.Service // nil = no bookmark feature
@@ -250,7 +253,11 @@ func (c *Channel) processMessage(ctx context.Context, conn *websocket.Conn, msg 
 	if ctx.Err() != nil {
 		return
 	}
+	msg.ChannelType = "web"
+	msg.ProvenPrivateRoute = msg.ResolvedUserID != "" && msg.ChatID == "web:"+msg.ResolvedUserID
+	ctx, request := channel.BeginDiagnosticRequest(ctx, c.diagnostics, msg)
 	response, err := handler(ctx, msg)
+	defer request.Finish(err)
 	if ctx.Err() != nil {
 		return
 	}
@@ -260,13 +267,15 @@ func (c *Channel) processMessage(ctx context.Context, conn *websocket.Conn, msg 
 	}
 
 	msgIDStr := strconv.FormatInt(time.Now().UnixNano(), 10)
-	c.sendToConn(conn, wsOutgoingMessage{
-		Type:      "message",
-		Text:      response,
-		MessageID: msgIDStr,
-		Timestamp: time.Now().Format(time.RFC3339),
+	sendErr := channel.DiagnosticDelivery(ctx, "websocket_final", func(context.Context) (bool, error) {
+		if !c.sendToConn(conn, wsOutgoingMessage{Type: "message", Text: response, MessageID: msgIDStr, Timestamp: time.Now().Format(time.RFC3339)}) {
+			return false, fmt.Errorf("websocket unavailable")
+		}
+		return false, nil // Socket acceptance does not prove client receipt.
 	})
-	c.cacheMessage(msgIDStr, msg.ChatID, response)
+	if sendErr == nil {
+		c.cacheMessage(msgIDStr, msg.ChatID, response)
+	}
 }
 
 func (c *Channel) sendToConn(conn *websocket.Conn, msg wsOutgoingMessage) bool {
@@ -390,21 +399,19 @@ func (c *Channel) Start(ctx context.Context, handler channel.MessageHandler) err
 }
 
 // SendMessage sends a message to a web chat client.
-func (c *Channel) SendMessage(_ context.Context, chatID string, text string) error {
-	c.mu.RLock()
-	conn, ok := c.clients[chatID]
-	c.mu.RUnlock()
-
-	if !ok {
-		return nil // client not connected, skip
-	}
-
-	c.sendToConn(conn, wsOutgoingMessage{
-		Type:      "message",
-		Text:      text,
-		Timestamp: time.Now().Format(time.RFC3339),
+func (c *Channel) SendMessage(ctx context.Context, chatID, text string) error {
+	return channel.DiagnosticDelivery(ctx, "websocket_proactive", func(context.Context) (bool, error) {
+		c.mu.RLock()
+		conn, ok := c.clients[chatID]
+		c.mu.RUnlock()
+		if !ok {
+			return false, fmt.Errorf("websocket unavailable")
+		}
+		if !c.sendToConn(conn, wsOutgoingMessage{Type: "message", Text: text, Timestamp: time.Now().Format(time.RFC3339)}) {
+			return false, fmt.Errorf("websocket unavailable")
+		}
+		return false, nil
 	})
-	return nil
 }
 
 // NotifyStatus sends a processing status update to a specific chat client.
@@ -431,7 +438,7 @@ func (c *Channel) NotifyStatus(_ context.Context, chatID string, event channel.S
 }
 
 // StartStream sends an initial placeholder and returns edit/done functions.
-func (c *Channel) StartStream(_ context.Context, chatID string, _ int) (func(string), func(string), error) {
+func (c *Channel) StartStream(ctx context.Context, chatID string, _ int) (edit, done func(string), resultErr error) {
 	c.mu.RLock()
 	conn, ok := c.clients[chatID]
 	c.mu.RUnlock()
@@ -443,6 +450,9 @@ func (c *Channel) StartStream(_ context.Context, chatID string, _ int) (func(str
 	msgIDStr := strconv.FormatInt(time.Now().UnixNano(), 10)
 
 	editFn := func(text string) {
+		if channel.GuardDiagnosticDelivery(ctx) != nil {
+			return
+		}
 		c.sendToConn(conn, wsOutgoingMessage{
 			Type:      "stream_edit",
 			Text:      text,
@@ -452,14 +462,19 @@ func (c *Channel) StartStream(_ context.Context, chatID string, _ int) (func(str
 	}
 
 	doneFn := func(text string) {
-		c.sendToConn(conn, wsOutgoingMessage{
-			Type:      "stream_done",
-			Text:      text,
-			MessageID: msgIDStr,
-			Timestamp: time.Now().Format(time.RFC3339),
+		sendErr := channel.DiagnosticDelivery(ctx, "websocket_stream_final", func(context.Context) (bool, error) {
+			if !c.sendToConn(conn, wsOutgoingMessage{Type: "stream_done", Text: text, MessageID: msgIDStr, Timestamp: time.Now().Format(time.RFC3339)}) {
+				return false, fmt.Errorf("websocket unavailable")
+			}
+			return false, nil
 		})
-		c.cacheMessage(msgIDStr, chatID, text)
+		if sendErr == nil {
+			c.cacheMessage(msgIDStr, chatID, text)
+		}
 	}
 
 	return editFn, doneFn, nil
 }
+
+// SetDiagnostics attaches private request observation before channel startup.
+func (c *Channel) SetDiagnostics(service *diagnostics.Service) { c.diagnostics = service }

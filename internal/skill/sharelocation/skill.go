@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+
 	"go.uber.org/zap"
 
 	"github.com/iulita-ai/iulita/internal/channel"
@@ -94,9 +96,12 @@ type shareInput struct {
 
 // Execute resolves one share attempt. It returns model-facing strings and nil
 // errors so the LLM tool loop never retries (slackpost postError pattern).
-func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (nativeText string, nativeErr error) {
+	ctx, finishNative := skill.NativeAction(ctx, s.Name(), raw)
+	defer func() { finishNative(nativeErr) }()
 	var in shareInput
 	if err := json.Unmarshal(raw, &in); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("invalid input: %w", err)
 	}
 	in.Title = strings.TrimSpace(in.Title)
@@ -104,6 +109,7 @@ func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error
 
 	if in.Latitude == nil || in.Longitude == nil {
 		s.publish(ctx, kindOf(in), outcomeInvalid)
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "Invalid coordinates (latitude and longitude are both required). Ask the user to double-check the place.", nil
 	}
 	lat, lon := *in.Latitude, *in.Longitude
@@ -111,11 +117,13 @@ func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error
 
 	if err := channel.ValidateCoords(lat, lon); err != nil {
 		s.publish(ctx, kindOf(in), outcomeInvalid)
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return fmt.Sprintf("Invalid coordinates (%s). Ask the user to double-check the place.", err), nil
 	}
 	// Exactly (0,0) is the null island artifact — meaningless as a shared place.
 	if lat == 0 && lon == 0 {
 		s.publish(ctx, kindOf(in), outcomeInvalid)
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "Invalid coordinates (0, 0 is not a real place). Ask the user to double-check the place.", nil
 	}
 
@@ -126,6 +134,7 @@ func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error
 			zap.String("chat_id", chatID),
 			zap.String("kind", kindOf(in)),
 			zap.String("pattern", pattern))
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "policy_denied")
 		return "I won't send that — the place name or address looks like it contains a credential or secret.", nil
 	}
 
@@ -135,6 +144,7 @@ func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error
 	// contexts) and missing seam fail soft to the map link.
 	if s.sender == nil || chatID == "" || !s.sender.CanSendLocations(chatID) {
 		s.publish(ctx, kindOf(in), outcomeFallback)
+		skill.NativeBlocked(ctx, diagnostics.CategoryConfiguration, "execution_unavailable")
 		return "This chat does not support native map pins. Include this map link in your reply verbatim, as a plain URL on its own line (do NOT wrap it in a markdown link — some terminals drop link URLs): " + link, nil
 	}
 
@@ -161,15 +171,22 @@ func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error
 			s.logger.Warn("location send cap reached for chat, serving map link instead",
 				zap.String("chat_id", chatID),
 				zap.String("kind", kindOf(in)))
+			skill.NativeBlocked(ctx, diagnostics.CategoryRateLimit, "provider_rate_limited")
 			return fmt.Sprintf("Location send limit reached for this chat (%d per hour). Tell the user, and include this map link instead — as a plain URL on its own line, never inside a markdown link: ", telegramch.MaxLocationSendsPerHour) + link, nil
 		}
 		s.logger.Error("native location send failed, falling back to map link",
 			zap.String("chat_id", chatID),
 			zap.String("kind", kindOf(in)),
 			zap.Error(err))
+		skill.NativeFailure(ctx, err)
 		return "Sending the native pin failed, so include this map link in your reply verbatim, as a plain URL on its own line (do NOT wrap it in a markdown link — some terminals drop link URLs): " + link, nil
 	}
 
+	if msgID <= 0 {
+		skill.NativeIncomplete(ctx)
+		return "The native pin acknowledgement was unavailable.", nil
+	}
+	skill.NativeProof(ctx, diagnostics.VerifyProviderAck, diagnostics.EffectRemoteWrite, "native-delivery-ack-v1")
 	s.publish(ctx, kindOf(in), outcomeSent)
 	if in.Title != "" && in.Address != "" {
 		return fmt.Sprintf("Native venue card sent above (message %d) showing %q and its address. Do not repeat the full address verbatim in your reply.", msgID, in.Title), nil

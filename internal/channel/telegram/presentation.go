@@ -40,7 +40,7 @@ func (c *Channel) sendVerbatimResponse(ctx context.Context, chatID int64, text s
 		if len(threadID) > 0 {
 			params.MessageThreadID = threadID[0]
 		}
-		message, err := c.bot.SendMessage(ctx, params)
+		message, err := c.sendTelegramMessage(ctx, params)
 		if err != nil {
 			// Do not expose provider errors or retry a sensitive response as a
 			// public message when ephemeral delivery fails.

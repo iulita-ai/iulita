@@ -7,6 +7,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+
 	"github.com/iulita-ai/iulita/internal/security"
 )
 
@@ -208,7 +210,15 @@ func knownStory(st *State, id int) bool {
 func (s *Service) CreateDraft(ctx context.Context, scope Scope, text string) (*Draft, error) {
 	return s.createDraft(ctx, scope, text, nil)
 }
-func (s *Service) createDraft(ctx context.Context, scope Scope, text string, expected *uint64) (*Draft, error) {
+func (s *Service) createDraft(ctx context.Context, scope Scope, text string, expected *uint64) (draftResult *Draft, resultErr error) {
+	ctx, observation := s.beginDiagnostic(ctx, scope, "create_draft")
+	defer func() {
+		var proof *diagnostics.Result
+		if draftResult != nil && resultErr == nil {
+			proof = businessStoredProof(draftResult.ID)
+		}
+		observation.finish(resultErr, proof)
+	}()
 	if strings.TrimSpace(text) == "" || len(text) > 4000 || !utf8.ValidString(text) || scope.PeerID <= 0 {
 		return nil, ErrDenied
 	}
@@ -248,7 +258,9 @@ func (s *Service) createDraft(ctx context.Context, scope Scope, text string, exp
 }
 
 // Prepare persists a complete exact intent; it never calls a Telegram action.
-func (s *Service) Prepare(ctx context.Context, in PrepareInput) (*Action, error) {
+func (s *Service) Prepare(ctx context.Context, in PrepareInput) (actionResult *Action, resultErr error) {
+	ctx, observation := s.beginDiagnostic(ctx, in.Scope, "prepare")
+	defer func() { observation.finish(resultErr, businessActionProof(actionResult)) }()
 	if in.Scope.validate() != nil {
 		return nil, ErrDenied
 	}
@@ -380,7 +392,9 @@ func (s *Service) Prepare(ctx context.Context, in PrepareInput) (*Action, error)
 }
 
 // Approve consumes one exact authenticated owner approval step, without sending.
-func (s *Service) Approve(ctx context.Context, in ApprovalInput) (*Action, error) {
+func (s *Service) Approve(ctx context.Context, in ApprovalInput) (actionResult *Action, resultErr error) {
+	ctx, observation := s.beginDiagnostic(ctx, in.Scope, "approve")
+	defer func() { observation.finish(resultErr, businessActionProof(actionResult)) }()
 	var out Action
 	e := s.update(ctx, in.Scope.Key, func(st *State) error {
 		if checkErr := s.owner(st, in.Scope); checkErr != nil {
@@ -410,6 +424,8 @@ func (s *Service) Approve(ctx context.Context, in ApprovalInput) (*Action, error
 // Execute claims once under the persisted epoch before dispatch. An ambiguous
 // transport result or a crash after this claim is never automatically replayed.
 func (s *Service) Execute(ctx context.Context, scope Scope, id string) (result *Action, resultErr error) {
+	ctx, observation := s.beginDiagnostic(ctx, scope, "execute")
+	defer func() { observation.finish(resultErr, businessActionProof(result)) }()
 	started := time.Now()
 	defer func() { s.observeResult("execute", "", started, resultErr) }()
 	if !s.options.LiveWrites {

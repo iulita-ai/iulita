@@ -2,6 +2,7 @@ package telegram
 
 import (
 	"context"
+	"errors"
 	"time"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -128,9 +129,20 @@ func (c *Channel) sendRichQuoteReply(ctx context.Context, target channel.Telegra
 	if renderErr != nil {
 		return false
 	}
-	sent, err := c.bot.SendRichMessage(ctx, &bot.SendRichMessageParams{ChatID: target.ChatID, MessageThreadID: target.ThreadID, RichMessage: rendered, ReplyParameters: reply, ReplyMarkup: markup})
+	var sent *models.Message
+	err := channel.DiagnosticDelivery(ctx, "telegram_rich_send", func(work context.Context) (bool, error) {
+		var sendErr error
+		sent, sendErr = c.bot.SendRichMessage(work, &bot.SendRichMessageParams{ChatID: target.ChatID, MessageThreadID: target.ThreadID, RichMessage: rendered, ReplyParameters: reply, ReplyMarkup: markup})
+		if errors.Is(sendErr, bot.ErrorBadRequest) || errors.Is(sendErr, bot.ErrorForbidden) {
+			sendErr = channel.RejectedDelivery(sendErr)
+		}
+		return sendErr == nil && sent != nil && sent.ID > 0, sendErr
+	})
 	if err != nil {
-		return false
+		return !errors.Is(err, bot.ErrorBadRequest)
+	}
+	if sent == nil || sent.ID == 0 {
+		return true
 	}
 	if c.sentMsgs != nil {
 		c.sentMsgs.record(target.ChatID, sent.ID, response, target.ThreadID)

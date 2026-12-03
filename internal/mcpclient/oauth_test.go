@@ -218,3 +218,44 @@ func TestDisconnectCancelsPendingOAuthRefresh(t *testing.T) {
 		t.Fatal("disconnect did not cancel refresh")
 	}
 }
+
+func TestMCPRefreshPersistsPendingBeforeTokenDispatchAndBlocksRestart(t *testing.T) {
+	fixture, connection, _ := oauthFixture(t)
+	fixture.s.mu.Lock()
+	stored := fixture.s.connections[connection.ID]
+	stored.OAuth = &OAuthBinding{Issuer: "https://auth.fixture.example", ClientID: "client", Resource: connection.Endpoint, TokenEndpoint: "https://auth.fixture.example/token", RefreshToken: "synthetic-refresh", Expiry: time.Now().Add(-time.Hour)}
+	stored.AuthMode = "oauth"
+	stored.AuthState = "valid"
+	fixture.s.mu.Unlock()
+	sends := 0
+	fixture.s.protocol = &SDKProtocol{Transport: authRoundTrip(func(*http.Request) (*http.Response, error) {
+		sends++
+		record, err := fixture.repo.GetMCPRecord(context.Background(), fixture.sc.OwnerID, connection.ID, "connection")
+		if err != nil {
+			t.Fatal(err)
+		}
+		plain, err := fixture.vault.OpenPrivate(record.Payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var persisted storedConnection
+		if err = json.Unmarshal([]byte(plain), &persisted); err != nil {
+			t.Fatal(err)
+		}
+		if persisted.AuthState != "refresh_pending" {
+			t.Fatalf("rotating token dispatched without durable pending fence: %s", persisted.AuthState)
+		}
+		return nil, io.ErrUnexpectedEOF
+	})}
+	if err := fixture.s.RefreshAuth(context.Background(), fixture.sc, connection.ID); err == nil {
+		t.Fatal("lost response became success")
+	}
+	// Emulate reloaded pending state at the crash point: retry must fail before HTTP.
+	fixture.s.mu.Lock()
+	fixture.s.connections[connection.ID].AuthState = "refresh_pending"
+	fixture.s.refreshing = map[string]chan struct{}{}
+	fixture.s.mu.Unlock()
+	if err := fixture.s.RefreshAuth(context.Background(), fixture.sc, connection.ID); err == nil || sends != 1 {
+		t.Fatalf("pending refresh replayed sends=%d err=%v", sends, err)
+	}
+}

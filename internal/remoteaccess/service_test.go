@@ -60,6 +60,9 @@ func (t *testTransport) Run(ctx context.Context, _ TransportRequest) (TransportR
 	return TransportResult{Dispatched: true, ExitCode: &code, Stdout: []byte("SECRET-CANARY")}, nil
 }
 func setupService(t *testing.T) (*Service, Scope, ExecuteRequest, *testTransport) {
+	return setupServiceForOwner(t, "owner")
+}
+func setupServiceForOwner(t *testing.T, owner string) (*Service, Scope, ExecuteRequest, *testTransport) {
 	t.Helper()
 	crypto, e := config.NewEncryptor(make([]byte, 32))
 	if e != nil {
@@ -72,7 +75,7 @@ func setupService(t *testing.T) (*Service, Scope, ExecuteRequest, *testTransport
 		t.Fatal(e)
 	}
 	t.Cleanup(func() { s.Close() })
-	sc := Scope{"owner", "ssh_exec"}
+	sc := Scope{owner, "ssh_exec"}
 	pub, _, _ := ed25519.GenerateKey(rand.Reader)
 	pk, _ := ssh.NewPublicKey(pub)
 	v, e := s.PutServer(sc, Server{Address: "127.0.0.1", Port: 22, HostKeys: []string{string(ssh.MarshalAuthorizedKey(pk))}, TrustSource: "console", Enabled: true})

@@ -15,6 +15,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+
 	"github.com/iulita-ai/iulita/internal/skill"
 )
 
@@ -49,20 +51,27 @@ func (s *Skill) Description() string {
 func (s *Skill) InputSchema() json.RawMessage {
 	return json.RawMessage(`{"type":"object","properties":{"attachment_index":{"type":"integer","minimum":0,"description":"Zero-based index of the PDF attachment, defaults to 0"}},"additionalProperties":false}`)
 }
-func (s *Skill) Execute(ctx context.Context, input json.RawMessage) (string, error) {
+
+// Execute validates and performs the native action with bounded diagnostic evidence.
+func (s *Skill) Execute(ctx context.Context, input json.RawMessage) (nativeText string, nativeErr error) {
+	ctx, finishNative := skill.NativeAction(ctx, s.Name(), input)
+	defer func() { finishNative(nativeErr) }()
 	var p struct {
 		Index int `json:"attachment_index"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(input))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&p); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("pdf_read: invalid input: %w", err)
 	}
 	if err := dec.Decode(new(any)); err != io.EOF {
+		skill.NativeCause(ctx, diagnostics.CategoryValidation, "invalid_input", false)
 		return "", errors.New("pdf_read: expected one JSON object")
 	}
 	docs := skill.DocumentsFrom(ctx)
 	if p.Index < 0 || p.Index >= len(docs) {
+		skill.NativeCause(ctx, diagnostics.CategoryValidation, "invalid_input", false)
 		return "", errors.New("pdf_read: attach a PDF file to this message")
 	}
 	doc, err := Extract(ctx, docs[p.Index])
@@ -78,13 +87,16 @@ func (s *Skill) Execute(ctx context.Context, input json.RawMessage) (string, err
 // output. The application/container must additionally enforce memory/CPU limits.
 func Extract(ctx context.Context, attachment skill.DocumentAttachment) (*Document, error) {
 	if len(attachment.Data) > MaxPDFBytes {
+		skill.NativeCause(ctx, diagnostics.CategoryValidation, "input_too_large", false)
 		return nil, errors.New("pdf_read: PDF exceeds the 20 MiB limit")
 	}
 	if !bytes.HasPrefix(attachment.Data, []byte("%PDF-")) {
+		skill.NativeCause(ctx, diagnostics.CategoryValidation, "unsupported_format", false)
 		return nil, errors.New("pdf_read: file is not a PDF")
 	}
 	binary, err := exec.LookPath("pdftotext")
 	if err != nil {
+		skill.NativeCause(ctx, diagnostics.CategoryConfiguration, "execution_unavailable", false)
 		return nil, errors.New("pdf_read: PDF extraction is unavailable; install Poppler pdftotext")
 	}
 	runCtx, cancel := context.WithTimeout(ctx, extractionTimeout)
@@ -93,10 +105,12 @@ func Extract(ctx context.Context, attachment skill.DocumentAttachment) (*Documen
 	case extractionSlots <- struct{}{}:
 		defer func() { <-extractionSlots }()
 	case <-runCtx.Done():
+		skill.NativeCause(ctx, diagnostics.CategoryLocalResource, "queue_full", false)
 		return nil, errors.New("pdf_read: extraction busy or cancelled; try again later")
 	}
 	dir, err := os.MkdirTemp("", "iulita-pdf-*")
 	if err != nil {
+		skill.NativeCause(ctx, diagnostics.CategoryLocalResource, "storage_unavailable", false)
 		return nil, errors.New("pdf_read: cannot prepare document")
 	}
 	defer func() {
@@ -106,6 +120,7 @@ func Extract(ctx context.Context, attachment skill.DocumentAttachment) (*Documen
 	}()
 	path := dir + "/document.pdf"
 	if writeErr := os.WriteFile(path, attachment.Data, 0o600); writeErr != nil {
+		skill.NativeCause(ctx, diagnostics.CategoryLocalResource, "storage_unavailable", false)
 		return nil, errors.New("pdf_read: cannot prepare document")
 	}
 	// One sentinel page detects excessive documents without extracting all pages.
@@ -113,20 +128,28 @@ func Extract(ctx context.Context, attachment skill.DocumentAttachment) (*Documen
 	cmd := exec.CommandContext(runCtx, binary, "-enc", "UTF-8", "-layout", "-f", "1", "-l", fmt.Sprint(MaxPages+1), path, "-")
 	cmd.Env = []string{"LANG=C", "HOME=" + dir, "TMPDIR=" + dir}
 	output := &boundedOutput{limit: MaxTextBytes, cancel: cancel}
-	diagnostics := &boundedOutput{limit: 4096}
+	stderr := &boundedOutput{limit: 4096}
 	cmd.Stdout = output
-	cmd.Stderr = diagnostics
+	cmd.Stderr = stderr
+	skill.NativeDispatch(ctx)
 	err = cmd.Run()
 	if output.exceeded {
+		skill.NativeCause(ctx, diagnostics.CategoryLocalResource, "output_truncated", true)
 		return nil, errors.New("pdf_read: extracted text exceeds the limit; split the PDF into smaller files")
 	}
 	if runCtx.Err() != nil {
+		skill.NativeCause(ctx, diagnostics.CategoryNetwork, "timeout", true)
 		return nil, errors.New("pdf_read: extraction cancelled or timed out; try a smaller PDF")
 	}
 	if err != nil {
+		skill.NativeCause(ctx, diagnostics.CategoryLocalResource, "native_failure", true)
 		return nil, errors.New("pdf_read: cannot extract this PDF; it may be damaged or password-protected. Send an unlocked PDF")
 	}
-	return parseText(attachment.Filename, output.buf.Bytes())
+	parsed, parseErr := parseText(attachment.Filename, output.buf.Bytes())
+	if parseErr != nil {
+		skill.NativeCause(ctx, diagnostics.CategoryProtocol, "incomplete_response", true)
+	}
+	return parsed, parseErr
 }
 
 type boundedOutput struct {

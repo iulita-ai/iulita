@@ -4,17 +4,23 @@ import (
 	"context"
 	"fmt"
 	"strings"
+
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+	"github.com/iulita-ai/iulita/internal/skill"
 )
 
 // actionSearchExternal searches a marketplace for external skills.
 func (s *Skill) actionSearchExternal(ctx context.Context, source, query string, limit int) (string, error) {
 	if err := requireAdmin(ctx); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "policy_denied")
 		return err.Error(), nil
 	}
 	if s.extMgr == nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryConfiguration, "not_configured")
 		return "External skills are not enabled.", nil
 	}
 	if query == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "query is required for search_external action.", nil
 	}
 	if source == "" {
@@ -29,6 +35,7 @@ func (s *Skill) actionSearchExternal(ctx context.Context, source, query string, 
 
 	results, err := s.extMgr.Search(ctx, source, query, limit)
 	if err != nil {
+		skill.NativeFailure(ctx, err)
 		return fmt.Sprintf("Search failed: %v", err), nil
 	}
 
@@ -58,12 +65,15 @@ func (s *Skill) actionSearchExternal(ctx context.Context, source, query string, 
 // actionInstallExternal installs an external skill from a source.
 func (s *Skill) actionInstallExternal(ctx context.Context, source, ref string) (string, error) {
 	if err := requireAdmin(ctx); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "policy_denied")
 		return err.Error(), nil
 	}
 	if s.extMgr == nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryConfiguration, "not_configured")
 		return "External skills are not enabled.", nil
 	}
 	if ref == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "ref is required for install_external action (skill slug or URL).", nil
 	}
 	if source == "" {
@@ -79,6 +89,7 @@ func (s *Skill) actionInstallExternal(ctx context.Context, source, ref string) (
 
 	installed, warnings, err := s.extMgr.Install(ctx, source, ref)
 	if err != nil {
+		skill.NativeFailure(ctx, err)
 		return fmt.Sprintf("Install failed: %v", err), nil
 	}
 
@@ -99,16 +110,20 @@ func (s *Skill) actionInstallExternal(ctx context.Context, source, ref string) (
 // actionUninstallExternal removes an installed external skill.
 func (s *Skill) actionUninstallExternal(ctx context.Context, slug string) (string, error) {
 	if err := requireAdmin(ctx); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "policy_denied")
 		return err.Error(), nil
 	}
 	if s.extMgr == nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryConfiguration, "not_configured")
 		return "External skills are not enabled.", nil
 	}
 	if slug == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "slug is required for uninstall_external action.", nil
 	}
 
 	if err := s.extMgr.Uninstall(ctx, slug); err != nil {
+		skill.NativeFailure(ctx, err)
 		return fmt.Sprintf("Uninstall failed: %v", err), nil
 	}
 
@@ -118,14 +133,17 @@ func (s *Skill) actionUninstallExternal(ctx context.Context, slug string) (strin
 // actionListExternal lists all installed external skills.
 func (s *Skill) actionListExternal(ctx context.Context) (string, error) {
 	if err := requireAdmin(ctx); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "policy_denied")
 		return err.Error(), nil
 	}
 	if s.extMgr == nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryConfiguration, "not_configured")
 		return "External skills are not enabled.", nil
 	}
 
 	skills, err := s.extMgr.ListInstalled(ctx)
 	if err != nil {
+		skill.NativeFailure(ctx, err)
 		return fmt.Sprintf("Failed to list external skills: %v", err), nil
 	}
 
@@ -152,18 +170,22 @@ func (s *Skill) actionListExternal(ctx context.Context) (string, error) {
 // actionUpdateExternal re-installs an external skill to update it.
 func (s *Skill) actionUpdateExternal(ctx context.Context, slug string) (string, error) {
 	if err := requireAdmin(ctx); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "policy_denied")
 		return err.Error(), nil
 	}
 	if s.extMgr == nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryConfiguration, "not_configured")
 		return "External skills are not enabled.", nil
 	}
 	if slug == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "slug is required for update_external action.", nil
 	}
 
 	// Fetch current skill to get source info.
 	existing, err := s.extMgr.GetInstalled(ctx, slug)
 	if err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryConfiguration, "resource_not_found")
 		return fmt.Sprintf("Skill %q not found: %v", slug, err), nil
 	}
 
@@ -173,6 +195,7 @@ func (s *Skill) actionUpdateExternal(ctx context.Context, slug string) (string, 
 
 	// Uninstall first.
 	if err := s.extMgr.Uninstall(ctx, slug); err != nil {
+		skill.NativeFailure(ctx, err)
 		return fmt.Sprintf("Failed to uninstall old version: %v", err), nil
 	}
 

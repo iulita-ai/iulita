@@ -15,6 +15,7 @@ import (
 
 	"github.com/gofrs/flock"
 	"github.com/google/uuid"
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/domain"
 )
 
@@ -218,6 +219,12 @@ func (s *Service) networkWork(parent context.Context, connection string) (contex
 		return nil, nil, ErrUnavailable
 	}
 	ctx, cancel := context.WithTimeout(s.root, time.Minute)
+	if budget := diagnostics.DispatchBudgetFrom(parent); budget != nil {
+		ctx = diagnostics.WithDispatchBudget(ctx, budget)
+	}
+	if diagnosticAction(parent) {
+		ctx = context.WithValue(ctx, diagnosticActionKey{}, true)
+	}
 	stop := context.AfterFunc(parent, cancel)
 	if s.authWork == nil {
 		s.authWork = map[string]map[string]context.CancelFunc{}
@@ -421,6 +428,7 @@ func (s *Service) Update(ctx context.Context, sc Scope, id string, revision int6
 	c.ResultMode = d.ResultMode
 	c.Generation++
 	c.Revision++
+	c.DiagnosticEpoch++
 	c.Desired = "disabled"
 	c.Health = "stopped"
 	if changed {
@@ -493,6 +501,7 @@ func (s *Service) SetCredentials(ctx context.Context, sc Scope, id string, revis
 	c.Desired = "disabled"
 	c.Generation++
 	c.Revision++
+	c.DiagnosticEpoch++
 	return s.saveLocked(sc.OwnerID, id, "connection", c, "credentials_updated")
 }
 func (s *Service) stopLocked(id string) {
@@ -525,7 +534,7 @@ func (s *Service) Action(ctx context.Context, sc Scope, id, action string, revis
 	if s.admit(ctx, sc) != nil {
 		return Connection{}, ErrDenied
 	}
-	if action == "connect" || action == "reconnect" || action == "check" || action == "refresh_catalog" {
+	if (action == "connect" || action == "reconnect" || action == "check" || action == "refresh_catalog") && !diagnosticAction(ctx) {
 		var err error
 		revision, err = s.refreshAuth(ctx, sc, id, revision, true)
 		if err != nil {
@@ -547,6 +556,7 @@ func (s *Service) Action(ctx context.Context, sc Scope, id, action string, revis
 		s.stopLocked(id)
 		c.Generation++
 		c.Revision++
+		c.DiagnosticEpoch++
 		c.Desired = "disabled"
 		c.Health = "stopped"
 		if action != "disconnect" {
@@ -568,12 +578,16 @@ func (s *Service) Action(ctx context.Context, sc Scope, id, action string, revis
 		s.mu.Unlock()
 		return v, e
 	case "connect", "reconnect", "check", "refresh_catalog":
-		if action == "check" || action == "refresh_catalog" {
+		if action == "check" || action == "refresh_catalog" || diagnosticAction(ctx) {
 			for xid := range s.active {
 				if s.executions[xid].ConnectionID == id {
 					s.mu.Unlock()
 					return Connection{}, ErrBusy
 				}
+			}
+			if diagnosticAction(ctx) && (c.Desired != "enabled" || c.Transport != "http" || s.probes[id] != nil) {
+				s.mu.Unlock()
+				return Connection{}, ErrBusy
 			}
 		}
 	default:
@@ -591,6 +605,9 @@ func (s *Service) Action(ctx context.Context, sc Scope, id, action string, revis
 	s.stopLocked(id)
 	c.Generation++
 	c.Revision++
+	if !diagnosticAction(ctx) {
+		c.DiagnosticEpoch++
+	}
 	if action == "connect" || action == "reconnect" {
 		c.Desired = "enabled"
 	}
@@ -602,6 +619,9 @@ func (s *Service) Action(ctx context.Context, sc Scope, id, action string, revis
 	}
 	copyC := runtimeConnection(c)
 	work, cancel := context.WithTimeout(s.root, 30*time.Second)
+	if budget := diagnostics.DispatchBudgetFrom(ctx); budget != nil {
+		work = diagnostics.WithDispatchBudget(work, budget)
+	}
 	stopParent := context.AfterFunc(ctx, cancel)
 	s.workers.Add(1)
 	s.probes[id] = cancel
@@ -683,6 +703,7 @@ func (s *Service) Review(ctx context.Context, sc Scope, id string, revision int6
 			it.Allowed = r.Allowed
 			it.Effect = r.Effect
 			c.Revision++
+			c.DiagnosticEpoch++
 			s.stopLocked(id)
 			return s.saveLocked(sc.OwnerID, id, "connection", c, "capability_reviewed")
 		}

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/mobile/conversations"
 	"github.com/iulita-ai/iulita/internal/skill"
 	"github.com/iulita-ai/iulita/internal/skill/weather"
@@ -153,5 +154,9 @@ func TestWeatherProviderErrorsNeverReturnAPIKeysToTheModel(t *testing.T) {
 	out, err := tool.Execute(context.Background(), conversations.Fence{}, json.RawMessage(`{"location":"Paris","days":2}`))
 	if err != nil || !strings.Contains(out, "lookup_failed") || strings.Contains(out, "canary") {
 		t.Fatal("weather error disclosed transport credentials", out, err)
+	}
+	rich, err := tool.ExecuteResult(context.Background(), conversations.Fence{}, json.RawMessage(`{"location":"Paris","days":2}`))
+	if err != nil || rich.Diagnostic == nil || rich.Diagnostic.Outcome != diagnostics.OutcomeFailed || strings.Contains(diagnostics.RenderResult(*rich.Diagnostic, "en"), "canary") {
+		t.Fatal("native weather failure was lost behind nil error or disclosed the upstream payload")
 	}
 }

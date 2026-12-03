@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+
 	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/llm"
 	"github.com/iulita-ai/iulita/internal/skill"
@@ -56,9 +58,13 @@ type recallInput struct {
 	Limit int    `json:"limit"`
 }
 
-func (s *RecallSkill) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+// Execute validates and performs the native action with bounded diagnostic evidence.
+func (s *RecallSkill) Execute(ctx context.Context, raw json.RawMessage) (nativeText string, nativeErr error) {
+	ctx, finishNative := skill.NativeAction(ctx, s.Name(), raw)
+	defer func() { finishNative(nativeErr) }()
 	var in recallInput
 	if err := json.Unmarshal(raw, &in); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("invalid input: %w", err)
 	}
 
@@ -69,6 +75,7 @@ func (s *RecallSkill) Execute(ctx context.Context, raw json.RawMessage) (string,
 	userID := skill.UserIDFrom(ctx)
 
 	if in.Query == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("query is required")
 	}
 

@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -44,7 +45,8 @@ func (p *SDKProtocol) acquire(ctx context.Context, c Connection) (*sdk.ClientSes
 		Generation                              int64
 		Token                                   string
 		Headers                                 map[string]string
-	}{c.OwnerID, c.ID, c.Endpoint, c.Transport, c.Profile, c.Generation, c.Token, c.Headers})
+		Diagnostic                              string
+	}{c.OwnerID, c.ID, c.Endpoint, c.Transport, c.Profile, c.Generation, c.Token, c.Headers, diagnostics.DispatchBudgetID(ctx)})
 	if marshalErr != nil {
 		return nil, nil, ErrInvalid
 	}
@@ -73,7 +75,7 @@ func (p *SDKProtocol) acquire(ctx context.Context, c Connection) (*sdk.ClientSes
 	if creator {
 		work, cancel := context.WithTimeout(ctx, 30*time.Second)
 		stop := context.AfterFunc(entry.ctx, cancel)
-		session, err := p.open(work, entry.ctx, c)
+		session, err := p.open(work, entry.ctx, ctx, c)
 		stop()
 		cancel()
 		entry.session = session
@@ -104,7 +106,7 @@ func (p *SDKProtocol) acquire(ctx context.Context, c Connection) (*sdk.ClientSes
 		return nil, nil, ErrUnavailable
 	}
 	return entry.session, func(healthy bool) {
-		if !healthy {
+		if !healthy || diagnostics.HasDispatchBudget(ctx) {
 			p.retire(entry)
 		}
 		<-entry.use

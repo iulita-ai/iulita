@@ -3,6 +3,8 @@ package skill
 import (
 	"context"
 	"encoding/json"
+
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 )
 
 // Skill defines a capability that can be invoked by the LLM via tool_use.
@@ -39,8 +41,23 @@ type SynthesisModelDeclarer interface {
 // Result is a trusted native skill outcome. Delivery metadata never comes from
 // tool arguments or provider text and is not serialized into an LLM request.
 type Result struct {
-	Text     string
-	Verbatim bool
+	Text        string
+	Verbatim    bool
+	Diagnostic  *diagnostics.Result      `json:"-"`
+	Observation *diagnostics.Observation `json:"-"`
+}
+
+// DiagnosticReporter supplies reviewed host-owned facts about an invocation.
+// Only the registered implementation may interpret its own native result;
+// arbitrary remote JSON or a model claim is never a diagnostic authority.
+type DiagnosticReporter interface {
+	DiagnosticResult(context.Context, json.RawMessage, string, error) *diagnostics.Result
+}
+
+// DiagnosticProofDeclarer states exactly what a mandatory tool postcondition
+// can prove. A generic invocation is not evidence that a business write worked.
+type DiagnosticProofDeclarer interface {
+	RequiredDiagnosticProof(json.RawMessage) diagnostics.VerificationScope
 }
 
 // ResultExecutor optionally returns a final native result without synthesis.

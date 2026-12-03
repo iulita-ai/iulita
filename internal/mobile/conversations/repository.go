@@ -248,6 +248,9 @@ func (r *Repository) Clear(ctx context.Context, owner, id string, generation uin
 		return Conversation{}, ErrInvalid
 	}
 	return r.mutate(ctx, owner, id, 0, generation, func(tx *repoTx, c Conversation) error {
+		if err := purgeDiagnosticProjection(ctx, tx, owner, id); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE mobile_prompts SET state='invalidated' WHERE owner_id=? AND conversation_id=? AND state='open'`, owner, id); err != nil {
 			return err
 		}

@@ -56,8 +56,13 @@ type QuoteContext struct {
 	Verified        bool
 }
 
+// IncomingMessage carries one transport-authenticated input and its host-only lifecycle.
 type IncomingMessage struct {
-	ChannelType string
+	// Diagnostics captures trusted ingress authority across preprocessing and queues.
+	Diagnostics *DiagnosticRequest `json:"-"`
+	// SourceDiagnostics retains each native ingress lifecycle when bursts merge.
+	SourceDiagnostics []*DiagnosticRequest `json:"-"`
+	ChannelType       string
 	// ProvenPrivateRoute is set by a trusted transport adapter after identity validation.
 	ProvenPrivateRoute bool
 	Quote              *QuoteContext

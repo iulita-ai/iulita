@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/security"
 	"github.com/iulita-ai/iulita/internal/skill"
@@ -50,20 +51,47 @@ type rememberInput struct {
 }
 
 func (s *RememberSkill) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+	r, err := s.ExecuteResult(ctx, raw)
+	return r.Text, err
+}
+
+// RequiredDiagnosticProof declares the verification scope required by this tool.
+func (s *RememberSkill) RequiredDiagnosticProof(json.RawMessage) diagnostics.VerificationScope {
+	return diagnostics.VerifyAcceptancePredicate
+}
+
+// ExecuteResult preserves native execution evidence alongside the existing response.
+func (s *RememberSkill) ExecuteResult(ctx context.Context, raw json.RawMessage) (result skill.Result, resultErr error) {
+	defer func() {
+		if result.Diagnostic == nil {
+			r := diagnostics.DefaultResult(resultErr)
+			result.Diagnostic = &r
+		}
+	}()
+	proof := func(written bool) *diagnostics.Result {
+		r := diagnostics.Result{Outcome: diagnostics.OutcomeSucceeded, DispatchState: diagnostics.NotDispatched, EffectKind: diagnostics.EffectNone, EffectState: diagnostics.EffectStateNone, Verification: diagnostics.VerificationVerified, VerificationScope: diagnostics.VerifyAcceptancePredicate, VerifierRef: "memory-fact-persisted-v1", CheckedAt: time.Now().UTC()}
+		if written {
+			r.DispatchState, r.EffectKind, r.EffectState = diagnostics.Dispatched, diagnostics.EffectLocalWrite, diagnostics.EffectConfirmed
+		}
+		return &r
+	}
 	var in rememberInput
 	if err := json.Unmarshal(raw, &in); err != nil {
-		return "", fmt.Errorf("invalid input: %w", err)
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
+		return result, fmt.Errorf("invalid input: %w", err)
 	}
 
 	chatID := skill.ChatIDFrom(ctx)
 	if chatID == "" {
-		return "", fmt.Errorf("chat ID not available in context")
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "policy_denied")
+		return result, fmt.Errorf("chat ID not available in context")
 	}
 	userID := skill.UserIDFrom(ctx)
 
 	in.Content = security.RedactSensitiveText(in.Content)
 	if in.Content == "" {
-		return "", fmt.Errorf("content is required")
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
+		return result, fmt.Errorf("content is required")
 	}
 
 	// Check for duplicates via FTS search — prefer user-scoped.
@@ -81,7 +109,7 @@ func (s *RememberSkill) Execute(ctx context.Context, raw json.RawMessage) (strin
 	}
 	for _, f := range existing {
 		if strings.EqualFold(strings.TrimSpace(f.Content), strings.TrimSpace(in.Content)) {
-			return fmt.Sprintf("Already remembered (fact #%d): %s", f.ID, f.Content), nil
+			return skill.Result{Text: fmt.Sprintf("Already remembered (fact #%d): %s", f.ID, f.Content), Diagnostic: proof(false)}, nil
 		}
 	}
 
@@ -96,8 +124,15 @@ func (s *RememberSkill) Execute(ctx context.Context, raw json.RawMessage) (strin
 	}
 
 	if err := s.store.SaveFact(ctx, fact); err != nil {
-		return "", fmt.Errorf("saving fact: %w", err)
+		skill.NativeCause(ctx, diagnostics.CategoryLocalResource, "storage_unavailable", true)
+		return result, fmt.Errorf("saving fact: %w", err)
 	}
 
-	return fmt.Sprintf("Remembered (fact #%d): %s", fact.ID, fact.Content), nil
+	if fact.ID <= 0 {
+		r := diagnostics.DefaultResult(nil)
+		r.Outcome = diagnostics.OutcomeUnknown
+		r.Cause = &diagnostics.Cause{Category: diagnostics.CategoryLocalResource, Code: "incomplete_response"}
+		return skill.Result{Text: fmt.Sprintf("Remembered (fact #%d): %s", fact.ID, fact.Content), Diagnostic: &r}, nil
+	}
+	return skill.Result{Text: fmt.Sprintf("Remembered (fact #%d): %s", fact.ID, fact.Content), Diagnostic: proof(true)}, nil
 }

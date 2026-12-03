@@ -1,10 +1,18 @@
 # Release guide
 
-This guide summarizes versions v0.38.0 through v0.57.1. Follow the linked release for its
+This guide summarizes versions v0.38.0 through v0.58.0. Follow the linked release for its
 exact changelog. A source feature is not automatically available in an older
 container or binary.
 
 
+
+## v0.58.0: Private diagnostics and bounded recovery
+
+[v0.58.0](https://github.com/iulita-ai/iulita/releases/tag/v0.58.0) adds private diagnostic history, typed failure/outcome evidence and reviewed contracts for 64 built-in tools and 161 actions. `/doctor`, `diagnose` and the dashboard distinguish request dispatch, possible external effect and the exact postcondition checked. Missing evidence remains incomplete; a returned string or a healthy connection does not establish that the user's goal succeeded.
+
+Server-selected plans support explicit preview/confirmation, durable idempotency, cancellation and separate recovery verification. Repairs are limited to existing-grant OAuth refresh, idle connection reconnect, reviewed safe reads and reconciliation of existing operations. Unknown mutations are not automatically replayed. The owner can preview and export sanitized diagnostic metadata without originals or executable code.
+
+Observation and explanations are enabled by default; encrypted history, active plans and recovery become available automatically with a configured vault. Explicit disabled flags are respected and flag changes require restart. A cached 256 MiB free-space guard pauses optional persistence/new action admission under low or uncertain disk headroom. Current owner/conversation/resource authority is required for plans; disabling active checks preserves authorized status/cancellation. SSH probes require the matching worker release and support one canonical numeric hop without a remote command. Generic MCP external checks stay unavailable without a reviewed cost contract. Existing model selection is unchanged. See [self-diagnostics](self-diagnostics.md) for flags, bounds and deployment activation requirements.
 
 ## v0.57.1: GLM 5.4
 

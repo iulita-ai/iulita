@@ -8,6 +8,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/storage"
 )
@@ -108,7 +109,9 @@ func (a *TechFactAnalyzer) detectMessageLength(ctx context.Context, chatID, user
 
 // Each derived write obeys the active turn's deletion lifetime as well as a
 // fresh durable tombstone. SQLite provides the final transaction fence.
-func (a *TechFactAnalyzer) upsert(ctx context.Context, fact *domain.TechFact) error {
+func (a *TechFactAnalyzer) upsert(ctx context.Context, fact *domain.TechFact) (resultErr error) {
+	ctx, observation := diagnostics.Begin(ctx, diagnostics.FamilyStorage, "derive_techfact")
+	defer func() { diagnostics.End(ctx, observation, storageDiagnosticResult(resultErr, true)) }()
 	if err := conversationContextError(ctx); err != nil {
 		return err
 	}

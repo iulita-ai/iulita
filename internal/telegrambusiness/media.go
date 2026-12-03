@@ -455,7 +455,9 @@ func (v *MediaVault) PurgeScope(ctx context.Context, scope Scope) (err error) {
 }
 
 // ReadMedia returns only an authorized current-scope encrypted-vault attachment.
-func (s *Service) ReadMedia(ctx context.Context, scope Scope, ref string) (MediaBlob, error) {
+func (s *Service) ReadMedia(ctx context.Context, scope Scope, ref string) (mediaResult MediaBlob, resultErr error) {
+	ctx, diagnostic := s.beginDiagnostic(ctx, scope, "read_media")
+	defer func() { diagnostic.finish(resultErr, nil) }()
 	st, err := s.read(ctx, scope.Key)
 	if err != nil {
 		return MediaBlob{}, err

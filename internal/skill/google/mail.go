@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+
 	"google.golang.org/api/gmail/v1"
 
 	"github.com/iulita-ai/iulita/internal/skill"
@@ -106,18 +108,24 @@ type mailInput struct {
 	Account   string `json:"account"`
 }
 
-func (s *MailSkill) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+// Execute validates and performs the native action with bounded diagnostic evidence.
+func (s *MailSkill) Execute(ctx context.Context, raw json.RawMessage) (nativeText string, nativeErr error) {
+	ctx, finishNative := skill.NativeAction(ctx, s.Name(), raw)
+	defer func() { finishNative(nativeErr) }()
 	var in mailInput
 	if err := json.Unmarshal(raw, &in); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("invalid input: %w", err)
 	}
 
 	userID := skill.UserIDFrom(ctx)
 	if userID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "policy_denied")
 		return "", fmt.Errorf("user not identified")
 	}
 
 	if !s.client.HasAccounts(ctx, userID) {
+		skill.NativeBlocked(ctx, diagnostics.CategoryConfiguration, "not_configured")
 		return "No Google account connected. Please connect one in Settings.", nil
 	}
 
@@ -128,30 +136,33 @@ func (s *MailSkill) Execute(ctx context.Context, raw json.RawMessage) (string, e
 
 	switch in.Action {
 	case "unread":
-		return s.listMessages(srv, "is:unread", in.Limit)
+		return s.listMessages(ctx, srv, "is:unread", in.Limit)
 	case "search":
 		if in.Query == "" {
+			skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 			return "", fmt.Errorf("query is required for search action")
 		}
-		return s.listMessages(srv, in.Query, in.Limit)
+		return s.listMessages(ctx, srv, in.Query, in.Limit)
 	case "read":
 		if in.MessageID == "" {
+			skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 			return "", fmt.Errorf("message_id is required for read action")
 		}
-		return s.readMessage(srv, in.MessageID)
+		return s.readMessage(ctx, srv, in.MessageID)
 	case "summary":
-		return s.unreadSummary(srv)
+		return s.unreadSummary(ctx, srv)
 	default:
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("unknown action %q (use: unread, search, read, summary)", in.Action)
 	}
 }
 
-func (s *MailSkill) listMessages(srv *gmail.Service, query string, limit int64) (string, error) {
+func (s *MailSkill) listMessages(ctx context.Context, srv *gmail.Service, query string, limit int64) (string, error) {
 	if limit <= 0 || limit > 50 {
 		limit = 10
 	}
 
-	resp, err := srv.Users.Messages.List("me").Q(query).MaxResults(limit).Do()
+	resp, err := srv.Users.Messages.List("me").Q(query).MaxResults(limit).Context(ctx).Do()
 	if err != nil {
 		return "", fmt.Errorf("listing messages: %w", err)
 	}
@@ -165,12 +176,17 @@ func (s *MailSkill) listMessages(srv *gmail.Service, query string, limit int64) 
 
 	for i, m := range resp.Messages {
 		msg, err := srv.Users.Messages.Get("me", m.Id).Format("metadata").
-			MetadataHeaders("From", "Subject", "Date").Do()
+			MetadataHeaders("From", "Subject", "Date").Context(ctx).Do()
 		if err != nil {
+			skill.NativePartial(ctx)
 			fmt.Fprintf(&b, "%d. [error reading message %s]\n", i+1, m.Id)
 			continue
 		}
 
+		if msg == nil || msg.Id != m.Id || msg.Payload == nil {
+			skill.NativePartial(ctx)
+			continue
+		}
 		from, subject, date := "", "", ""
 		for _, h := range msg.Payload.Headers {
 			switch h.Name {
@@ -190,12 +206,16 @@ func (s *MailSkill) listMessages(srv *gmail.Service, query string, limit int64) 
 	return b.String(), nil
 }
 
-func (s *MailSkill) readMessage(srv *gmail.Service, messageID string) (string, error) {
-	msg, err := srv.Users.Messages.Get("me", messageID).Format("full").Do()
+func (s *MailSkill) readMessage(ctx context.Context, srv *gmail.Service, messageID string) (string, error) {
+	msg, err := srv.Users.Messages.Get("me", messageID).Format("full").Context(ctx).Do()
 	if err != nil {
 		return "", fmt.Errorf("reading message: %w", err)
 	}
 
+	if msg == nil || msg.Id != messageID || msg.Payload == nil {
+		skill.NativeIncomplete(ctx)
+		return "", fmt.Errorf("google mail identity or payload missing")
+	}
 	from, subject, date, to := "", "", "", ""
 	for _, h := range msg.Payload.Headers {
 		switch h.Name {
@@ -220,8 +240,8 @@ func (s *MailSkill) readMessage(srv *gmail.Service, messageID string) (string, e
 	return b.String(), nil
 }
 
-func (s *MailSkill) unreadSummary(srv *gmail.Service) (string, error) {
-	resp, err := srv.Users.Messages.List("me").Q("is:unread").MaxResults(50).Do()
+func (s *MailSkill) unreadSummary(ctx context.Context, srv *gmail.Service) (string, error) {
+	resp, err := srv.Users.Messages.List("me").Q("is:unread").MaxResults(50).Context(ctx).Do()
 	if err != nil {
 		return "", fmt.Errorf("listing unread: %w", err)
 	}
@@ -241,8 +261,13 @@ func (s *MailSkill) unreadSummary(srv *gmail.Service) (string, error) {
 
 	for i := 0; i < limit; i++ {
 		msg, err := srv.Users.Messages.Get("me", resp.Messages[i].Id).Format("metadata").
-			MetadataHeaders("From", "Subject").Do()
+			MetadataHeaders("From", "Subject").Context(ctx).Do()
 		if err != nil {
+			skill.NativePartial(ctx)
+			continue
+		}
+		if msg == nil || msg.Payload == nil {
+			skill.NativePartial(ctx)
 			continue
 		}
 		from, subject := "", ""

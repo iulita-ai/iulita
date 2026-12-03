@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+	"github.com/iulita-ai/iulita/internal/skill"
+
 	"github.com/iulita-ai/iulita/internal/defaults"
 	"github.com/iulita-ai/iulita/internal/llm"
 )
@@ -37,10 +40,14 @@ type input struct {
 	Timezone string `json:"timezone"`
 }
 
-func (s *Skill) Execute(_ context.Context, raw json.RawMessage) (string, error) {
+// Execute validates and performs the native action with bounded diagnostic evidence.
+func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (nativeText string, nativeErr error) {
+	_, finishNative := skill.NativeAction(ctx, s.Name(), raw)
+	defer func() { finishNative(nativeErr) }()
 	var in input
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &in); err != nil {
+			skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 			return "", fmt.Errorf("invalid input: %w", err)
 		}
 	}

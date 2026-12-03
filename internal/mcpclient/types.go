@@ -98,10 +98,11 @@ type Connection struct {
 // storedConnection explicitly includes secrets only inside the encrypted record.
 type storedConnection struct {
 	Connection
-	Owner         string            `json:"owner"`
-	Secret        string            `json:"secret,omitempty"`
-	SecretHeaders map[string]string `json:"secret_headers,omitempty"`
-	OAuth         *OAuthBinding     `json:"oauth,omitempty"`
+	DiagnosticEpoch int64             `json:"diagnostic_epoch,omitempty"`
+	Owner           string            `json:"owner"`
+	Secret          string            `json:"secret,omitempty"`
+	SecretHeaders   map[string]string `json:"secret_headers,omitempty"`
+	OAuth           *OAuthBinding     `json:"oauth,omitempty"`
 }
 
 // Draft contains owner-editable, non-secret connection settings.

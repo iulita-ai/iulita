@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"time"
 
@@ -99,18 +100,43 @@ func (s *Store) DeleteInsight(ctx context.Context, id int64, chatID string) erro
 	return nil
 }
 
+// ReinforceInsight verifies that the internal insight reinforcement changed one live row.
 func (s *Store) ReinforceInsight(ctx context.Context, id int64) error {
-	_, err := s.db.NewUpdate().
-		Model((*domain.Insight)(nil)).
-		Where(legacyChatPredicate).
-		Set("access_count = access_count + 1").
-		Set("last_accessed_at = ?", time.Now()).
-		Where("id = ?", id).
-		Exec(ctx)
+	query := s.db.NewUpdate().Model((*domain.Insight)(nil)).Where(legacyChatPredicate).Set("access_count=access_count+1").Set("last_accessed_at=?", time.Now()).Where("id=?", id)
+	result, err := query.Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("reinforcing insight: %w", err)
 	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected != 1 {
+		return sql.ErrNoRows
+	}
 	return nil
+}
+
+// ReinforceInsightForOwner applies the authenticated account/chat predicate and
+// verifies that a live row changed in the same canonical writer transaction.
+func (s *Store) ReinforceInsightForOwner(ctx context.Context, id int64, owner, chat string) error {
+	if owner == "" || chat == "" {
+		return sql.ErrNoRows
+	}
+	return s.withConversationWrite(ctx, chat, func(db bun.IDB) error {
+		result, err := db.NewUpdate().Model((*domain.Insight)(nil)).Where(legacyChatPredicate).Set("access_count=access_count+1").Set("last_accessed_at=?", time.Now()).Where("id=?", id).Where("(user_id=? OR (user_id='' AND chat_id=?))", owner, chat).Exec(ctx)
+		if err != nil {
+			return fmt.Errorf("reinforcing insight: %w", err)
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected != 1 {
+			return sql.ErrNoRows
+		}
+		return nil
+	})
 }
 
 func (s *Store) SearchInsights(ctx context.Context, chatID, query string, limit int) ([]domain.Insight, error) {

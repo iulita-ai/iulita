@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"strings"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+
 	"github.com/iulita-ai/iulita/internal/llm"
 )
 
@@ -155,7 +157,9 @@ func (g *ProfileGenerator) Generate(ctx context.Context, scope Scope, messages [
 		if budget, ok := g.repo.(SourceBudget); ok {
 			sourceCtx = WithSourceBudget(sourceCtx, budget)
 		}
+		sourceCtx, sourceObservation := diagnostics.Begin(sourceCtx, diagnostics.FamilyMedia, "source_preprocess")
 		processed, err = g.sources.Process(sourceCtx, scope, messages)
+		diagnostics.End(sourceCtx, sourceObservation, diagnostics.DefaultResult(err))
 		if err != nil {
 			return "", err
 		}
@@ -196,13 +200,15 @@ func (g *ProfileGenerator) Generate(ctx context.Context, scope Scope, messages [
 	if err != nil || len(data)+len(systemPrompt)+512+4096*len(images) > settings.MaxInputTokens {
 		return "", ErrQuota
 	}
-	response, err := binding.Provider.Complete(ctx, llm.Request{
+	llmCtx, llmObservation := diagnostics.Begin(ctx, diagnostics.FamilyLLM, "business_generation")
+	response, err := binding.Provider.Complete(llmCtx, llm.Request{
 		SystemPrompt: systemPrompt,
 		Message:      string(data), MaxOutputTokens: int64(settings.MaxOutputTokens), SingleAttempt: true, ProfileID: binding.Profile.ID, PinnedProfile: true,
 		Role: "everyday", UserID: scope.OwnerID, Operation: "telegram_business_draft",
 		BeforeRequest: guard,
 		Images:        images,
 	})
+	diagnostics.End(llmCtx, llmObservation, llm.DiagnosticResult(err))
 	if err != nil || ctx.Err() != nil {
 		return "", ErrUnavailable
 	}

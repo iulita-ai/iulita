@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+
 	"go.uber.org/zap"
 
 	"github.com/iulita-ai/iulita/internal/channel"
@@ -272,9 +274,13 @@ type todoistInput struct {
 	Query string `json:"query"`
 }
 
-func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+// Execute validates and performs the native action with bounded diagnostic evidence.
+func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (nativeText string, nativeErr error) {
+	ctx, finishNative := skill.NativeAction(ctx, s.Name(), raw)
+	defer func() { finishNative(nativeErr) }()
 	var in todoistInput
 	if err := json.Unmarshal(raw, &in); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("invalid input: %w", err)
 	}
 
@@ -370,6 +376,7 @@ func (s *Skill) dispatch(ctx context.Context, in todoistInput) (string, error) {
 	case "delete_comment":
 		return s.deleteComment(ctx, in.CommentID)
 	default:
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("unknown action %q; see InputSchema for the full list of actions", in.Action)
 	}
 }
@@ -448,6 +455,7 @@ func (s *Skill) mirrorChecklist(ctx context.Context, in todoistInput, tasks []Ta
 
 func (s *Skill) getTask(ctx context.Context, taskID string) (string, error) {
 	if taskID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("task_id is required for get action")
 	}
 
@@ -508,6 +516,7 @@ func (s *Skill) getTask(ctx context.Context, taskID string) (string, error) {
 
 func (s *Skill) createTask(ctx context.Context, in todoistInput) (string, error) {
 	if in.Content == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("content is required for create action")
 	}
 
@@ -545,6 +554,7 @@ func (s *Skill) createTask(ctx context.Context, in todoistInput) (string, error)
 
 func (s *Skill) updateTask(ctx context.Context, in todoistInput) (string, error) {
 	if in.TaskID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("task_id is required for update action")
 	}
 
@@ -572,6 +582,7 @@ func (s *Skill) updateTask(ctx context.Context, in todoistInput) (string, error)
 
 func (s *Skill) completeTask(ctx context.Context, taskID string) (string, error) {
 	if taskID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("task_id is required for complete action")
 	}
 
@@ -583,6 +594,7 @@ func (s *Skill) completeTask(ctx context.Context, taskID string) (string, error)
 
 func (s *Skill) reopenTask(ctx context.Context, taskID string) (string, error) {
 	if taskID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("task_id is required for reopen action")
 	}
 
@@ -594,6 +606,7 @@ func (s *Skill) reopenTask(ctx context.Context, taskID string) (string, error) {
 
 func (s *Skill) deleteTask(ctx context.Context, taskID string) (string, error) {
 	if taskID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("task_id is required for delete action")
 	}
 
@@ -605,6 +618,7 @@ func (s *Skill) deleteTask(ctx context.Context, taskID string) (string, error) {
 
 func (s *Skill) moveTask(ctx context.Context, in todoistInput) (string, error) {
 	if in.TaskID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("task_id is required for move action")
 	}
 	params := MoveTaskParams{
@@ -624,6 +638,7 @@ func (s *Skill) moveTask(ctx context.Context, in todoistInput) (string, error) {
 
 func (s *Skill) quickAddTask(ctx context.Context, in todoistInput) (string, error) {
 	if in.QuickAddText == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("quick_add_text is required for quick_add action")
 	}
 	task, err := s.client.QuickAddTask(ctx, in.QuickAddText)
@@ -700,6 +715,7 @@ func (s *Skill) listLabels(ctx context.Context) (string, error) {
 
 func (s *Skill) listSections(ctx context.Context, projectID string) (string, error) {
 	if projectID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("project_id is required for sections action")
 	}
 
@@ -722,6 +738,7 @@ func (s *Skill) listSections(ctx context.Context, projectID string) (string, err
 
 func (s *Skill) listComments(ctx context.Context, taskID string) (string, error) {
 	if taskID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("task_id is required for comments action")
 	}
 
@@ -744,9 +761,11 @@ func (s *Skill) listComments(ctx context.Context, taskID string) (string, error)
 
 func (s *Skill) addComment(ctx context.Context, taskID, content string) (string, error) {
 	if taskID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("task_id is required for add_comment action")
 	}
 	if content == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("content is required for add_comment action")
 	}
 
@@ -775,6 +794,7 @@ func (s *Skill) listCompletedByDueDate(ctx context.Context, in todoistInput) (st
 
 func (s *Skill) filterTasks(ctx context.Context, filter string) (string, error) {
 	if filter == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("filter is required for filter action")
 	}
 	tasks, err := s.client.GetTasksByFilter(ctx, filter)
@@ -797,6 +817,7 @@ func (s *Skill) filterTasks(ctx context.Context, filter string) (string, error) 
 
 func (s *Skill) createProject(ctx context.Context, in todoistInput) (string, error) {
 	if in.ProjectName == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("project_name is required for create_project action")
 	}
 	params := CreateProjectParams{
@@ -817,6 +838,7 @@ func (s *Skill) createProject(ctx context.Context, in todoistInput) (string, err
 
 func (s *Skill) updateProject(ctx context.Context, in todoistInput) (string, error) {
 	if in.ProjectID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("project_id is required for update_project action")
 	}
 	params := UpdateProjectParams{
@@ -834,6 +856,7 @@ func (s *Skill) updateProject(ctx context.Context, in todoistInput) (string, err
 
 func (s *Skill) deleteProject(ctx context.Context, projectID string) (string, error) {
 	if projectID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("project_id is required for delete_project action")
 	}
 	if err := s.client.DeleteProject(ctx, projectID); err != nil {
@@ -844,6 +867,7 @@ func (s *Skill) deleteProject(ctx context.Context, projectID string) (string, er
 
 func (s *Skill) archiveProject(ctx context.Context, projectID string) (string, error) {
 	if projectID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("project_id is required for archive_project action")
 	}
 	if err := s.client.ArchiveProject(ctx, projectID); err != nil {
@@ -854,6 +878,7 @@ func (s *Skill) archiveProject(ctx context.Context, projectID string) (string, e
 
 func (s *Skill) unarchiveProject(ctx context.Context, projectID string) (string, error) {
 	if projectID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("project_id is required for unarchive_project action")
 	}
 	if err := s.client.UnarchiveProject(ctx, projectID); err != nil {
@@ -880,6 +905,7 @@ func (s *Skill) listArchivedProjects(ctx context.Context) (string, error) {
 
 func (s *Skill) listProjectCollaborators(ctx context.Context, projectID string) (string, error) {
 	if projectID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("project_id is required for project_collaborators action")
 	}
 	collabs, err := s.client.GetProjectCollaborators(ctx, projectID)
@@ -901,9 +927,11 @@ func (s *Skill) listProjectCollaborators(ctx context.Context, projectID string) 
 
 func (s *Skill) createSection(ctx context.Context, in todoistInput) (string, error) {
 	if in.SectionName == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("section_name is required for create_section action")
 	}
 	if in.ProjectID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("project_id is required for create_section action")
 	}
 	params := CreateSectionParams{
@@ -919,9 +947,11 @@ func (s *Skill) createSection(ctx context.Context, in todoistInput) (string, err
 
 func (s *Skill) updateSection(ctx context.Context, in todoistInput) (string, error) {
 	if in.SectionID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("section_id is required for update_section action")
 	}
 	if in.SectionName == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("section_name is required for update_section action")
 	}
 	params := UpdateSectionParams{Name: in.SectionName}
@@ -934,6 +964,7 @@ func (s *Skill) updateSection(ctx context.Context, in todoistInput) (string, err
 
 func (s *Skill) deleteSection(ctx context.Context, sectionID string) (string, error) {
 	if sectionID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("section_id is required for delete_section action")
 	}
 	if err := s.client.DeleteSection(ctx, sectionID); err != nil {
@@ -946,6 +977,7 @@ func (s *Skill) deleteSection(ctx context.Context, sectionID string) (string, er
 
 func (s *Skill) createLabel(ctx context.Context, in todoistInput) (string, error) {
 	if in.LabelName == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("label_name is required for create_label action")
 	}
 	params := CreateLabelParams{
@@ -964,6 +996,7 @@ func (s *Skill) createLabel(ctx context.Context, in todoistInput) (string, error
 
 func (s *Skill) updateLabel(ctx context.Context, in todoistInput) (string, error) {
 	if in.LabelID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("label_id is required for update_label action")
 	}
 	params := UpdateLabelParams{
@@ -980,6 +1013,7 @@ func (s *Skill) updateLabel(ctx context.Context, in todoistInput) (string, error
 
 func (s *Skill) deleteLabel(ctx context.Context, labelID string) (string, error) {
 	if labelID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("label_id is required for delete_label action")
 	}
 	if err := s.client.DeleteLabel(ctx, labelID); err != nil {
@@ -990,6 +1024,7 @@ func (s *Skill) deleteLabel(ctx context.Context, labelID string) (string, error)
 
 func (s *Skill) searchLabels(ctx context.Context, query string) (string, error) {
 	if query == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("query is required for search_labels action")
 	}
 	labels, err := s.client.SearchLabels(ctx, query)
@@ -1011,9 +1046,11 @@ func (s *Skill) searchLabels(ctx context.Context, query string) (string, error) 
 
 func (s *Skill) updateComment(ctx context.Context, commentID, content string) (string, error) {
 	if commentID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("comment_id is required for update_comment action")
 	}
 	if content == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("comment_content is required for update_comment action")
 	}
 	comment, err := s.client.UpdateComment(ctx, commentID, content)
@@ -1025,6 +1062,7 @@ func (s *Skill) updateComment(ctx context.Context, commentID, content string) (s
 
 func (s *Skill) deleteComment(ctx context.Context, commentID string) (string, error) {
 	if commentID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("comment_id is required for delete_comment action")
 	}
 	if err := s.client.DeleteComment(ctx, commentID); err != nil {

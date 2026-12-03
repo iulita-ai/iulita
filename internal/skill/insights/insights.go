@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+
 	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/llm"
 	"github.com/iulita-ai/iulita/internal/skill"
@@ -46,9 +48,13 @@ type listInput struct {
 	Limit int `json:"limit"`
 }
 
-func (s *ListInsightsSkill) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+// Execute validates and performs the native action with bounded diagnostic evidence.
+func (s *ListInsightsSkill) Execute(ctx context.Context, raw json.RawMessage) (nativeText string, nativeErr error) {
+	ctx, finishNative := skill.NativeAction(ctx, s.Name(), raw)
+	defer func() { finishNative(nativeErr) }()
 	var in listInput
 	if err := json.Unmarshal(raw, &in); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("invalid input: %w", err)
 	}
 
@@ -117,9 +123,13 @@ type dismissInput struct {
 	ID int64 `json:"id"`
 }
 
-func (s *DismissInsightSkill) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+// Execute validates and performs the native action with bounded diagnostic evidence.
+func (s *DismissInsightSkill) Execute(ctx context.Context, raw json.RawMessage) (nativeText string, nativeErr error) {
+	ctx, finishNative := skill.NativeAction(ctx, s.Name(), raw)
+	defer func() { finishNative(nativeErr) }()
 	var in dismissInput
 	if err := json.Unmarshal(raw, &in); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("invalid input: %w", err)
 	}
 
@@ -167,13 +177,31 @@ type promoteInput struct {
 	ID int64 `json:"id"`
 }
 
-func (s *PromoteInsightSkill) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+// Execute validates and performs the native action with bounded diagnostic evidence.
+func (s *PromoteInsightSkill) Execute(ctx context.Context, raw json.RawMessage) (nativeText string, nativeErr error) {
+	ctx, finishNative := skill.NativeAction(ctx, s.Name(), raw)
+	defer func() { finishNative(nativeErr) }()
 	var in promoteInput
 	if err := json.Unmarshal(raw, &in); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("invalid input: %w", err)
 	}
 
-	if err := s.store.ReinforceInsight(ctx, in.ID); err != nil {
+	owner, chat := skill.UserIDFrom(ctx), skill.ChatIDFrom(ctx)
+	if owner == "" || chat == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "access_unavailable")
+		return "", fmt.Errorf("authenticated insight scope unavailable")
+	}
+	var err error
+	if scoped, ok := s.store.(interface {
+		ReinforceInsightForOwner(context.Context, int64, string, string) error
+	}); ok {
+		err = scoped.ReinforceInsightForOwner(ctx, in.ID, owner, chat)
+	} else {
+		err = s.store.ReinforceInsight(ctx, in.ID)
+		skill.NativeIncomplete(ctx)
+	}
+	if err != nil {
 		return "", fmt.Errorf("promoting insight: %w", err)
 	}
 

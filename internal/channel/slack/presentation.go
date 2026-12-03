@@ -27,7 +27,7 @@ func (c *Channel) sendVerbatimResponse(ctx context.Context, chatID, text string)
 		if meta.threadTS != "" {
 			opts = append(opts, slackapi.MsgOptionTS(meta.threadTS))
 		}
-		if _, _, err := c.client.PostMessageContext(ctx, meta.channelID, opts...); err != nil {
+		if _, err := c.postDiagnostic(ctx, meta.channelID, opts...); err != nil {
 			c.logger.Error("slack: failed to deliver literal response", zap.String("chat_id", chatID))
 			return
 		}

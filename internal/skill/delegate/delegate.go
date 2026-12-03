@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+
 	"github.com/iulita-ai/iulita/internal/llm"
 	"github.com/iulita-ai/iulita/internal/skill"
 )
@@ -71,13 +73,18 @@ func (s *Skill) InputSchema() json.RawMessage {
 	}`)
 }
 
-func (s *Skill) Execute(ctx context.Context, input json.RawMessage) (string, error) {
+// Execute validates and performs the native action with bounded diagnostic evidence.
+func (s *Skill) Execute(ctx context.Context, input json.RawMessage) (nativeText string, nativeErr error) {
+	ctx, finishNative := skill.NativeAction(ctx, s.Name(), input)
+	defer func() { finishNative(nativeErr) }()
 	var inp delegateInput
 	if err := json.Unmarshal(input, &inp); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("invalid input: %w", err)
 	}
 
 	if inp.Prompt == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("prompt is required")
 	}
 
@@ -100,6 +107,7 @@ func (s *Skill) Execute(ctx context.Context, input json.RawMessage) (string, err
 
 	provider, ok := s.providers[providerName]
 	if !ok {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("unknown provider %q; available: %s", providerName, s.availableProviders())
 	}
 

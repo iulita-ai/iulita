@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+
 	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/skill"
 	"github.com/iulita-ai/iulita/internal/storage"
@@ -49,9 +51,13 @@ type input struct {
 	Content string `json:"content"`
 }
 
-func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+// Execute validates and performs the native action with bounded diagnostic evidence.
+func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (nativeText string, nativeErr error) {
+	ctx, finishNative := skill.NativeAction(ctx, s.Name(), raw)
+	defer func() { finishNative(nativeErr) }()
 	var in input
 	if err := json.Unmarshal(raw, &in); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("invalid input: %w", err)
 	}
 
@@ -75,6 +81,7 @@ func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error
 					return "Current account directive:\n" + value, nil
 				case "set":
 					if in.Content == "" {
+						skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 						return "", fmt.Errorf("content is required for set")
 					}
 					if err := accountStore.WriteAccountDirective(ctx, owner, in.Content); err != nil {
@@ -97,6 +104,7 @@ func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error
 	switch in.Action {
 	case "set":
 		if in.Content == "" {
+			skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 			return "", fmt.Errorf("content is required for set")
 		}
 		d := &domain.Directive{
@@ -127,6 +135,7 @@ func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error
 		return "Directive cleared.", nil
 
 	default:
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("unknown action %q, use set/get/clear", in.Action)
 	}
 }

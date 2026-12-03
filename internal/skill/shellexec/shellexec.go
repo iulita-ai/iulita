@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+
 	"github.com/iulita-ai/iulita/internal/skill"
 )
 
@@ -86,13 +88,18 @@ func (s *Skill) InputSchema() json.RawMessage {
 
 const maxOutputSize = 16 * 1024
 
-func (s *Skill) Execute(ctx context.Context, input json.RawMessage) (string, error) {
+// Execute validates and performs the native action with bounded diagnostic evidence.
+func (s *Skill) Execute(ctx context.Context, input json.RawMessage) (nativeText string, nativeErr error) {
+	ctx, finishNative := skill.NativeAction(ctx, s.Name(), input)
+	defer func() { finishNative(nativeErr) }()
 	var inp shellExecInput
 	if err := json.Unmarshal(input, &inp); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("invalid input: %w", err)
 	}
 
 	if inp.Command == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("command is required")
 	}
 
@@ -107,6 +114,7 @@ func (s *Skill) Execute(ctx context.Context, input json.RawMessage) (string, err
 
 	// Check forbidden paths in arguments.
 	if err := s.checkForbiddenPaths(inp.Args); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "policy_denied")
 		return "", err
 	}
 
@@ -120,6 +128,7 @@ func (s *Skill) Execute(ctx context.Context, input json.RawMessage) (string, err
 		cmd.Dir = os.TempDir()
 	}
 
+	skill.NativeDispatch(ctx)
 	output, err := cmd.CombinedOutput()
 
 	result := string(output)
@@ -128,9 +137,11 @@ func (s *Skill) Execute(ctx context.Context, input json.RawMessage) (string, err
 	}
 
 	if err != nil {
+		skill.NativeFailure(ctx, err)
 		return fmt.Sprintf("error: %v\n%s", err, result), nil
 	}
 
+	skill.NativeProof(ctx, diagnostics.VerifyProtocolResponse, diagnostics.EffectUnknown, "local-process-exit-v1")
 	return result, nil
 }
 

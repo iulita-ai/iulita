@@ -4,7 +4,9 @@ import "context"
 
 // CancelAction cancels an exact un-dispatched intent. An uncertain/in-flight
 // result is never relabelled as definitely cancelled or refunded automatically.
-func (s *Service) CancelAction(ctx context.Context, scope Scope, id, digest string) error {
+func (s *Service) CancelAction(ctx context.Context, scope Scope, id, digest string) (resultErr error) {
+	ctx, diagnostic := s.beginDiagnostic(ctx, scope, "cancel_action")
+	defer func() { diagnostic.finish(resultErr, nil) }()
 	return s.update(ctx, scope.Key, func(st *State) error {
 		if checkErr := s.owner(st, scope); checkErr != nil {
 			return checkErr
@@ -26,7 +28,9 @@ func (s *Service) CancelAction(ctx context.Context, scope Scope, id, digest stri
 }
 
 // RejectDraft removes an owner-rejected exact draft and its pending approval.
-func (s *Service) RejectDraft(ctx context.Context, scope Scope, id string, revision uint64) error {
+func (s *Service) RejectDraft(ctx context.Context, scope Scope, id string, revision uint64) (resultErr error) {
+	ctx, diagnostic := s.beginDiagnostic(ctx, scope, "reject_draft")
+	defer func() { diagnostic.finish(resultErr, nil) }()
 	return s.update(ctx, scope.Key, func(st *State) error {
 		if checkErr := s.owner(st, scope); checkErr != nil {
 			return checkErr

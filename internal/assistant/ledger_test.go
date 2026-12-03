@@ -8,6 +8,19 @@ import (
 	"github.com/iulita-ai/iulita/internal/llm"
 )
 
+func TestDuplicateResultPreservesTrustedFlagsAndRebindsCall(t *testing.T) {
+	ledger := NewExplorationLedger()
+	first := llm.ToolCall{ID: "original", Name: "fixture", Input: json.RawMessage(`{"value":1}`)}
+	ledger.Record(first, llm.ToolResult{ToolCallID: first.ID, Content: "not executed", IsError: true, PendingApproval: true, Terminal: true, Verbatim: true})
+	duplicate, ok := ledger.DuplicateResult(llm.ToolCall{ID: "later", Name: first.Name, Input: first.Input})
+	if !ok || duplicate.ToolCallID != "later" || duplicate.Content != "not executed" || !duplicate.IsError || !duplicate.PendingApproval || !duplicate.Terminal || !duplicate.Verbatim {
+		t.Fatalf("cached result lost its outcome: %+v duplicate=%t", duplicate, ok)
+	}
+	if !strings.Contains(ledger.Summary(), "error") {
+		t.Fatal("ledger promoted a cached failure to success")
+	}
+}
+
 func ledgerResult(content string) llm.ToolResult {
 	return llm.ToolResult{ToolCallID: "tc1", Content: content, IsError: false}
 }

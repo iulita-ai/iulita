@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+	"github.com/iulita-ai/iulita/internal/skill"
 )
 
 // TasksSkill manages tasks in Craft.
@@ -65,9 +68,13 @@ type tasksInput struct {
 	TaskID       string `json:"task_id"`
 }
 
-func (s *TasksSkill) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+// Execute validates and performs the native action with bounded diagnostic evidence.
+func (s *TasksSkill) Execute(ctx context.Context, raw json.RawMessage) (nativeText string, nativeErr error) {
+	ctx, finishNative := skill.NativeAction(ctx, s.Name(), raw)
+	defer func() { finishNative(nativeErr) }()
 	var in tasksInput
 	if err := json.Unmarshal(raw, &in); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("invalid input: %w", err)
 	}
 
@@ -79,6 +86,7 @@ func (s *TasksSkill) Execute(ctx context.Context, raw json.RawMessage) (string, 
 	case "complete":
 		return s.complete(ctx, in.TaskID)
 	default:
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("unknown action %q (use: list, create, complete)", in.Action)
 	}
 }
@@ -118,6 +126,7 @@ func (s *TasksSkill) list(ctx context.Context, scope string) (string, error) {
 
 func (s *TasksSkill) create(ctx context.Context, content, scheduleDate string) (string, error) {
 	if content == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("content is required for create action")
 	}
 
@@ -134,6 +143,7 @@ func (s *TasksSkill) create(ctx context.Context, content, scheduleDate string) (
 
 func (s *TasksSkill) complete(ctx context.Context, taskID string) (string, error) {
 	if taskID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("task_id is required for complete action")
 	}
 

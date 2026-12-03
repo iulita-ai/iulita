@@ -89,9 +89,12 @@ func (s *Skill) executeOperation(ctx context.Context, sc engine.Scope, input jso
 		decision, e := confirmer.Confirm(c, interact.Confirmation{Nonce: a.ExecutionID, OperationID: a.ExecutionID, Fingerprint: a.PlanHash, Reason: interact.ConfirmSSHCommand, Preview: preview.String(), IssuedAt: now, ExpiresAt: a.ExpiresAt}, interact.Actor{UserID: sc.OwnerID})
 		return e == nil && decision.Approved && decision.Standing == "" && decision.Actor.UserID == sc.OwnerID, e
 	})
-	if err != nil {
+	if err != nil && x.ID == "" {
 		return "", engine.ErrDenied
 	}
 	raw, e := json.Marshal(x)
+	if err != nil {
+		return string(raw), engine.ErrDenied
+	}
 	return string(raw), e
 }

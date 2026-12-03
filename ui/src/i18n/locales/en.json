@@ -1,5 +1,6 @@
 {
   "nav": {
+    "diagnostics": "Diagnostics",
     "dashboard": "Dashboard",
     "chat": "Chat",
     "reminders": "Reminders",

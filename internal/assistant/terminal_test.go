@@ -12,6 +12,7 @@ import (
 	"github.com/iulita-ai/iulita/internal/eventbus"
 	"github.com/iulita-ai/iulita/internal/llm"
 	"github.com/iulita-ai/iulita/internal/skill"
+	diagnoseskill "github.com/iulita-ai/iulita/internal/skill/diagnose"
 	"go.uber.org/zap"
 )
 
@@ -20,6 +21,26 @@ type terminalFixture struct {
 	text          string
 	err           error
 	approval      skill.ApprovalLevel
+}
+
+func TestTerminalDiagnoseErrorUsesOwnMessageWithoutSynthesis(t *testing.T) {
+	registry := skill.NewRegistry()
+	registry.Register(diagnoseskill.New(explanationService(t)))
+	calls := 0
+	provider := &funcProvider{fn: func(context.Context, llm.Request) (llm.Response, error) {
+		calls++
+		return llm.Response{ToolCalls: []llm.ToolCall{{ID: "call", Name: "diagnose", Input: json.RawMessage(`{}`)}}}, nil
+	}}
+	a := New(provider, newSynthTestStore(t), registry, "test", "", 200000, zap.NewNop())
+	msg := newTestMsg("chat", "explain the last operation")
+	msg.Caps = channel.CapVerbatim
+	text, err := a.HandleMessage(context.Background(), msg)
+	if err != nil || calls != 1 || !strings.Contains(text, "Diagnostic history") || strings.Contains(strings.ToLower(text), "translation") {
+		t.Fatalf("%q %v calls=%d", text, err, calls)
+	}
+	if text = terminalCombinedMessage(context.Background(), []llm.ToolCall{{Name: "diagnose"}, {Name: "datetime"}}); strings.Contains(strings.ToLower(text), "translation") {
+		t.Fatal(text)
+	}
 }
 
 func (*terminalFixture) Name() string                 { return "translate" }

@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/mobile/conversations"
 	"github.com/iulita-ai/iulita/internal/skill"
 	"github.com/iulita-ai/iulita/internal/skill/interact"
@@ -53,6 +55,24 @@ func OperationID(ctx context.Context) string {
 }
 
 func (e *Engine) executeTool(ctx context.Context, f conversations.Fence, t Tool, id string, input json.RawMessage, approval bool) (string, error) {
+	result, err := e.executeToolResult(ctx, f, t, id, input, approval)
+	return result.Text, err
+}
+
+func (e *Engine) executeToolResult(ctx context.Context, f conversations.Fence, t Tool, id string, input json.RawMessage, approval bool) (invocation skill.Result, resultErr error) {
+	started := time.Now().UTC()
+	defer func() {
+		if invocation.Observation != nil {
+			return
+		}
+		native := diagnostics.DefaultResult(resultErr)
+		if invocation.Diagnostic != nil {
+			native = diagnostics.Normalize(*invocation.Diagnostic)
+		}
+		callCtx, observation := diagnostics.BeginAt(ctx, diagnostics.FamilyForTool(t.Definition.Name), "invoke", started)
+		finished := diagnostics.End(callCtx, observation, native)
+		invocation.Diagnostic, invocation.Observation = &native, &finished
+	}()
 	if approval {
 		// Keep the approving session live during external I/O as well. A
 		// revoked approval cancels the request; its effect may already exist,
@@ -64,7 +84,72 @@ func (e *Engine) executeTool(ctx context.Context, f conversations.Fence, t Tool,
 	bridge := turnInteraction{e: e, f: f, a: AuthorityFrom(ctx)}
 	ctx = interact.WithPrompter(ctx, bridge)
 	ctx = interact.WithConfirmer(ctx, bridge)
-	return t.Execute(context.WithValue(ctx, operationKey{}, id), f, input)
+	ctx = context.WithValue(ctx, operationKey{}, id)
+	if t.ExecuteResult != nil {
+		return t.ExecuteResult(ctx, f, input)
+	}
+	text, err := t.Execute(ctx, f, input)
+	return skill.Result{Text: text, Diagnostic: normalizeToolResult(ctx, t, input, text, err)}, err
+}
+
+func normalizeToolResult(ctx context.Context, tool Tool, input json.RawMessage, text string, err error) *diagnostics.Result {
+	if tool.NormalizeResult != nil {
+		if native := tool.NormalizeResult(ctx, input, text, err); native != nil {
+			cloned := diagnostics.Normalize(*native)
+			return &cloned
+		}
+	}
+	return nil
+}
+
+func cloneInvocation(result skill.Result) skill.Result {
+	if result.Diagnostic != nil {
+		cloned := diagnostics.Normalize(*result.Diagnostic)
+		result.Diagnostic = &cloned
+	}
+	if result.Observation != nil {
+		cloned := *result.Observation
+		cloned.Result = diagnostics.Normalize(cloned.Result)
+		result.Observation = &cloned
+	}
+	return result
+}
+
+func negativeToolOutcome(result *diagnostics.Result) bool {
+	if result == nil || result.Validate() != nil {
+		return false
+	}
+	switch result.Outcome {
+	case diagnostics.OutcomeFailed, diagnostics.OutcomeBlocked, diagnostics.OutcomeCancelled, diagnostics.OutcomeUnknown, diagnostics.OutcomePartial:
+		return true
+	}
+	return false
+}
+
+func requiredToolOutcome(tool Tool, input json.RawMessage, text string, result *diagnostics.Result) bool {
+	if negativeToolOutcome(result) || (result != nil && result.Outcome == diagnostics.OutcomePending) {
+		return false
+	}
+	if !tool.StrictDiagnosticProof {
+		return successfulOutcome(text) // Legacy invocation compatibility only.
+	}
+	if result == nil {
+		return false
+	}
+	proof := diagnostics.VerifyAcceptancePredicate
+	if tool.RequiredDiagnosticProof != nil {
+		proof = tool.RequiredDiagnosticProof(input)
+	}
+	return result.Confirmed(proof)
+}
+
+func unverifiedRequiredResult(result *diagnostics.Result) string {
+	cloned := diagnostics.DefaultResult(nil)
+	if result != nil {
+		cloned = diagnostics.Normalize(*result)
+	}
+	cloned.Outcome, cloned.Verification = diagnostics.OutcomeUnverified, diagnostics.VerificationUnverified
+	return diagnostics.RenderResult(cloned, "ru")
 }
 
 func (e *Engine) toolsFor(ctx context.Context, owner string) (map[string]Tool, error) {

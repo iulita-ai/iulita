@@ -215,13 +215,41 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case sendMsg:
 		// Not used directly — kept for future expansion.
 
+	case guardedProactiveMsg:
+		next, cmd := tea.Model(m), tea.Cmd(nil)
+		if commitErr := channel.DiagnosticLocalDelivery(msg.ctx, "console_proactive", func() error { next, cmd = m.Update(proactiveMsg(msg.text)); return nil }); commitErr != nil {
+			return m, nil
+		}
+		return next, cmd
+	case guardedStreamMsg:
+		if channel.GuardDiagnosticDelivery(msg.ctx) != nil {
+			return m, nil
+		}
+		if !msg.final {
+			return m.Update(streamChunkMsg(msg.text))
+		}
+		next, cmd := tea.Model(m), tea.Cmd(nil)
+		commitErr := channel.DiagnosticLocalDelivery(msg.ctx, "console_stream_final", func() error { next, cmd = m.Update(streamDoneMsg(msg.text)); return nil })
+		if commitErr != nil {
+			return m, nil
+		}
+		return next, cmd
 	case responseMsg:
+		if msg.ctx != nil && channel.GuardDiagnosticDelivery(msg.ctx) != nil {
+			return m, nil
+		}
 		m.streaming = false
 		if msg.err != nil {
 			m.appendMessage("error", i18n.T(m.ctx, "ConsoleErrorPrefix", map[string]any{"Error": fmt.Sprintf("%v", msg.err)}))
 		} else if msg.text != "" && !m.streamDoneRcv {
 			// Only append text if streamDoneMsg didn't already deliver it.
-			m.appendMessage("assistant", msg.text)
+			if msg.ctx == nil {
+				m.appendMessage("assistant", msg.text)
+			} else {
+				if commitErr := channel.DiagnosticLocalDelivery(msg.ctx, "console_final", func() error { m.appendMessage("assistant", msg.text); return nil }); commitErr != nil {
+					return m, nil
+				}
+			}
 		}
 		m.streamDoneRcv = false
 		m.refreshViewport()
@@ -364,15 +392,20 @@ func (m *tuiModel) sendToAssistant(text string) tea.Cmd {
 
 	return func() tea.Msg {
 		msg := channel.IncomingMessage{
-			ChatID:            chatID,
+			ChatID:      chatID,
+			ChannelType: "console", ProvenPrivateRoute: true,
 			UserID:            userID,
 			ResolvedUserID:    userID,
 			ChannelInstanceID: instanceID,
 			Text:              text,
 			Caps:              channel.CapTyping,
 		}
+		if m.consoleCh != nil {
+			ctx, msg.Diagnostics = channel.BeginDiagnosticRequest(ctx, m.consoleCh.diagnostics, msg)
+		}
 		resp, err := handler(ctx, msg)
-		return responseMsg{text: resp, err: err}
+		msg.Diagnostics.Finish(err)
+		return responseMsg{text: resp, err: err, ctx: ctx}
 	}
 }
 

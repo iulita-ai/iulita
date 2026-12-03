@@ -203,7 +203,7 @@ func (h *InsightGenerateHandler) generateForPair(ctx context.Context, chatID, us
 		factIDs = append(factIDs, fmt.Sprintf("%d", facts[idx].ID))
 	}
 
-	resp, err := h.provider.Complete(ctx, llm.Request{
+	resp, err := diagnosticComplete(ctx, h.provider, llm.Request{
 		ChatID: chatID, UserID: userID, Operation: "insight",
 		SystemPrompt: "Generate a creative insight from the fact clusters below. Be concise and insightful.",
 		Message:      prompt.String(),
@@ -240,7 +240,7 @@ func (h *InsightGenerateHandler) generateForPair(ctx context.Context, chatID, us
 }
 
 func (h *InsightGenerateHandler) scoreInsight(ctx context.Context, content, chatID, userID string) int {
-	resp, err := h.provider.Complete(ctx, llm.Request{
+	resp, err := diagnosticComplete(ctx, h.provider, llm.Request{
 		ChatID: chatID, UserID: userID, Operation: "insight",
 		SystemPrompt: "Rate the following insight on a scale of 1-5 for novelty and usefulness. " +
 			"Respond with ONLY a single digit (1-5), nothing else.",

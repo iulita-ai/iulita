@@ -6,6 +6,7 @@ import "github.com/iulita-ai/iulita/internal/defaults"
 // No config file needed — the app works out of the box with just an API key.
 func DefaultConfig(paths *Paths) *Config {
 	return &Config{
+		Diagnostics: DefaultDiagnostics(),
 		App: AppConfig{
 			SystemPrompt:    "You are Iulita, a helpful personal AI assistant. Be concise and helpful.",
 			DefaultTimezone: defaults.Timezone,

@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/iulita-ai/iulita/internal/skill"
+
 	"go.uber.org/zap"
 
 	"github.com/iulita-ai/iulita/internal/channel"
@@ -234,6 +236,7 @@ func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error
 			return s.geocode(ctx, strings.TrimSpace(in.Query))
 		}
 	default:
+		geolocationDiagnostic(ctx, "invalid")
 		return fmt.Sprintf("Unknown action %q — use action=\"geocode\" for place-name lookups.", in.Action), nil
 	}
 
@@ -249,14 +252,17 @@ func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error
 
 	// Validate and reject non-public IPs to prevent SSRF.
 	if msg := validatePublicIP(ip); msg != "" {
+		geolocationDiagnostic(ctx, "invalid")
 		return msg, nil
 	}
 
 	result, err := s.geoLookup(ctx, ip)
 	if err != nil {
+		geolocationDiagnostic(ctx, "error")
 		return fmt.Sprintf("Unable to determine location for IP %s: %s. The service may be temporarily unavailable.", ip, err), nil
 	}
 
+	geolocationDiagnostic(ctx, "ok")
 	return formatResult(result), nil
 }
 
@@ -470,8 +476,12 @@ func (s *Skill) httpGetWithAuth(ctx context.Context, url, authHeader string) ([]
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", authHeader)
 
+	if admissionErr := skill.NativeReserve(ctx); admissionErr != nil {
+		return nil, admissionErr
+	}
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
+		skill.NativeFailure(ctx, err)
 		return nil, fmt.Errorf("HTTP request failed: %w", err)
 	}
 	defer resp.Body.Close()
@@ -482,6 +492,7 @@ func (s *Skill) httpGetWithAuth(ctx context.Context, url, authHeader string) ([]
 	}
 
 	if resp.StatusCode != http.StatusOK {
+		skill.NativeStatusFailure(ctx, resp.StatusCode)
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(body))
 	}
 
@@ -497,8 +508,12 @@ func (s *Skill) httpGet(ctx context.Context, url string) ([]byte, error) {
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Accept", "application/json")
 
+	if admissionErr := skill.NativeReserve(ctx); admissionErr != nil {
+		return nil, admissionErr
+	}
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
+		skill.NativeFailure(ctx, err)
 		return nil, fmt.Errorf("HTTP request failed: %w", err)
 	}
 	defer resp.Body.Close()
@@ -509,6 +524,7 @@ func (s *Skill) httpGet(ctx context.Context, url string) ([]byte, error) {
 	}
 
 	if resp.StatusCode != http.StatusOK {
+		skill.NativeStatusFailure(ctx, resp.StatusCode)
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(body))
 	}
 
@@ -570,9 +586,11 @@ func (s *Skill) geocode(ctx context.Context, query string) (string, error) {
 	enabled := s.geocodeEnabled
 	s.mu.RUnlock()
 	if !enabled {
+		geolocationDiagnostic(ctx, "disabled")
 		return "Place-name lookup (geocoding) is turned off on this server.", nil
 	}
 	if query == "" {
+		geolocationDiagnostic(ctx, "invalid")
 		return "No place name given to geocode.", nil
 	}
 	start := time.Now()
@@ -604,10 +622,14 @@ func (s *Skill) geocode(ctx context.Context, query string) (string, error) {
 	req.Header.Set("User-Agent", nominatimUA)
 	req.Header.Set("Accept", "application/json")
 
+	if admissionErr := skill.NativeReserve(ctx); admissionErr != nil {
+		return "", admissionErr
+	}
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		s.publishGeocode(ctx, "error")
 		s.log().Warn("geocode failed", zap.String("direction", "forward"), zap.String("outcome", "error"), zap.Error(stripURLError(err)))
+		skill.NativeFailure(ctx, err)
 		return "Geocoding service is unreachable right now.", nil
 	}
 	defer resp.Body.Close() //nolint:errcheck
@@ -619,6 +641,7 @@ func (s *Skill) geocode(ctx context.Context, query string) (string, error) {
 		return "Geocoding response could not be read.", nil
 	}
 	if resp.StatusCode != http.StatusOK {
+		skill.NativeStatusFailure(ctx, resp.StatusCode)
 		s.publishGeocode(ctx, "error")
 		s.log().Warn("geocode failed",
 			zap.String("direction", "forward"),
@@ -666,6 +689,7 @@ func (s *Skill) geocode(ctx context.Context, query string) (string, error) {
 
 // publishGeocode emits the geocode observability event (nil-bus safe).
 func (s *Skill) publishGeocode(ctx context.Context, outcome string) {
+	geolocationDiagnostic(ctx, outcome)
 	if s.bus == nil {
 		return
 	}

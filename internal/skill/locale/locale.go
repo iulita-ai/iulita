@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+
 	"golang.org/x/text/language"
 
 	"github.com/iulita-ai/iulita/internal/i18n"
@@ -48,7 +50,10 @@ func (s *Skill) InputSchema() json.RawMessage {
 	}`)
 }
 
-func (s *Skill) Execute(ctx context.Context, input json.RawMessage) (string, error) {
+// Execute validates and performs the native action with bounded diagnostic evidence.
+func (s *Skill) Execute(ctx context.Context, input json.RawMessage) (nativeText string, nativeErr error) {
+	ctx, finishNative := skill.NativeAction(ctx, s.Name(), input)
+	defer func() { finishNative(nativeErr) }()
 	var params struct {
 		Language string `json:"language"`
 	}
@@ -58,11 +63,13 @@ func (s *Skill) Execute(ctx context.Context, input json.RawMessage) (string, err
 
 	tag := resolveTag(params.Language)
 	if tag == language.Und {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return i18n.T(ctx, "LocaleUnknown", map[string]any{"Language": params.Language}), nil
 	}
 
 	chatID := skill.ChatIDFrom(ctx)
 	if chatID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "access_unavailable")
 		return "no chat context", nil
 	}
 

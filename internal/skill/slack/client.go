@@ -16,11 +16,14 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	slackapi "github.com/slack-go/slack"
 	"go.uber.org/zap"
 
+	"github.com/iulita-ai/iulita/internal/credential"
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/eventbus"
 )
@@ -113,7 +116,7 @@ func NewClient(opts ClientOptions) *Client {
 		return slackapi.GetOAuthV2ResponseContext(ctx, c.http, c.clientID, c.clientSecret, code, c.redirectURL)
 	}
 	c.refreshFn = func(ctx context.Context, refreshToken string) (*slackapi.OAuthV2Response, error) {
-		return slackapi.RefreshOAuthV2TokenContext(ctx, c.http, c.clientID, c.clientSecret, refreshToken)
+		return slackapi.RefreshOAuthV2TokenContext(ctx, diagnostics.BudgetHTTPClient(ctx, c.http), c.clientID, c.clientSecret, refreshToken)
 	}
 	return c
 }
@@ -311,7 +314,33 @@ func (c *Client) refreshUserToken(ctx context.Context, account *domain.SlackAcco
 	if err != nil {
 		return "", fmt.Errorf("decrypting slack refresh token: %w", err)
 	}
-	resp, err := c.refreshFn(ctx, refreshToken)
+	guard, guarded := c.store.(credential.OAuthRefreshStore)
+	grant := credential.OAuthGrant{Provider: "slack", OwnerID: account.UserID, AccountID: account.ID, CreatedAt: account.CreatedAt, Scopes: account.Scopes, EncryptedRefreshToken: account.EncryptedRefreshToken}
+	run := ""
+	if guarded {
+		run, err = guard.BeginOAuthRefresh(ctx, grant)
+		if err != nil {
+			return "", err
+		}
+	} else if diagnostics.HasDispatchBudget(ctx) {
+		return "", diagnostics.ErrUnavailable
+	}
+	var sent atomic.Bool
+	if guarded {
+		defer func() {
+			if !sent.Load() {
+				if aborter, ok := c.store.(credential.OAuthRefreshAborter); ok {
+					cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 100*time.Millisecond)
+					defer cancel()
+					if abortErr := aborter.AbortOAuthRefresh(cleanup, grant, run); abortErr != nil {
+						c.logger.Warn("OAuth pre-dispatch claim cleanup incomplete")
+					}
+				}
+			}
+		}()
+	}
+	observed := diagnostics.WithSendObserver(ctx, func() { sent.Store(true) })
+	resp, err := c.refreshFn(observed, refreshToken)
 	if err != nil {
 		return "", fmt.Errorf("refreshing slack token: %w", err)
 	}
@@ -338,7 +367,12 @@ func (c *Client) refreshUserToken(ctx context.Context, account *domain.SlackAcco
 	if err != nil {
 		return "", fmt.Errorf("encrypting refreshed refresh token: %w", err)
 	}
-	if err := c.store.UpdateSlackTokens(ctx, account.ID, encAccess, encRefresh, newExpiry); err != nil {
+	if guarded {
+		err = guard.CompleteOAuthRefresh(ctx, grant, run, encAccess, encRefresh, newExpiry)
+	} else {
+		err = c.store.UpdateSlackTokens(ctx, account.ID, encAccess, encRefresh, newExpiry)
+	}
+	if err != nil {
 		return "", fmt.Errorf("persisting refreshed slack token: %w", err)
 	}
 	return resp.AccessToken, nil

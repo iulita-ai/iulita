@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/iulita-ai/iulita/internal/channel"
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/eventbus"
 	"github.com/iulita-ai/iulita/internal/i18n"
 	"github.com/iulita-ai/iulita/internal/llm"
@@ -16,6 +17,31 @@ import (
 )
 
 type approvedToolKey struct{}
+
+func terminalErrorMessage(ctx context.Context, name string, err error) string {
+	if name == "translate" {
+		return translationErrorMessage(ctx, err)
+	}
+	if name == "diagnose" {
+		if strings.HasPrefix(i18n.LocaleFrom(ctx).String(), "ru") {
+			return "Диагностическая история недоступна для этого запроса."
+		}
+		return "Diagnostic history is unavailable for this request."
+	}
+	return diagnostics.RenderResult(diagnostics.DefaultResult(err), i18n.LocaleFrom(ctx).String())
+}
+
+func terminalCombinedMessage(ctx context.Context, calls []llm.ToolCall) string {
+	for _, call := range calls {
+		if call.Name == "translate" {
+			return i18n.T(ctx, "TranslationCombined")
+		}
+	}
+	if strings.HasPrefix(i18n.LocaleFrom(ctx).String(), "ru") {
+		return "Операция с готовым ответом должна вызываться отдельно. Инструменты в этом наборе не запускались."
+	}
+	return "An operation with a final native response must be called alone. No tools in this batch were executed."
+}
 
 func (a *Assistant) isTerminalTool(name string) bool {
 	s, ok := a.registry.Registered(name)
@@ -71,7 +97,10 @@ func (a *Assistant) finishResponse(ctx context.Context, chatID, userID, response
 
 func (a *Assistant) unavailableToolMessage(ctx context.Context, name string) string {
 	if a.isTerminalTool(name) {
-		return i18n.T(ctx, "TranslationUnavailable")
+		if name == "translate" {
+			return i18n.T(ctx, "TranslationUnavailable")
+		}
+		return terminalErrorMessage(ctx, name, diagnostics.ErrDisabled)
 	}
 	return fmt.Sprintf("error: unknown skill %q", name)
 }

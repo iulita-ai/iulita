@@ -118,6 +118,9 @@ func (s *Store) BeginTelegramTopicDeletion(ctx context.Context, scope domain.Tel
 		if _, e = tx.NewInsert().Model(state).On("CONFLICT (conversation_id) DO UPDATE").Set("status = EXCLUDED.status").Set("name = ''").Set("updated_at = EXCLUDED.updated_at").Exec(ctx); e != nil {
 			return e
 		}
+		if invalidateErr := invalidateDiagnosticConversation(ctx, tx, scope.ConversationID); invalidateErr != nil {
+			return invalidateErr
+		}
 		if _, deleteErr := tx.NewDelete().Model((*domain.TechFact)(nil)).Where("chat_id = ?", scope.ConversationID).Exec(ctx); deleteErr != nil {
 			return deleteErr
 		}

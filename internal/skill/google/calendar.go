@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+
 	googlecalendar "google.golang.org/api/calendar/v3"
 
 	"github.com/iulita-ai/iulita/internal/skill"
@@ -69,18 +71,24 @@ type calendarInput struct {
 	Account    string `json:"account"`
 }
 
-func (s *CalendarSkill) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+// Execute validates and performs the native action with bounded diagnostic evidence.
+func (s *CalendarSkill) Execute(ctx context.Context, raw json.RawMessage) (nativeText string, nativeErr error) {
+	ctx, finishNative := skill.NativeAction(ctx, s.Name(), raw)
+	defer func() { finishNative(nativeErr) }()
 	var in calendarInput
 	if err := json.Unmarshal(raw, &in); err != nil {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("invalid input: %w", err)
 	}
 
 	userID := skill.UserIDFrom(ctx)
 	if userID == "" {
+		skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "policy_denied")
 		return "", fmt.Errorf("user not identified")
 	}
 
 	if !s.client.HasAccounts(ctx, userID) {
+		skill.NativeBlocked(ctx, diagnostics.CategoryConfiguration, "not_configured")
 		return "No Google account connected. Please connect one in Settings.", nil
 	}
 
@@ -103,23 +111,26 @@ func (s *CalendarSkill) Execute(ctx context.Context, raw json.RawMessage) (strin
 	switch in.Action {
 	case "today":
 		start, end := dayRange(time.Now().In(loc), 0)
-		return s.listRange(srv, calID, start, end, loc)
+		return s.listRange(ctx, srv, calID, start, end, loc)
 	case "tomorrow":
 		start, end := dayRange(time.Now().In(loc), 1)
-		return s.listRange(srv, calID, start, end, loc)
+		return s.listRange(ctx, srv, calID, start, end, loc)
 	case "week":
-		return s.listWeek(srv, calID, loc)
+		return s.listWeek(ctx, srv, calID, loc)
 	case "search":
 		if in.Query == "" {
+			skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 			return "", fmt.Errorf("query is required for search action")
 		}
-		return s.search(srv, calID, in.Query, loc)
+		return s.search(ctx, srv, calID, in.Query, loc)
 	case "event":
 		if in.EventID == "" {
+			skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 			return "", fmt.Errorf("event_id is required for event action")
 		}
-		return s.eventDetail(srv, calID, in.EventID, loc)
+		return s.eventDetail(ctx, srv, calID, in.EventID, loc)
 	default:
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return "", fmt.Errorf("unknown action %q", in.Action)
 	}
 }
@@ -131,14 +142,14 @@ func dayRange(now time.Time, offset int) (time.Time, time.Time) {
 	return start, end
 }
 
-func (s *CalendarSkill) listRange(srv *googlecalendar.Service, calID string, start, end time.Time, loc *time.Location) (string, error) {
+func (s *CalendarSkill) listRange(ctx context.Context, srv *googlecalendar.Service, calID string, start, end time.Time, loc *time.Location) (string, error) {
 	events, err := srv.Events.List(calID).
 		TimeMin(start.Format(time.RFC3339)).
 		TimeMax(end.Format(time.RFC3339)).
 		SingleEvents(true).
 		OrderBy("startTime").
 		MaxResults(50).
-		Do()
+		Context(ctx).Do()
 	if err != nil {
 		return "", fmt.Errorf("listing events: %w", err)
 	}
@@ -156,7 +167,7 @@ func (s *CalendarSkill) listRange(srv *googlecalendar.Service, calID string, sta
 	return b.String(), nil
 }
 
-func (s *CalendarSkill) listWeek(srv *googlecalendar.Service, calID string, loc *time.Location) (string, error) {
+func (s *CalendarSkill) listWeek(ctx context.Context, srv *googlecalendar.Service, calID string, loc *time.Location) (string, error) {
 	now := time.Now().In(loc)
 	start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
 	end := start.AddDate(0, 0, 7)
@@ -167,7 +178,7 @@ func (s *CalendarSkill) listWeek(srv *googlecalendar.Service, calID string, loc 
 		SingleEvents(true).
 		OrderBy("startTime").
 		MaxResults(100).
-		Do()
+		Context(ctx).Do()
 	if err != nil {
 		return "", fmt.Errorf("listing week events: %w", err)
 	}
@@ -200,13 +211,13 @@ func (s *CalendarSkill) listWeek(srv *googlecalendar.Service, calID string, loc 
 	return b.String(), nil
 }
 
-func (s *CalendarSkill) search(srv *googlecalendar.Service, calID, query string, loc *time.Location) (string, error) {
+func (s *CalendarSkill) search(ctx context.Context, srv *googlecalendar.Service, calID, query string, loc *time.Location) (string, error) {
 	events, err := srv.Events.List(calID).
 		Q(query).
 		SingleEvents(true).
 		OrderBy("startTime").
 		MaxResults(20).
-		Do()
+		Context(ctx).Do()
 	if err != nil {
 		return "", fmt.Errorf("searching events: %w", err)
 	}
@@ -223,12 +234,16 @@ func (s *CalendarSkill) search(srv *googlecalendar.Service, calID, query string,
 	return b.String(), nil
 }
 
-func (s *CalendarSkill) eventDetail(srv *googlecalendar.Service, calID, eventID string, loc *time.Location) (string, error) {
-	e, err := srv.Events.Get(calID, eventID).Do()
+func (s *CalendarSkill) eventDetail(ctx context.Context, srv *googlecalendar.Service, calID, eventID string, loc *time.Location) (string, error) {
+	e, err := srv.Events.Get(calID, eventID).Context(ctx).Do()
 	if err != nil {
 		return "", fmt.Errorf("getting event: %w", err)
 	}
 
+	if e == nil || e.Id != eventID {
+		skill.NativeIncomplete(ctx)
+		return "", fmt.Errorf("google calendar event identity mismatch")
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "**%s**\n", e.Summary)
 	fmt.Fprintf(&b, "Time: %s\n", formatEventTime(e, loc))

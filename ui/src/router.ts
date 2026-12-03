@@ -4,6 +4,7 @@ import { isLoggedIn, isAdmin } from './api'
 const router = createRouter({
   history: createWebHistory(),
   routes: [
+    { path: '/diagnostics', name: 'diagnostics', component: () => import('./views/Diagnostics.vue') },
     {
       path: '/login',
       name: 'login',

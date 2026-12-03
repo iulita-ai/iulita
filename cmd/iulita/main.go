@@ -31,6 +31,7 @@ import (
 	"github.com/iulita-ai/iulita/internal/credential"
 	"github.com/iulita-ai/iulita/internal/dashboard"
 	"github.com/iulita-ai/iulita/internal/dayview"
+	"github.com/iulita-ai/iulita/internal/diagnosticruntime"
 	"github.com/iulita-ai/iulita/internal/doctor"
 	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/eventbus"
@@ -61,6 +62,8 @@ import (
 	"github.com/iulita-ai/iulita/internal/skill/craft"
 	"github.com/iulita-ai/iulita/internal/skill/datetime"
 	"github.com/iulita-ai/iulita/internal/skill/delegate"
+	diagnoseskill "github.com/iulita-ai/iulita/internal/skill/diagnose"
+	"github.com/iulita-ai/iulita/internal/skill/diagnosticplan"
 	"github.com/iulita-ai/iulita/internal/skill/directives"
 	"github.com/iulita-ai/iulita/internal/skill/exchange"
 	"github.com/iulita-ai/iulita/internal/skill/filesummary"
@@ -524,6 +527,12 @@ func main() {
 		logger.Info("starting in setup mode — web wizard required")
 	}
 
+	diagnosticService, diagnosticErr := bootstrapDiagnostics(ctx, cfg, cfgStore, store, encryptor)
+	if diagnosticErr != nil {
+		logger.Fatal("diagnostics configuration rejected", zap.Error(diagnosticErr))
+	}
+	defer closeDiagnostics(diagnosticService, logger)
+
 	if validationErr := cfg.ValidateWithModels(validateMode, modelPolicyReady); validationErr != nil {
 		if !cfg.HasAnyLLMProvider() && consoleMode {
 			fmt.Println("No LLM provider configured. Run 'iulita init' to set up.")
@@ -564,14 +573,16 @@ func main() {
 		}
 
 		dashSrv := dashboard.New(dashboard.Config{
-			Address:      address,
-			Store:        store,
-			StaticFS:     staticFS,
-			Logger:       logger,
-			ConfigStore:  cfgStore,
-			AuthService:  authService,
-			SetupMode:    true,
-			ModelManager: modelManager, ModelHTTPClient: llmHTTPClient, LegacyModelSettings: legacySettings, LegacyClassifierActive: legacyClassifierActive,
+			Diagnostics:       diagnosticService,
+			DiagnosticMetrics: diagnosticMetrics(cfg, diagnosticService),
+			Address:           address,
+			Store:             store,
+			StaticFS:          staticFS,
+			Logger:            logger,
+			ConfigStore:       cfgStore,
+			AuthService:       authService,
+			SetupMode:         true,
+			ModelManager:      modelManager, ModelHTTPClient: llmHTTPClient, LegacyModelSettings: legacySettings, LegacyClassifierActive: legacyClassifierActive,
 		})
 
 		logger.Info("starting in setup mode — complete the wizard at the dashboard",
@@ -587,6 +598,7 @@ func main() {
 		logger.Info("shutdown signal received")
 		closeModelRuntime(modelManager, logger)
 		bus.Shutdown()
+		closeDiagnostics(diagnosticService, logger)
 		if err := store.Close(); err != nil {
 			logger.Error("failed to close storage", zap.Error(err))
 		}
@@ -936,6 +948,8 @@ func main() {
 
 	// Skills
 	registry := skill.NewRegistry()
+	diagnoseTool := diagnoseskill.New(diagnosticService)
+	registry.Register(diagnoseTool)
 	registry.Register(askuser.New())
 
 	var caps []string
@@ -1418,6 +1432,21 @@ func main() {
 	if err != nil {
 		logger.Fatal("translation manifest could not be loaded", zap.Error(err))
 	}
+	var diagnosticRuntime *diagnosticruntime.Runtime
+	if cfg.Diagnostics.Explain.Enabled && encryptor != nil {
+		diagnosticRuntime, err = bootstrapDiagnosticRuntime(cfg, store, encryptor, mcpService, remoteAccessService, modelManager, googleClient, slackOAuthClient, registry, diagnosticService)
+		if err != nil {
+			logger.Fatal("cannot initialize diagnostics runtime", zap.Error(err))
+		}
+		defer diagnosticRuntime.Close()
+	}
+	diagnoseTool.Configure(registry, diagnosticRuntime)
+	var diagnosticPlanner diagnosticplan.Planner
+	if diagnosticRuntime != nil {
+		diagnosticPlanner = diagnosticRuntime
+	}
+	registry.Register(diagnosticplan.New(diagnosticService, diagnosticPlanner))
+
 	translationService := translation.New(modelManager, llmHTTPClient, observeModelAttempt)
 	registry.RegisterWithManifest(translateskill.New(translationService), translationManifest)
 	if enabled, found := cfgStore.GetEffective("skills.translate.enabled"); found {
@@ -1543,6 +1572,11 @@ func main() {
 
 	// Assistant
 	asst := assistant.New(llmProvider, store, registry, cfg.App.SystemPrompt, cfg.App.DefaultTimezone, cfg.Claude.ContextWindow, logger)
+	if coverageErr := registry.ValidateDiagnosticCoverage(); coverageErr != nil {
+		logger.Fatal("diagnostic coverage incomplete", zap.Error(coverageErr))
+	}
+
+	asst.SetDiagnostics(diagnosticService)
 	asst.SetModelInfo(primaryModel, primaryProvider)
 	// Extended skill deadlines (HTTP consent waits, downloads) stay cancellable
 	// by application shutdown instead of detaching from everything.
@@ -1805,6 +1839,9 @@ func main() {
 		Observer:        businessObserver,
 		FinancialLimits: telegrambusiness.FinancialLimits{DailyOperations: cfg.Telegram.BusinessDailyFinancialOperations, DailyStars: cfg.Telegram.BusinessDailyStars},
 	})
+	mgr.SetDiagnostics(diagnosticService)
+	businessService.SetDiagnostics(diagnosticService)
+
 	var businessPoll telegrambusiness.PollRepository
 	if cfgStore.EncryptionEnabled() {
 		businessPoll = businessRepo
@@ -2040,6 +2077,7 @@ func main() {
 				reqs, in, out, in+out)
 		})
 		tg.RegisterStatusCommand()
+		tg.RegisterDoctorCommand(diagnosticService)
 		tg.RegisterCommand("/help", "Show available commands", func(_ context.Context, _ string) string {
 			var names []string
 			for _, s := range registry.EnabledSkills() {
@@ -2070,7 +2108,7 @@ func main() {
 		if err != nil || accountPath != settings.AccountDB {
 			logger.Fatal("mobile account database mismatch")
 		}
-		service, err := mobileruntime.NewWithCatalog(ctx, settings, cfg.Mobile, browseroauth.PasswordAccounts{Users: store}, routingProvider, cfg.App.SystemPrompt, version.String(), assistanttools.Catalog(registry, cfg.Skills.Memory.Triggers...), mobileexternal.Adapter{Store: store, Sender: mgr})
+		service, err := mobileruntime.NewWithCatalog(ctx, settings, cfg.Mobile, browseroauth.PasswordAccounts{Users: store}, routingProvider, cfg.App.SystemPrompt, version.String(), assistanttools.CatalogWithDiagnostics(registry, diagnosticService, cfg.Skills.Memory.Triggers...), mobileexternal.Adapter{Store: store, Sender: mgr})
 		if err != nil {
 			logger.Fatal("mobile runtime initialization failed")
 		}
@@ -2151,6 +2189,7 @@ func main() {
 		PollInterval: 5 * time.Second,
 	}, logger)
 	worker.SetEventBus(bus)
+	worker.SetDiagnostics(diagnosticService)
 
 	// Register task handlers.
 	worker.Register(handlers.NewReminderFireHandler(store, mgr))
@@ -2186,7 +2225,9 @@ func main() {
 		PollInterval: 5 * time.Second,
 	}, logger)
 	agentJobWorker.SetEventBus(bus)
+	agentJobWorker.SetDiagnostics(diagnosticService)
 	sshJobHandler := handlers.NewAgentJobHandler(store, llmProvider, registry, bus, mgr, logger)
+	sshJobHandler.SetDiagnostics(diagnosticService)
 	sshJobHandler.SetRemoteAccess(remoteAccessService)
 	agentJobWorker.Register(sshJobHandler)
 	wg.Add(1)
@@ -2215,6 +2256,7 @@ func main() {
 		PollInterval: 5 * time.Second,
 	}, logger)
 	importWorker.SetEventBus(bus)
+	importWorker.SetDiagnostics(diagnosticService)
 	importWorker.Register(handlers.NewImportClaudeExportHandler(store, embedder, bus, logger))
 	importWorker.Register(handlers.NewImportReindexHandler(store, embedder, bus, logger))
 	wg.Add(1)
@@ -2269,6 +2311,9 @@ func main() {
 			dashSkillMgr = &extSkillMgrAdapter{mgr: extMgr}
 		}
 		dashSrv := dashboard.New(dashboard.Config{
+			Diagnostics:       diagnosticService,
+			DiagnosticRuntime: diagnosticRuntime,
+			DiagnosticMetrics: diagnosticMetrics(cfg, diagnosticService),
 			Address:           cfg.Server.Address,
 			Store:             store,
 			Registry:          registry,
@@ -2324,7 +2369,10 @@ func main() {
 	<-ctx.Done()
 	logger.Info("shutdown signal received, stopping services...")
 
-	// Phase 1: Stop accepting new messages.
+	// Phase 1: Stop accepting new messages and fence diagnostic dispatch.
+	if diagnosticRuntime != nil {
+		diagnosticRuntime.Close()
+	}
 	logger.Info("shutdown: stopping channel instances")
 	mgr.StopAll()
 
@@ -2363,6 +2411,7 @@ func main() {
 	}
 
 	// Phase 7: Close storage last (after all components have stopped).
+	closeDiagnostics(diagnosticService, logger)
 	if err := store.Close(); err != nil {
 		logger.Error("failed to close storage", zap.Error(err))
 	}

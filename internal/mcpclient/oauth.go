@@ -10,8 +10,10 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 )
 
@@ -86,11 +88,15 @@ func (s *Service) refreshAuth(ctx context.Context, sc Scope, id string, revision
 			s.mu.Unlock()
 			return 0, ErrConflict
 		}
+		if diagnosticAction(ctx) && s.diagnosticBusyLocked(id) {
+			s.mu.Unlock()
+			return 0, ErrBusy
+		}
 		if !allowDisabled && c.Desired != "enabled" {
 			s.mu.Unlock()
 			return 0, ErrUnavailable
 		}
-		if c.AuthState == "refresh_failed" {
+		if c.AuthState == "refresh_failed" || c.AuthState == "refresh_pending" && s.refreshing[id] == nil {
 			s.mu.Unlock()
 			return 0, ErrUnavailable
 		}
@@ -119,6 +125,14 @@ func (s *Service) refreshAuth(ctx context.Context, sc Scope, id string, revision
 			s.mu.Unlock()
 			return 0, ErrUnavailable
 		}
+		// Persist uncertainty before a rotating-token POST. A crash must not
+		// restore an apparently reusable token from the old canonical snapshot.
+		c.AuthState = "refresh_pending"
+		c.Revision++
+		if saveErr := s.saveLocked(sc.OwnerID, id, "connection", c, "oauth_refresh"); saveErr != nil {
+			s.mu.Unlock()
+			return 0, saveErr
+		}
 		wait := make(chan struct{})
 		s.refreshing[id] = wait
 		binding := *c.OAuth
@@ -132,7 +146,9 @@ func (s *Service) refreshAuth(ctx context.Context, sc Scope, id string, revision
 			Expires int64  `json:"expires_in"`
 			Scope   string `json:"scope"`
 		}
-		err := s.authHTTP(ctx, "POST", binding.TokenEndpoint, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {binding.RefreshToken}, "client_id": {binding.ClientID}, "resource": {binding.Resource}}, &token)
+		var sent atomic.Bool
+		observed := diagnostics.WithSendObserver(ctx, func() { sent.Store(true) })
+		err := s.authHTTP(observed, "POST", binding.TokenEndpoint, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {binding.RefreshToken}, "client_id": {binding.ClientID}, "resource": {binding.Resource}}, &token)
 		if token.Access == "" || !strings.EqualFold(token.Type, "Bearer") || len(token.Access) > 16384 || strings.ContainsAny(token.Access, "\r\n") || (token.Expires < 1 || token.Expires > 31536000) {
 			err = ErrUnavailable
 		}
@@ -149,6 +165,9 @@ func (s *Service) refreshAuth(ctx context.Context, sc Scope, id string, revision
 		}
 		if err != nil {
 			c.AuthState = "refresh_failed"
+			if !sent.Load() {
+				c.AuthState = "valid"
+			}
 			c.Revision++
 			saveErr := s.saveLocked(sc.OwnerID, id, "connection", c, "oauth_refresh")
 			if saveErr != nil {
@@ -233,7 +252,7 @@ func (s *Service) authResponse(ctx context.Context, method, endpoint string, for
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
 	client := &http.Client{Transport: p.Transport, Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return ErrDenied }}
-	response, e := client.Do(r)
+	response, e := diagnostics.BudgetHTTPClient(ctx, client).Do(r)
 	if e != nil {
 		return nil, ErrUnavailable
 	}
@@ -514,6 +533,7 @@ func (s *Service) FinishOAuth(ctx context.Context, state, code, issuer, cookie s
 	c.OAuth = &flow.Binding
 	c.Generation++
 	c.Revision++
+	c.DiagnosticEpoch++
 	c.Desired = "disabled"
 	c.Health = "stopped"
 	for i := range c.Items {

@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/httpfetch"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/yosida95/uritemplate/v3"
@@ -298,10 +299,12 @@ func NewSDKProtocol(proxy string) (*SDKProtocol, error) {
 }
 
 type guardedTransport struct {
-	base     http.RoundTripper
-	endpoint string
-	token    string
-	headers  map[string]string
+	base          http.RoundTripper
+	endpoint      string
+	token         string
+	headers       map[string]string
+	budget        *diagnostics.DispatchBudget
+	budgetContext context.Context
 }
 type boundedBody struct {
 	io.ReadCloser
@@ -342,6 +345,11 @@ func (t *guardedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if !headerLimit(q.Header) {
 		return nil, ErrInvalid
 	}
+	if t.budget != nil {
+		if err := t.budget.Reserve(t.budgetContext, 0); err != nil {
+			return nil, err
+		}
+	}
 	resp, e := t.base.RoundTrip(q)
 	if e != nil {
 		return nil, ErrUnavailable
@@ -353,7 +361,7 @@ func (t *guardedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	resp.Body = &boundedBody{ReadCloser: resp.Body, left: 8 << 20}
 	return resp, nil
 }
-func (p *SDKProtocol) open(ctx, lifetime context.Context, c Connection) (*sdk.ClientSession, error) {
+func (p *SDKProtocol) open(ctx, lifetime, budgetContext context.Context, c Connection) (*sdk.ClientSession, error) {
 	options := &sdk.ClientOptions{Capabilities: &sdk.ClientCapabilities{}, MultiRoundTrip: &sdk.MultiRoundTripOptions{Disabled: true}, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	client := sdk.NewClient(&sdk.Implementation{Name: "iulita", Version: "mcp-1"}, options)
 	client.AddReceivingMiddleware(func(next sdk.MethodHandler) sdk.MethodHandler {
@@ -424,7 +432,7 @@ func (p *SDKProtocol) open(ctx, lifetime context.Context, c Connection) (*sdk.Cl
 		if p.Transport == nil {
 			return nil, ErrUnavailable
 		}
-		t := &guardedTransport{base: p.Transport, endpoint: c.Endpoint, token: c.Token, headers: c.Headers}
+		t := &guardedTransport{base: p.Transport, endpoint: c.Endpoint, token: c.Token, headers: c.Headers, budget: diagnostics.DispatchBudgetFrom(budgetContext), budgetContext: budgetContext}
 		transport = &sdk.StreamableClientTransport{Endpoint: c.Endpoint, HTTPClient: &http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error { return ErrDenied }}, DisableStandaloneSSE: true, MaxRetries: -1, MaxEventSize: 8 << 20}
 	}
 	session, e := client.Connect(ctx, transport, nil)

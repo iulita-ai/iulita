@@ -11,6 +11,8 @@ import (
 // One context revision gets one automatic generation attempt. Owner-triggered
 // Draft is a separate explicit, budgeted retry. Default/off policies do nothing.
 func (s *Service) Process(ctx context.Context, scope Scope) (resultErr error) {
+	ctx, observation := s.beginDiagnostic(ctx, scope, "process")
+	defer func() { observation.finish(resultErr, nil) }()
 	started := time.Now()
 	defer func() { s.observeResult("process", "", started, resultErr) }()
 	var last error

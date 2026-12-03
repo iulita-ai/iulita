@@ -124,7 +124,9 @@ func (s *Service) scopedContext(ctx context.Context, scope Scope) (*State, *Peer
 func (s *Service) Compact(ctx context.Context, scope Scope) (CompactResult, error) {
 	return s.compact(ctx, scope, nil)
 }
-func (s *Service) compact(ctx context.Context, scope Scope, expected *uint64) (CompactResult, error) {
+func (s *Service) compact(ctx context.Context, scope Scope, expected *uint64) (compactResult CompactResult, resultErr error) {
+	ctx, diagnostic := s.beginDiagnostic(ctx, scope, "compact")
+	defer func() { diagnostic.finish(resultErr, nil) }()
 	if s.generator == nil || s.options.Budget == nil {
 		return CompactResult{}, ErrUnavailable
 	}
@@ -279,6 +281,8 @@ func (s *Service) compact(ctx context.Context, scope Scope, expected *uint64) (C
 }
 
 func (s *Service) generateIsolated(ctx context.Context, scope Scope, epoch, revision uint64, policy PeerPolicy, messages []Message, operation string) (textResult string, resultErr error) {
+	ctx, observation := s.beginDiagnostic(ctx, scope, "generation")
+	defer func() { observation.finish(resultErr, nil) }()
 	started := time.Now()
 	defer func() { s.observeResult("generation", operation, started, resultErr) }()
 	if s.generator == nil || s.options.Budget == nil || policy.Provider == "" || contextBytes(messages) > 16000 {
@@ -371,7 +375,9 @@ func (s *Service) generateIsolated(ctx context.Context, scope Scope, epoch, revi
 }
 
 // Context exposes committed compaction sizes without returning summary text.
-func (s *Service) Context(ctx context.Context, scope Scope) (CompactResult, error) {
+func (s *Service) Context(ctx context.Context, scope Scope) (contextResult CompactResult, resultErr error) {
+	ctx, diagnostic := s.beginDiagnostic(ctx, scope, "context")
+	defer func() { diagnostic.finish(resultErr, nil) }()
 	_, p, messages, e := s.scopedContext(ctx, scope)
 	if e != nil {
 		return CompactResult{}, e

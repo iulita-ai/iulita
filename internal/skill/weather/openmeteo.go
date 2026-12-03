@@ -13,6 +13,8 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/iulita-ai/iulita/internal/skill"
+
 	"github.com/iulita-ai/iulita/internal/channel"
 	"github.com/iulita-ai/iulita/internal/domain"
 )
@@ -276,6 +278,7 @@ func (b *OpenMeteoBackend) httpGet(ctx context.Context, rawURL string) ([]byte, 
 
 	resp, err := doWeatherRequest(b.client, req)
 	if err != nil {
+		skill.NativeFailure(ctx, err)
 		return nil, fmt.Errorf("HTTP request failed: %w", err)
 	}
 	defer resp.Body.Close()
@@ -285,6 +288,7 @@ func (b *OpenMeteoBackend) httpGet(ctx context.Context, rawURL string) ([]byte, 
 		return nil, fmt.Errorf("reading response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
+		skill.NativeStatusFailure(ctx, resp.StatusCode)
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(body))
 	}
 	return body, nil

@@ -15,6 +15,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+
 	"github.com/iulita-ai/iulita/internal/security"
 	"github.com/iulita-ai/iulita/internal/skill"
 	"github.com/iulita-ai/iulita/internal/skill/pdfreader"
@@ -67,7 +69,9 @@ func (c *Channel) businessSourceClient() *http.Client {
 	}
 	return &cloned
 }
-func (c *Channel) downloadBusinessSource(ctx context.Context, ref business.Media) ([]byte, error) {
+func (c *Channel) downloadBusinessSource(ctx context.Context, ref business.Media) (downloaded []byte, resultErr error) {
+	ctx, observation := diagnostics.Begin(ctx, diagnostics.FamilyMedia, "business_source_download")
+	defer func() { diagnostics.End(ctx, observation, diagnostics.DefaultResult(resultErr)) }()
 	if ref.FileID == "" || len(ref.FileID) > 512 || ref.Bytes < 0 || ref.Bytes > businessSourceBytes {
 		return nil, business.ErrQuota
 	}
@@ -307,7 +311,9 @@ func (c *Channel) processBusinessSources(ctx context.Context, scope business.Sco
 				if err := business.CheckSourceGuard(work); err != nil {
 					return result, err
 				}
-				text, err := provider.Transcribe(transcription.WithRequestGuard(work, business.CheckSourceGuard), data, format)
+				callCtx, observation := diagnostics.Begin(work, diagnostics.FamilyMedia, "business_transcription")
+				text, err := provider.Transcribe(transcription.WithRequestGuard(callCtx, business.CheckSourceGuard), data, format)
+				diagnostics.End(callCtx, observation, transcription.DiagnosticResult(err))
 				if err != nil {
 					return result, business.ErrUnavailable
 				}

@@ -1,5 +1,6 @@
 {
   "nav": {
+    "diagnostics": "Диагностика",
     "dashboard": "Панель",
     "chat": "Чат",
     "reminders": "Напоминания",

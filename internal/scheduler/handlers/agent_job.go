@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/iulita-ai/iulita/internal/agent"
 	"github.com/iulita-ai/iulita/internal/channel"
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/eventbus"
 	"github.com/iulita-ai/iulita/internal/llm"
@@ -51,7 +53,8 @@ const jobSystemPrompt = `You are running an UNATTENDED scheduled job on behalf o
 // use. Mutation-only, meta, and recursion tools are deliberately excluded;
 // approval-gated tools (shell_exec, docker) are also filtered by the Runner.
 // Integration tools that can write (calendar/tasks/todoist) are included so
-// "check my calendar and summarize" works, but the system prompt forbids writes.
+// "check my calendar and summarize" works. The Runner enforces the reviewed
+// action-level read policy independently of prompt text and diagnostic flags.
 var jobToolAllowlist = []string{
 	"datetime", "recall", "session_search", "list_insights", "pdf_read",
 	"websearch", "webfetch", "weather", "openweathermap", "exchange_rate", "geolocation",
@@ -75,13 +78,14 @@ type agentJobPayload struct {
 // user-owned jobs it runs a full agentic loop (tools + user memory) scoped to the
 // owning user; legacy admin-global jobs (UserID == "") run as a bare prompt.
 type AgentJobHandler struct {
-	remote   *remoteaccess.Service
-	store    storage.Repository
-	provider llm.Provider
-	registry *skill.Registry
-	bus      *eventbus.Bus
-	sender   channel.MessageSender
-	logger   *zap.Logger
+	diagnostics *diagnostics.Service
+	remote      *remoteaccess.Service
+	store       storage.Repository
+	provider    llm.Provider
+	registry    *skill.Registry
+	bus         *eventbus.Bus
+	sender      channel.MessageSender
+	logger      *zap.Logger
 }
 
 // NewAgentJobHandler constructs the handler. provider should be the routing
@@ -92,6 +96,9 @@ func NewAgentJobHandler(store storage.Repository, provider llm.Provider, registr
 
 // SetRemoteAccess attaches the shared owner-scoped SSH dispatcher.
 func (h *AgentJobHandler) SetRemoteAccess(s *remoteaccess.Service) { h.remote = s }
+
+// SetDiagnostics attaches passive evidence without changing job authority or retries.
+func (h *AgentJobHandler) SetDiagnostics(s *diagnostics.Service) { h.diagnostics = s }
 
 // RemoteRunbookPromptPrefix selects deterministic typed SSH scheduling without an LLM.
 const RemoteRunbookPromptPrefix = "iulita-ssh-runbook-v1:"
@@ -146,10 +153,37 @@ func (h *AgentJobHandler) runRemote(ctx context.Context, p agentJobPayload) (str
 func (h *AgentJobHandler) Type() string { return TaskTypeAgentJob }
 
 // Handle runs one firing of an agent job.
-func (h *AgentJobHandler) Handle(ctx context.Context, payload string) (string, error) {
+func (h *AgentJobHandler) Handle(ctx context.Context, payload string) (output string, handleErr error) {
 	var p agentJobPayload
 	if err := json.Unmarshal([]byte(payload), &p); err != nil {
 		return "", fmt.Errorf("invalid payload: %w", err)
+	}
+	if h.diagnostics != nil && p.UserID != "" && p.DeliveryChatID != "" {
+		// The repository independently checks current owner/route/generation.
+		bound := ctx
+		inherited, hasInherited := diagnostics.ScopeFrom(ctx)
+		var bindErr error
+		if hasInherited && inherited.OwnerID == p.UserID && inherited.CallerID == p.UserID && inherited.ConversationID == p.DeliveryChatID && inherited.Domain == diagnostics.DomainPersonal {
+			bindErr = h.diagnostics.CheckScope(ctx, inherited)
+		} else {
+			bound, bindErr = h.diagnostics.BindScope(ctx, diagnostics.Scope{OwnerID: p.UserID, CallerID: p.UserID, ConversationID: p.DeliveryChatID, Domain: diagnostics.DomainPersonal, Private: true})
+		}
+		ctx = bound
+		if bindErr != nil {
+			h.logger.Debug("diagnostic scope unavailable for scheduled firing")
+		}
+		trace := diagnostics.TraceFrom(ctx)
+		trace.Source = "scheduler"
+		ctx = diagnostics.WithTrace(ctx, trace)
+		var observation diagnostics.Observation
+		ctx, observation = diagnostics.Begin(ctx, diagnostics.FamilyScheduler, "agent_job")
+		defer func() {
+			result := diagnostics.DefaultResult(handleErr)
+			if p.JobID > 0 {
+				result.NativeRef = &diagnostics.NativeRef{Kind: "job", ID: strconv.FormatInt(p.JobID, 10)}
+			}
+			diagnostics.End(ctx, observation, result)
+		}()
 	}
 
 	validate := func() error {
@@ -215,8 +249,20 @@ func (h *AgentJobHandler) Handle(ctx context.Context, payload string) (string, e
 	}
 	if p.DeliveryChatID != "" && h.sender != nil {
 		msg := fmt.Sprintf("**%s**\n\n%s", p.JobName, content)
-		if sendErr := h.sender.SendMessage(ctx, p.DeliveryChatID, msg); sendErr != nil {
+		deliveryCtx, delivery := diagnostics.Begin(ctx, diagnostics.FamilyDelivery, "send")
+		proof, sendErr := channel.SendMessageDiagnostic(deliveryCtx, h.sender, p.DeliveryChatID, msg)
+		if sendErr != nil {
 			h.logger.Error("failed to deliver agent job result", zap.Int64("job_id", p.JobID), zap.Error(sendErr))
+			proof.Cause = &diagnostics.Cause{Category: diagnostics.CategoryUnknown, Code: "delivery_unconfirmed"}
+		}
+		diagnostics.End(deliveryCtx, delivery, proof)
+		if sendErr != nil {
+			// Keep the firing terminal: a queue retry would repeat the completed
+			// computation and any native actions in it merely to resend a reply.
+			return `{"status":"completed","delivery":"unconfirmed"}`, nil
+		}
+		if !proof.Confirmed(diagnostics.VerifyProviderAck) {
+			return `{"status":"completed","delivery":"unverified"}`, nil
 		}
 	}
 
@@ -236,7 +282,7 @@ func (h *AgentJobHandler) run(ctx context.Context, p agentJobPayload, memoryBloc
 	}
 	if p.UserID == "" || h.registry == nil {
 		// Legacy admin-global job (or no registry wired): bare prompt, no tools.
-		resp, err := h.provider.Complete(ctx, llm.Request{
+		resp, err := diagnosticComplete(ctx, h.provider, llm.Request{
 			SystemPrompt: "You are a helpful assistant executing a scheduled task. Be concise and actionable.",
 			Message:      p.Prompt,
 			RouteHint:    p.Model, ProfileID: p.ProfileID, Role: role,
@@ -284,7 +330,7 @@ func (h *AgentJobHandler) run(ctx context.Context, p agentJobPayload, memoryBloc
 		ProfileID:    p.ProfileID, Role: role,
 		Tools: jobToolAllowlist,
 	}
-	res := runner.Run(runCtx, spec, agent.Budget{MaxTurns: jobMaxTurns, Timeout: jobTaskTimeout}, nil)
+	res := runner.Run(agent.WithReadOnlyTools(runCtx), spec, agent.Budget{MaxTurns: jobMaxTurns, Timeout: jobTaskTimeout}, nil)
 	if res.Err != nil {
 		return "", fmt.Errorf("agent job run: %w", res.Err)
 	}
@@ -312,7 +358,7 @@ func (h *AgentJobHandler) wakeGateSkips(ctx context.Context, p agentJobPayload, 
 	prompt += "Condition to evaluate: " + p.WakeGatePrompt +
 		"\n\nAnswer with exactly RUN if the task should run now, or SKIP if it should be skipped this time."
 
-	resp, err := h.provider.Complete(ctx, llm.Request{
+	resp, err := diagnosticComplete(ctx, h.provider, llm.Request{
 		SystemPrompt: "Answer with a single word: RUN or SKIP.",
 		Message:      prompt,
 		RouteHint:    llm.RouteHintCheap,

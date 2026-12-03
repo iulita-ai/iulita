@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+
 	"github.com/iulita-ai/iulita/internal/skill"
 	"github.com/iulita-ai/iulita/internal/skill/interact"
 )
@@ -40,17 +42,21 @@ func (*Skill) NativePolicy() skill.NativePolicy {
 }
 
 // Execute asks through the current transport prompter.
-func (*Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (nativeText string, nativeErr error) {
+	ctx, finishNative := skill.NativeAction(ctx, s.Name(), raw)
+	defer func() { finishNative(nativeErr) }()
 	var in struct {
 		Question string   `json:"question"`
 		Options  []string `json:"options"`
 	}
 	if json.Unmarshal(raw, &in) != nil || strings.TrimSpace(in.Question) == "" || len(in.Question) > 4096 || len(in.Options) > interact.MaxOptions {
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 		return `{"status":"invalid_input"}`, nil //nolint:nilerr // Invalid arguments are an explicit tool outcome; no action was dispatched.
 	}
 	var options []interact.Option
 	for n, label := range in.Options {
 		if strings.TrimSpace(label) == "" || len(label) > 1024 {
+			skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
 			return `{"status":"invalid_input"}`, nil
 		}
 		options = append(options, interact.Option{ID: strconv.Itoa(n), Label: label})

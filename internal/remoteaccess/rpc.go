@@ -91,6 +91,9 @@ func signature(key, body []byte) string {
 
 // Run sends a single authenticated request without replay on transport failure.
 func (t *RPCTransport) Run(ctx context.Context, req TransportRequest) (TransportResult, error) {
+	if req.Operation == "diagnostic_connect" {
+		return t.runDiagnostic(ctx, req)
+	}
 	envelope := workerEnvelope{ID: uuid.NewString(), IssuedAt: time.Now().UTC(), Request: req}
 	data, err := json.Marshal(envelope)
 	if err != nil || len(data) > workerMaxBody {
@@ -138,10 +141,11 @@ type WorkerHandler struct {
 	transport interface {
 		Run(context.Context, TransportRequest) (TransportResult, error)
 	}
-	slots   chan struct{}
-	mu      sync.Mutex
-	leases  map[string]workerLease
-	claimMu sync.Mutex
+	slots             chan struct{}
+	mu                sync.Mutex
+	leases            map[string]workerLease
+	claimMu           sync.Mutex
+	diagnosticPending map[string]*diagnosticPending
 }
 
 // NewWorkerHandler validates destination networks and durable replay storage.
@@ -182,6 +186,10 @@ func (h *WorkerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.renew(w, r)
 		return
 	}
+	if r.URL.Path == "/diagnostic-permit" {
+		h.diagnosticPermit(w, r)
+		return
+	}
 	if r.Method != http.MethodPost || r.URL.Path != "/execute" {
 		http.NotFound(w, r)
 		return
@@ -212,6 +220,10 @@ func (h *WorkerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if len(envelope.Request.Endpoints) < 1 || len(envelope.Request.Endpoints) > 4 {
 		http.Error(w, "invalid route", http.StatusBadRequest)
+		return
+	}
+	if envelope.Request.Operation == "diagnostic_connect" {
+		h.serveDiagnostic(w, r, envelope)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Minute)

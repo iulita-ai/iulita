@@ -11,6 +11,7 @@ import (
 
 	"github.com/iulita-ai/iulita/internal/channel"
 	"github.com/iulita-ai/iulita/internal/defaults"
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/skill"
 	"github.com/iulita-ai/iulita/internal/skill/interact"
 	"github.com/iulita-ai/iulita/internal/storage"
@@ -81,10 +82,28 @@ type weatherInput struct {
 }
 
 func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+	r, err := s.ExecuteResult(ctx, raw)
+	return r.Text, err
+}
+
+// RequiredDiagnosticProof declares the verification scope required by this tool.
+func (s *Skill) RequiredDiagnosticProof(json.RawMessage) diagnostics.VerificationScope {
+	return diagnostics.VerifyResourceReadback
+}
+
+// ExecuteResult preserves native execution evidence alongside the existing response.
+func (s *Skill) ExecuteResult(ctx context.Context, raw json.RawMessage) (out skill.Result, executeErr error) {
+	defer func() {
+		if out.Diagnostic == nil {
+			r := diagnostics.DefaultResult(executeErr)
+			out.Diagnostic = &r
+		}
+	}()
 	channel.SetWeatherCard(ctx, nil)
 	var in weatherInput
 	if err := json.Unmarshal(raw, &in); err != nil {
-		return "", fmt.Errorf("invalid input: %w", err)
+		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
+		return out, fmt.Errorf("invalid input: %w", err)
 	}
 
 	location := strings.TrimSpace(in.Location)
@@ -98,17 +117,22 @@ func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (string, error
 	if location == "" {
 		resolved, err := resolveLocation(ctx, s.store, s.registry, interact.PrompterFrom(ctx))
 		if err != nil {
-			return "", err
+			return out, err
 		}
 		location = defaults.CityOrDefault(resolved)
 	}
 
 	result, err := s.Forecast(ctx, location, days)
 	if err != nil {
-		return fmt.Sprintf("Unable to fetch weather for %q. The service may be temporarily unavailable.", displayLocation(location, location)), nil //nolint:nilerr // Tool failures return a neutral model-facing result without disclosing provider errors.
+		r := diagnostics.DefaultResult(err)
+		r.EffectKind, r.EffectState = diagnostics.EffectNone, diagnostics.EffectStateNone
+		out.Diagnostic = &r
+		out.Text = fmt.Sprintf("Unable to fetch weather for %q. The service may be temporarily unavailable.", displayLocation(location, location))
+		return out, nil // Preserve the model-facing envelope while carrying failure separately.
 	}
 
-	return result, nil
+	r := diagnostics.Result{Outcome: diagnostics.OutcomeSucceeded, DispatchState: diagnostics.Dispatched, EffectKind: diagnostics.EffectNone, EffectState: diagnostics.EffectStateNone, Verification: diagnostics.VerificationVerified, VerificationScope: diagnostics.VerifyResourceReadback, VerifierRef: "weather-forecast-read-v1", CheckedAt: time.Now().UTC()}
+	return skill.Result{Text: result, Diagnostic: &r}, nil
 }
 
 // Forecast fetches an explicit location without consulting account memory,

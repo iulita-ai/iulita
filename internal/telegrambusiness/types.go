@@ -64,6 +64,8 @@ type RemoteConnection struct {
 
 // Connection records local authority separately from Telegram's grants.
 type Connection struct {
+	DiagnosticID         string `json:"diagnostic_id,omitempty"`
+	DiagnosticGeneration uint64 `json:"diagnostic_generation,omitempty"`
 	RemoteConnection
 	OwnerID            string     `json:"owner_id"`
 	Epoch              uint64     `json:"epoch"`
@@ -143,6 +145,8 @@ type Message struct {
 
 // Peer is connection-local state. No field may be promoted to owner memory.
 type Peer struct {
+	DiagnosticID         string             `json:"diagnostic_id,omitempty"`
+	DiagnosticGeneration uint64             `json:"diagnostic_generation,omitempty"`
 	LastProcessingState  string             `json:"last_processing_state"`
 	LastProcessingReason string             `json:"last_processing_reason"`
 	LastProcessedAt      time.Time          `json:"last_processed_at"`

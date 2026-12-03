@@ -57,6 +57,16 @@ type ConfigSection struct {
 func CoreConfigSchema() []ConfigSection {
 	return []ConfigSection{
 		{
+			Name: "diagnostics", Label: "Self-diagnostics", Description: "Private, bounded execution evidence. Changes require restart.",
+			Fields: []ConfigField{
+				{Key: "diagnostics.observe.enabled", Label: "Observe", Description: "Collect structured execution evidence", Type: FieldBool, Default: "true", Section: "diagnostics", RestartRequired: true},
+				{Key: "diagnostics.persist.enabled", Label: "Encrypted journal", Description: "Persist bounded evidence; requires observation and an encryption key", Type: FieldBool, Default: "true", Section: "diagnostics", RestartRequired: true},
+				{Key: "diagnostics.explain.enabled", Label: "Explain", Description: "Enable private doctor and diagnostic history", Type: FieldBool, Default: "true", Section: "diagnostics", RestartRequired: true},
+				{Key: "diagnostics.active.enabled", Label: "Active checks", Description: "Available with encryption; each plan requires existing authority and exact confirmation", Type: FieldBool, Default: "true", Section: "diagnostics", RestartRequired: true},
+				{Key: "diagnostics.recovery.enabled", Label: "Recovery", Description: "Available with encryption and active checks; reviewed repairs retain exact confirmation", Type: FieldBool, Default: "true", Section: "diagnostics", RestartRequired: true},
+			},
+		},
+		{
 			Name:        "claude",
 			Label:       "Claude (Anthropic)",
 			Description: "Primary LLM provider",
