@@ -6,9 +6,11 @@ container or binary.
 
 
 
-## v0.58.2: Retain diagnostics during SQLite contention
+## v0.58.2: Reliable, actionable self-diagnostics
 
 [v0.58.2](https://github.com/iulita-ai/iulita/releases/tag/v0.58.2) retains encrypted diagnostic events during temporary SQLite writer contention. A bounded background queue retries only projection writes, isolates conversation scopes and reduces batch size when the existing write deadline is reached. Tool execution and recovery actions are not replayed. Queue item/byte limits, per-attempt deadlines and current authority checks remain enforced; finite failure and retry counters explain journal degradation.
+
+Pre-dispatch SSH refusals now carry safe source-owned causes for route, grant, credential, vault, request and local storage checks. Earlier executed chain steps retain their effect uncertainty. `diagnose.recent` returns a human explanation of the previous relevant operation, excludes its own tracing frames and does not infer a provider failure from an unverified result.
 
 ## v0.58.1: Actionable timezone diagnostics
 

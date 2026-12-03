@@ -1202,11 +1202,11 @@ func (a *Assistant) executeSkill(ctx context.Context, chatID string, tc llm.Tool
 
 	if err != nil && terminal {
 		// Only the stable category leaves a specialized operation boundary.
-		a.logger.Warn("terminal skill failed", zap.String("skill", tc.Name), zap.String("code", terminalErrorCode(err)))
+		a.logger.Warn("terminal skill failed", zap.String("skill", tc.Name), zap.String("tool_call_id", tc.ID), zap.String("root_operation_id", diagnostics.TraceFrom(ctx).RootID), zap.String("code", terminalErrorCode(err)))
 		return llm.ToolResult{ToolCallID: tc.ID, Content: terminalErrorMessage(ctx, tc.Name, err), IsError: true, Terminal: true}
 	}
 	if err != nil {
-		a.logger.Error("skill execution failed", zap.String("skill", tc.Name), zap.String("error", security.RedactSensitiveText(err.Error())))
+		a.logger.Error("skill execution failed", zap.String("skill", tc.Name), zap.String("tool_call_id", tc.ID), zap.String("root_operation_id", diagnostics.TraceFrom(ctx).RootID), zap.String("error", security.RedactSensitiveText(err.Error())))
 		if strings.HasPrefix(tc.Name, "mcp_") {
 			return llm.ToolResult{ToolCallID: tc.ID, Content: mcpErrorResult(err), IsError: true}
 		}
