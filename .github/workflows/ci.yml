@@ -77,7 +77,10 @@ jobs:
       - name: Run tests with coverage
         env:
           CGO_ENABLED: "0"
-        run: go test -coverprofile=coverage.out -covermode=atomic ./...
+          # Bound runtime/compiler contention for the file-backed 50ms
+          # writer fixtures on hosted runners; keep every assertion unchanged.
+          GOMAXPROCS: "2"
+        run: go test -p 2 -coverprofile=coverage.out -covermode=atomic ./...
 
       - name: Check mobile persistence races
         run: go test -race -p 2 ./internal/mobile/...
