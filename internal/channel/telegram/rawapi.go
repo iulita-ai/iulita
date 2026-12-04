@@ -118,7 +118,7 @@ func (t *sentTracker) text(chatID int64, msgID int) (string, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for _, m := range t.msgs[chatID] {
-		if m.msgID == msgID && m.threadID == 0 {
+		if m.msgID == msgID && m.threadID == 0 && m.text != "" {
 			return m.text, true
 		}
 	}
@@ -190,6 +190,9 @@ func (c *Channel) sendHTMLContext(ctx context.Context, chatID int64, html string
 		ParseMode:          models.ParseModeHTML,
 		LinkPreviewOptions: linkPreviewAbove(),
 	}
+	if channel.IsImmutableFormattedResponse(ctx) {
+		p.LinkPreviewOptions = &models.LinkPreviewOptions{IsDisabled: bot.True()}
+	}
 	if len(threadID) > 0 {
 		p.MessageThreadID = threadID[0]
 	}
@@ -229,7 +232,12 @@ func (c *Channel) sendHTMLContext(ctx context.Context, chatID int64, html string
 		return 0, fmt.Errorf("telegram acknowledgement unavailable")
 	}
 	if c.sentMsgs != nil {
-		c.sentMsgs.record(chatID, m.ID, html, threadID...)
+		cached := html
+		if channel.IsImmutableFormattedResponse(ctx) {
+			// Retain only deletion tracking, never reusable SSH-derived text.
+			cached = ""
+		}
+		c.sentMsgs.record(chatID, m.ID, cached, threadID...)
 	}
 	return m.ID, nil
 }
@@ -274,6 +282,9 @@ func (c *Channel) sendEphemeralHTMLContext(ctx context.Context, chatID, receiver
 		EphemeralMessageParameters: &models.EphemeralMessageParameters{
 			ReceiverUserID: receiverUserID,
 		},
+	}
+	if channel.IsImmutableFormattedResponse(ctx) {
+		p.LinkPreviewOptions = &models.LinkPreviewOptions{IsDisabled: bot.True()}
 	}
 	if len(threadID) > 0 {
 		p.MessageThreadID = threadID[0]

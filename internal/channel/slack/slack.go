@@ -434,6 +434,12 @@ func (c *Channel) processMessage(parentCtx context.Context, handler channel.Mess
 		c.sendVerbatimResponse(handlerCtx, msg.ChatID, response)
 		return
 	}
+	if presentation.ImmutableFormatted() && err == nil {
+		// Rich immutable presentation is supported by Telegram. Preserve the
+		// existing literal SSH boundary on Slack, including no bookmark reuse.
+		c.sendVerbatimResponse(handlerCtx, msg.ChatID, response)
+		return
+	}
 	if c.rememberSvc != nil && response != "" && err == nil && !skipBookmark && msg.ResolvedUserID != "" {
 		c.sendResponseWithBookmark(handlerCtx, msg.ChatID, response, msg.ResolvedUserID)
 		return

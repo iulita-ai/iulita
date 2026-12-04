@@ -197,5 +197,5 @@ func (a *Assistant) synthesizeSSHOnce(ctx context.Context, chatID, userID string
 	if strings.TrimSpace(response.Content) == "" {
 		return finish("empty")
 	}
-	return a.finishResponse(ctx, chatID, userID, response.Content, true, 0, nil)
+	return a.finalizeResponse(ctx, chatID, userID, response.Content, formattedImmutableResponse, 0, nil)
 }

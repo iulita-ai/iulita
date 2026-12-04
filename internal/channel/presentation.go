@@ -13,9 +13,10 @@ type responsePresentationKey struct{}
 // ResponsePresentation is a trusted, request-local delivery instruction. It is
 // never decoded from provider text or persisted in conversation history.
 type ResponsePresentation struct {
-	verbatim  atomic.Bool
-	weatherMu sync.RWMutex
-	weather   *domain.WeatherCard
+	verbatim           atomic.Bool
+	immutableFormatted atomic.Bool
+	weatherMu          sync.RWMutex
+	weather            *domain.WeatherCard
 }
 
 // WithResponsePresentation creates a fresh delivery carrier for one handler
@@ -36,6 +37,26 @@ func MarkVerbatimResponse(ctx context.Context) {
 // Verbatim reports whether this handler's final response requires literal text.
 func (p *ResponsePresentation) Verbatim() bool {
 	return p != nil && p.verbatim.Load()
+}
+
+// MarkImmutableFormattedResponse permits formatting a completed response while
+// excluding quote enrichment, bookmark controls and reusable response content.
+// A literal-delivery mark always takes precedence and cannot be downgraded.
+func MarkImmutableFormattedResponse(ctx context.Context) {
+	if presentation, ok := ctx.Value(responsePresentationKey{}).(*ResponsePresentation); ok {
+		presentation.immutableFormatted.Store(true)
+	}
+}
+
+// ImmutableFormatted reports this turn's formatting-only delivery policy.
+func (p *ResponsePresentation) ImmutableFormatted() bool {
+	return p != nil && !p.Verbatim() && p.immutableFormatted.Load()
+}
+
+// IsImmutableFormattedResponse reads the channel-owned formatting-only policy.
+func IsImmutableFormattedResponse(ctx context.Context) bool {
+	presentation, ok := ctx.Value(responsePresentationKey{}).(*ResponsePresentation)
+	return ok && presentation.ImmutableFormatted()
 }
 
 // VerbatimChunks splits text on rune boundaries without adding, trimming or
