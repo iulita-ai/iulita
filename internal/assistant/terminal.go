@@ -143,6 +143,12 @@ func (a *Assistant) explicitTranslationRequest(text string) bool {
 	if _, ok := a.registry.Registered("translate"); !ok {
 		return false
 	}
+	return explicitTranslationText(text)
+}
+
+// explicitTranslationText recognizes source translation independently of tool
+// registration or availability, so quoted imperatives never become live actions.
+func explicitTranslationText(text string) bool {
 	text = strings.ToLower(strings.TrimSpace(text))
 	for _, polite := range []string{"please ", "пожалуйста, ", "пожалуйста ", "s’il vous plaît, ", "s'il vous plaît, ", "por favor, ", "por favor ", "נא ", "בבקשה ", "请"} {
 		text = strings.TrimPrefix(text, polite)

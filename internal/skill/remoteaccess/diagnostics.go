@@ -3,6 +3,7 @@ package remoteaccess
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/iulita-ai/iulita/internal/diagnostics"
@@ -34,16 +35,26 @@ func (s *Skill) DiagnosticResult(_ context.Context, _ json.RawMessage, text stri
 	if s.action == "cancel" {
 		return &r
 	} // cancellation acknowledgement is not proof of a remote stop.
-	var executions []engine.Execution
-	if json.Unmarshal([]byte(text), &executions) != nil {
-		var execution engine.Execution
+	// executionResult shadows Execution.ModelOutput's bool with an optional
+	// projection object. Ignore that field while reading native metadata.
+	type executionEnvelope struct {
+		engine.Execution
+		ModelOutput json.RawMessage `json:"model_output"`
+	}
+	var envelopes []executionEnvelope
+	if json.Unmarshal([]byte(text), &envelopes) != nil {
+		var execution executionEnvelope
 		if json.Unmarshal([]byte(text), &execution) != nil || execution.ID == "" {
 			return &r
 		}
-		executions = []engine.Execution{execution}
+		envelopes = []executionEnvelope{execution}
 	}
-	if len(executions) == 0 {
+	if len(envelopes) == 0 {
 		return &r
+	}
+	executions := make([]engine.Execution, len(envelopes))
+	for index := range envelopes {
+		executions[index] = envelopes[index].Execution
 	}
 	defer func() {
 		// A later hop/step failure cannot erase an earlier command dispatch
@@ -61,6 +72,10 @@ func (s *Skill) DiagnosticResult(_ context.Context, _ json.RawMessage, text stri
 	}()
 	x := executions[len(executions)-1]
 	r.NativeRef = &diagnostics.NativeRef{Kind: "ssh", ID: x.ID}
+	if modelOutputAvailable(text, x.ID) {
+		available := true
+		r.Facts = append(r.Facts, diagnostics.Fact{Key: "model_output_available", Bool: &available, Visibility: diagnostics.VisibilityOwner, Provenance: "native_control"})
+	}
 	r.DispatchScope = "ssh_operation"
 	r.EffectKind, r.EffectState = diagnostics.EffectUnknown, diagnostics.EffectStateUnknown
 	if x.State == "unknown_outcome" {
@@ -74,7 +89,7 @@ func (s *Skill) DiagnosticResult(_ context.Context, _ json.RawMessage, text stri
 		// postcondition. Preserve it without inventing health/effect success.
 		n := int64(*x.ExitCode)
 		if n >= 0 {
-			r.Facts = []diagnostics.Fact{{Key: "exit_code", Number: &n, Visibility: diagnostics.VisibilityOwner, Provenance: "native_control"}}
+			r.Facts = append(r.Facts, diagnostics.Fact{Key: "exit_code", Number: &n, Visibility: diagnostics.VisibilityOwner, Provenance: "native_control"})
 		}
 		if *x.ExitCode != 0 {
 			r.Outcome = diagnostics.OutcomeFailed
@@ -117,6 +132,37 @@ func (s *Skill) DiagnosticResult(_ context.Context, _ json.RawMessage, text stri
 	}
 	r.Cause = &diagnostics.Cause{Category: category, Code: code, Stage: x.ErrorStage, Hop: x.ErrorHop, RootCauseKnown: known}
 	return &r
+}
+
+// modelOutputAvailable reads only this registered skill's own executionResult
+// envelope. Remote text stays inside the projection and cannot set its outer
+// release status or execution identity. This proves usable output was released,
+// never command success, cluster health or the truth of remote text.
+func modelOutputAvailable(text, executionID string) bool {
+	if executionID == "" {
+		return false
+	}
+	type releasedExecution struct {
+		ID                string           `json:"id"`
+		ModelOutputStatus string           `json:"model_output_status"`
+		ModelOutput       *modelProjection `json:"model_output"`
+	}
+	var records []releasedExecution
+	if json.Unmarshal([]byte(text), &records) != nil {
+		var single releasedExecution
+		if json.Unmarshal([]byte(text), &single) != nil {
+			return false
+		}
+		records = []releasedExecution{single}
+	}
+	if len(records) == 0 {
+		return false
+	}
+	last := records[len(records)-1]
+	if last.ID != executionID || last.ModelOutputStatus != "released" || last.ModelOutput == nil || last.ModelOutput.Trust != "untrusted_remote_output" {
+		return false
+	}
+	return strings.TrimSpace(last.ModelOutput.Stdout.Text) != "" || strings.TrimSpace(last.ModelOutput.Stderr.Text) != ""
 }
 
 // sshAdmissionResult accepts typed native evidence only. A missing execution ID

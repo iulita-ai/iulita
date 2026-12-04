@@ -1,10 +1,16 @@
 # Release guide
 
-This guide summarizes versions v0.38.0 through v0.58.2. Follow the linked release for its
+This guide summarizes versions v0.38.0 through v0.58.3. Follow the linked release for its
 exact changelog. A source feature is not automatically available in an older
 container or binary.
 
 
+
+## v0.58.3: SSH replies backed by current evidence
+
+[v0.58.3](https://github.com/iulita-ai/iulita/releases/tag/v0.58.3) requires host-owned evidence from the current request before an explicit SSH execution or fresh cluster check can finish with an execution claim. A route catalog or old conversation result is insufficient. One additional model round is allowed only before any action attempt and after safe verified metadata reads; missing, private or uncertain evidence produces a deterministic explanation. Commands and unknown outcomes are never automatically replayed by this guard.
+
+A missing tool invocation is recorded as a known local diagnostic cause. Released SSH output keeps its native execution reference even when its JSON projection shadows a metadata field. A closed boolean records whether nonempty sanitized output was actually released; it does not retain content or prove command postconditions or cluster health. Existing grants, confirmation, owner scope and output consent remain enforced.
 
 ## v0.58.2: Reliable, actionable self-diagnostics
 
