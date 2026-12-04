@@ -478,7 +478,7 @@ func TestSSHRealReleasedCommandOnLastIterationKeepsInvocationWithoutExtraAnalysi
 		return sshSynthesisPlanningResponse(f, calls), nil
 	}}
 	out, err := f.assistant(provider).HandleMessage(f.ctx, f.msg)
-	if err != nil || calls != maxIterations || analyses != 0 || f.transport.calls.Load() != 1 || f.confirmer.calls != 1 || out == "" || !strings.Contains(strings.ToLower(out), "exit") || strings.Contains(out, "not dispatched") || strings.Contains(out, "not performed") || strings.Contains(out, "fixture-3 Ready") || strings.Contains(out, "owner_id") {
+	if err != nil || calls != maxIterations || analyses != 0 || f.transport.calls.Load() != 1 || f.confirmer.calls != 1 || out == "" || !strings.Contains(out, "Команда SSH завершилась с кодом 0.") || strings.Contains(out, "not dispatched") || strings.Contains(out, "not performed") || strings.Contains(out, "fixture-3 Ready") || strings.Contains(out, "owner_id") {
 		t.Fatalf("last tool iteration lost the real invocation or exceeded model budget: %q err=%v models=%d analyses=%d native=%d", out, err, calls, analyses, f.transport.calls.Load())
 	}
 }

@@ -60,9 +60,28 @@ func (a *Assistant) hasTerminalCall(calls []llm.ToolCall) bool {
 	return false
 }
 
-// finishResponse has exactly one persistence/event path. Immutable native
-// operations bypass both mutating hooks and the self-improvement transcript.
+type finalResponsePolicy uint8
+
+const (
+	mutableResponse finalResponsePolicy = iota
+	literalImmutableResponse
+	formattedImmutableResponse
+)
+
+// finishResponse preserves literal delivery for immutable native operations.
 func (a *Assistant) finishResponse(ctx context.Context, chatID, userID, response string, immutable bool, iterations int, exchanges []llm.ToolExchange) (string, error) {
+	policy := mutableResponse
+	if immutable {
+		policy = literalImmutableResponse
+	}
+	return a.finalizeResponse(ctx, chatID, userID, response, policy, iterations, exchanges)
+}
+
+// finalizeResponse has one persistence/event path. Both immutable policies
+// bypass mutating hooks and the self-improvement transcript; presentation is
+// independent, so an approved analysis can retain safe channel formatting.
+func (a *Assistant) finalizeResponse(ctx context.Context, chatID, userID, response string, policy finalResponsePolicy, iterations int, exchanges []llm.ToolExchange) (string, error) {
+	immutable := policy != mutableResponse
 	if err := a.guardConversation(context.WithoutCancel(ctx), chatID); err != nil {
 		return "", err
 	}
@@ -80,8 +99,11 @@ func (a *Assistant) finishResponse(ctx context.Context, chatID, userID, response
 	if immutable && id == 0 {
 		return "", fmt.Errorf("could not save completed operation result")
 	}
-	if immutable {
+	switch policy {
+	case literalImmutableResponse:
 		channel.MarkVerbatimResponse(ctx)
+	case formattedImmutableResponse:
+		channel.MarkImmutableFormattedResponse(ctx)
 	}
 	if !immutable {
 		a.maybeEnqueueSkillReview(saveCtx, chatID, userID, iterations, id, summarizeToolExchanges(exchanges))

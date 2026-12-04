@@ -5,10 +5,51 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode"
 
 	"github.com/iulita-ai/iulita/internal/i18n"
 	"github.com/iulita-ai/iulita/internal/llm"
+	"golang.org/x/text/language"
 )
+
+type sshReplyLocaleKey struct{}
+
+// withSSHReplyLocale only selects a native SSH fallback language. Current user
+// prose follows the existing per-message script pattern, with UI/platform locale
+// as a fallback. Quoted/fenced source and technical identifiers are excluded;
+// neither user text nor private output is retained or sent to a model here.
+func withSSHReplyLocale(ctx context.Context, channelLocale, messageLanguage, text string) context.Context {
+	locale := i18n.ResolveLocale(channelLocale, messageLanguage)
+	if len(text) > 4096 {
+		text = text[:4096]
+	}
+	var cyrillic, latin int
+	for _, word := range strings.Fields(sshIntentText(text)) {
+		if strings.ContainsAny(word, "0123456789_-/\\.@:=`") {
+			continue
+		}
+		for _, r := range word {
+			if unicode.Is(unicode.Cyrillic, r) {
+				cyrillic++
+			} else if unicode.Is(unicode.Latin, r) {
+				latin++
+			}
+		}
+	}
+	if cyrillic >= 5 && cyrillic > latin {
+		locale = language.Russian
+	} else if latin >= 5 && latin > cyrillic {
+		locale = language.English
+	}
+	return context.WithValue(ctx, sshReplyLocaleKey{}, locale)
+}
+
+func sshReplyLocale(ctx context.Context) language.Tag {
+	if locale, ok := ctx.Value(sshReplyLocaleKey{}).(language.Tag); ok {
+		return locale
+	}
+	return i18n.LocaleFrom(ctx)
+}
 
 type sshSynthesisStream struct {
 	Text      string `json:"text"`
@@ -87,7 +128,7 @@ func sshSynthesisWireText(result llm.ToolResult) (string, bool) {
 
 // This fallback never includes stdout/stderr, raw DTOs or private control IDs.
 func sshSynthesisFallback(ctx context.Context, result llm.ToolResult, reason string) string {
-	ru := strings.HasPrefix(i18n.LocaleFrom(ctx).String(), "ru")
+	ru := strings.HasPrefix(sshReplyLocale(ctx).String(), "ru")
 	if reason == "authority" {
 		if ru {
 			return "Текущее разрешение на анализ вывода SSH не подтверждено. Данные SSH не включены в этот ответ. Автоматический повтор команды не выполнялся."
@@ -99,13 +140,64 @@ func sshSynthesisFallback(ctx context.Context, result llm.ToolResult, reason str
 		exit, known = sshExitCode(result.Diagnostic)
 	}
 	if known {
-		if ru {
-			return fmt.Sprintf("Команда SSH выполнилась и завершилась с кодом %d. Автоматический разбор вывода не завершён; по этому сообщению нельзя оценить здоровье кластера или достижение цели команды. Повторный запуск не выполнялся.", exit)
+		intent := sshAnalysisIntent(result)
+		if intent == "private" {
+			if ru {
+				return fmt.Sprintf("Команда SSH завершилась с кодом %d. Вывод оставлен приватным и не передавался модели; анализ вывода не запрашивался. Код завершения сам по себе не подтверждает достижение цели команды. Повторный запуск не выполнялся.", exit)
+			}
+			return fmt.Sprintf("The SSH process returned exit code %d. Its output remains private and was not sent to the model; output analysis was not requested. An exit code alone does not confirm the command's intended result. The command was not repeated.", exit)
 		}
-		return fmt.Sprintf("The SSH command ran and returned exit code %d. Automatic output analysis did not complete; this reply cannot establish cluster health or the command's intended postcondition. The command was not repeated.", exit)
+		if intent == "requested" {
+			if ru {
+				return fmt.Sprintf("Команда SSH завершилась с кодом %d. Запрошенный разбор вывода не завершён. Код завершения сам по себе не подтверждает достижение цели команды. Повторный запуск не выполнялся.", exit)
+			}
+			return fmt.Sprintf("The SSH process returned exit code %d. The requested output analysis did not complete. An exit code alone does not confirm the command's intended result. The command was not repeated.", exit)
+		}
+		if ru {
+			return fmt.Sprintf("Команда SSH завершилась с кодом %d. Достижение цели команды отдельно не подтверждено; подтверждённого разбора вывода в этом ответе нет. Повторный запуск не выполнялся.", exit)
+		}
+		return fmt.Sprintf("The SSH process returned exit code %d. The command's intended result was not independently verified; no confirmed output analysis is available in this reply. The command was not repeated.", exit)
 	}
 	if ru {
-		return "Нет достаточных подтверждённых данных для разбора результата SSH. Состояние кластера и эффект команды не установлены. Автоматический повтор не выполнялся."
+		return "Нет достаточных подтверждённых данных об окончательном результате команды SSH. Автоматический повтор не выполнялся."
 	}
-	return "There is insufficient verified evidence to analyze this SSH result. Cluster health and the command's effect are not established. No automatic retry was performed."
+	return "There is insufficient verified evidence about the final result of the SSH command. No automatic retry was performed."
+}
+
+// sshAnalysisIntent accepts only the native adapter's bounded envelope bound
+// to this exact execution. Missing released data alone says nothing about
+// whether analysis was requested, and mixed chain steps stay conservative.
+func sshAnalysisIntent(result llm.ToolResult) string {
+	if result.Diagnostic == nil || result.Diagnostic.NativeRef == nil || result.Diagnostic.NativeRef.Kind != "ssh" || len(result.Content) > 256*1024 {
+		return ""
+	}
+	var rows []sshSynthesisEnvelope
+	if json.Unmarshal([]byte(result.Content), &rows) != nil {
+		var single sshSynthesisEnvelope
+		if json.Unmarshal([]byte(result.Content), &single) != nil {
+			return ""
+		}
+		rows = []sshSynthesisEnvelope{single}
+	}
+	if len(rows) == 0 || len(rows) > 10 || rows[len(rows)-1].ID != result.Diagnostic.NativeRef.ID {
+		return ""
+	}
+	intent := ""
+	for i := range rows {
+		row := &rows[i]
+		current := ""
+		switch row.ModelOutputStatus {
+		case "private":
+			if row.ModelOutput == nil {
+				current = "private"
+			}
+		case "released", "not_released":
+			current = "requested"
+		}
+		if row.ID == "" || current == "" || intent != "" && current != intent {
+			return ""
+		}
+		intent = current
+	}
+	return intent
 }

@@ -316,6 +316,10 @@ func (c *Channel) Start(ctx context.Context, handler channel.MessageHandler) err
 			c.noteFailure("Telegram verbatim delivery failed", c.sendVerbatimResponse(handlerCtx, tgChatID, response, msg.MessageID, 0, target.ThreadID))
 			return
 		}
+		if presentation.ImmutableFormatted() && err == nil {
+			c.sendResponseContext(handlerCtx, tgChatID, response, msg.MessageID, target.ThreadID)
+			return
+		}
 		if err == nil {
 			if weather := presentation.WeatherCard(); weather != nil && c.sendWeather(handlerCtx, msg.ChatID, msg.ResolvedUserID, i18n.ResolveLocale(msg.Locale, msg.LanguageCode).String(), weather, response) {
 				return

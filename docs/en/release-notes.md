@@ -1,10 +1,16 @@
 # Release guide
 
-This guide summarizes versions v0.38.0 through v0.58.4. Follow the linked release for its
+This guide summarizes versions v0.38.0 through v0.58.5. Follow the linked release for its
 exact changelog. A source feature is not automatically available in an older
 container or binary.
 
 
+
+## v0.58.5: Formatted SSH summaries and accurate private-output replies
+
+[v0.58.5](https://github.com/iulita-ai/iulita/releases/tag/v0.58.5) restores Telegram formatting for completed SSH summaries, including headings, emphasis, code and tables. These replies retain their immutable handling and do not enter enrichment, learning or bookmark paths.
+
+Private-only command results now report known process completion without claiming that model analysis failed. Russian and English SSH receipts follow the current user message where its language is clear, with the configured locale as fallback. Private command output remains unavailable to the model, and a process exit does not verify its intended postcondition.
 
 ## v0.58.4: Human summaries of completed SSH commands
 

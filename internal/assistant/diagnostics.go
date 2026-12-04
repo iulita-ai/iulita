@@ -144,13 +144,16 @@ func synthesisFailureExplanation(ctx context.Context, exchanges []llm.ToolExchan
 	finalText := diagnosticExplanation(ctx, &failure)
 	if failure.NativeRef != nil && failure.NativeRef.Kind == "ssh" && (failure.Outcome == diagnostics.OutcomeUnverified || failure.Outcome == diagnostics.OutcomeFailed) {
 		if _, known := sshExitCode(&failure); known {
-			finalText = sshSynthesisFallback(ctx, llm.ToolResult{Diagnostic: &failure}, "unavailable")
+			finalText = sshSynthesisFallback(ctx, sshFailureToolResult(exchanges, failure), "unavailable")
 		}
 	}
 	for _, exchange := range exchanges {
 		for _, result := range exchange.Results {
 			if result.Diagnostic == nil || result.Diagnostic.Validate() != nil || result.Diagnostic.Outcome == diagnostics.OutcomeUnverified {
 				continue
+			}
+			if failure.NativeRef != nil && failure.NativeRef.Kind == "ssh" && result.Diagnostic.NativeRef != nil && *result.Diagnostic.NativeRef == *failure.NativeRef && result.Diagnostic.Outcome == failure.Outcome {
+				continue // The exact final SSH execution is rendered with its bound native envelope above.
 			}
 			// A successful local metadata read is not the operation being
 			// explained. Its no-dispatch status must never describe a later
@@ -167,6 +170,24 @@ func synthesisFailureExplanation(ctx context.Context, exchanges []llm.ToolExchan
 	}
 	parts = append(parts, finalText)
 	return strings.Join(parts, "\n")
+}
+
+func sshFailureToolResult(exchanges []llm.ToolExchange, failure diagnostics.Result) llm.ToolResult {
+	for i := len(exchanges) - 1; i >= 0; i-- {
+		for _, call := range exchanges[i].ToolCalls {
+			if call.Name != "remote_exec" && call.Name != "remote_chain" {
+				continue
+			}
+			for j := len(exchanges[i].Results) - 1; j >= 0; j-- {
+				result := exchanges[i].Results[j]
+				if result.ToolCallID == call.ID && result.Diagnostic != nil && result.Diagnostic.NativeRef != nil && failure.NativeRef != nil && *result.Diagnostic.NativeRef == *failure.NativeRef {
+					result.Diagnostic = &failure
+					return result
+				}
+			}
+		}
+	}
+	return llm.ToolResult{Diagnostic: &failure}
 }
 
 func cloneToolResult(result llm.ToolResult) llm.ToolResult {
