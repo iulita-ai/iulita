@@ -188,6 +188,10 @@ func (s *Skill) modelResult(ctx context.Context, sc engine.Scope, x engine.Execu
 	output.Stderr.Text, cut = cutUTF8(output.Stderr.Text, allowed)
 	output.Stderr.Truncated = output.Stderr.Truncated || cut || x.Truncated
 	*budget -= len(output.Stdout.Text) + len(output.Stderr.Text)
+	skill.RegisterModelOutputAuthority(ctx, func(checkctx context.Context) error {
+		_, _, err := s.service.ModelOutputArtifact(checkctx, sc, x.ID)
+		return err
+	})
 	skill.MarkRemoteOutputUsed(ctx)
 	return output, "released"
 }

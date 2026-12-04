@@ -142,9 +142,20 @@ func synthesisFailureExplanation(ctx context.Context, exchanges []llm.ToolExchan
 	var parts []string
 	seen := map[string]bool{}
 	finalText := diagnosticExplanation(ctx, &failure)
+	if failure.NativeRef != nil && failure.NativeRef.Kind == "ssh" && (failure.Outcome == diagnostics.OutcomeUnverified || failure.Outcome == diagnostics.OutcomeFailed) {
+		if _, known := sshExitCode(&failure); known {
+			finalText = sshSynthesisFallback(ctx, llm.ToolResult{Diagnostic: &failure}, "unavailable")
+		}
+	}
 	for _, exchange := range exchanges {
 		for _, result := range exchange.Results {
 			if result.Diagnostic == nil || result.Diagnostic.Validate() != nil || result.Diagnostic.Outcome == diagnostics.OutcomeUnverified {
+				continue
+			}
+			// A successful local metadata read is not the operation being
+			// explained. Its no-dispatch status must never describe a later
+			// command that actually ran. Preserve prior write/remote effects.
+			if native := result.Diagnostic; native.Outcome == diagnostics.OutcomeSucceeded && native.DispatchState == diagnostics.NotDispatched && native.EffectKind == diagnostics.EffectNone && native.EffectState == diagnostics.EffectStateNone {
 				continue
 			}
 			text := diagnosticExplanation(ctx, result.Diagnostic)

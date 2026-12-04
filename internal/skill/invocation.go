@@ -23,6 +23,7 @@ func Invoke(ctx context.Context, s Skill, input json.RawMessage) (Result, error)
 // InvokeFunc observes a reviewed native adapter using the same original skill
 // identity, including account-repository paths that must not call legacy Execute.
 func InvokeFunc(ctx context.Context, s Skill, input json.RawMessage, execute func(context.Context) (Result, error)) (Result, error) {
+	ctx = withModelOutputAuthorityCapture(ctx)
 	ctx = context.WithValue(ctx, diagnosticCaptureKey{}, &diagnosticCapture{})
 	actionID := s.Name()
 	if action, reviewed := DiagnosticActionFor(s.Name(), input); reviewed {
@@ -32,6 +33,7 @@ func InvokeFunc(ctx context.Context, s Skill, input json.RawMessage, execute fun
 	}
 	callCtx, observation := diagnostics.Begin(ctx, diagnostics.FamilyForTool(s.Name()), actionID)
 	result, err := execute(callCtx)
+	result.ModelOutputRevalidate = capturedModelOutputAuthority(callCtx)
 	if captured := capturedDiagnostic(callCtx); captured != nil {
 		if result.Diagnostic == nil || ((result.Diagnostic.Outcome == diagnostics.OutcomeFailed || result.Diagnostic.Outcome == diagnostics.OutcomeUnknown) && result.Diagnostic.Cause != nil && !result.Diagnostic.Cause.RootCauseKnown && (result.Diagnostic.Cause.Code == "unknown_error" || result.Diagnostic.Cause.Code == "provider_rejected")) {
 			result.Diagnostic = captured

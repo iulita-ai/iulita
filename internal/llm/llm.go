@@ -24,14 +24,15 @@ type ToolCall struct {
 
 // ToolResult carries the outcome of a tool execution back to the LLM.
 type ToolResult struct {
-	ToolCallID      string
-	Content         string
-	IsError         bool
-	PendingApproval bool                     // tool has not executed; never treat this as success
-	Terminal        bool                     `json:"-"` // trusted native operation ends this turn, including errors
-	Verbatim        bool                     `json:"-"` // skip mutating postprocessing; never from provider text
-	Diagnostic      *diagnostics.Result      `json:"-"` // host-owned facts; never a model/provider field
-	Observation     *diagnostics.Observation `json:"-"` // original timing/identity retained across dedup
+	ToolCallID            string
+	Content               string
+	IsError               bool
+	PendingApproval       bool                        // tool has not executed; never treat this as success
+	Terminal              bool                        `json:"-"` // trusted native operation ends this turn, including errors
+	Verbatim              bool                        `json:"-"` // skip mutating postprocessing; never from provider text
+	Diagnostic            *diagnostics.Result         `json:"-"` // host-owned facts; never a model/provider field
+	Observation           *diagnostics.Observation    `json:"-"` // original timing/identity retained across dedup
+	ModelOutputRevalidate func(context.Context) error `json:"-"` // native-only sharing authority, never a provider field
 }
 
 // ToolExchange records one round of tool use: the assistant's response

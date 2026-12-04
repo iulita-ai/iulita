@@ -12,6 +12,12 @@ import (
 // Reading is scoped to the authenticated owner, never an artifact ID supplied by
 // the model. A delivery failure does not change execution state or retry SSH.
 func (s *Skill) deliverPrivateResult(ctx context.Context, sc engine.Scope, x engine.Execution) string {
+	// An explicitly requested model analysis should produce its human summary,
+	// not a second unsolicited raw-output message. Originals stay owner-private
+	// in Remote Access, including when analysis is unavailable.
+	if x.ModelOutput {
+		return "available_in_remote_access"
+	}
 	deliverer, ok := interact.ConfirmerFrom(ctx).(interact.PrivateResultDeliverer)
 	if !ok || x.ArtifactID == "" || x.ApprovedAt.IsZero() {
 		return "available_in_remote_access"
