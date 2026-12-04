@@ -41,10 +41,11 @@ type SynthesisModelDeclarer interface {
 // Result is a trusted native skill outcome. Delivery metadata never comes from
 // tool arguments or provider text and is not serialized into an LLM request.
 type Result struct {
-	Text        string
-	Verbatim    bool
-	Diagnostic  *diagnostics.Result      `json:"-"`
-	Observation *diagnostics.Observation `json:"-"`
+	Text                  string
+	Verbatim              bool
+	Diagnostic            *diagnostics.Result         `json:"-"`
+	Observation           *diagnostics.Observation    `json:"-"`
+	ModelOutputRevalidate func(context.Context) error `json:"-"` // native-only authority for the exact released output
 }
 
 // DiagnosticReporter supplies reviewed host-owned facts about an invocation.

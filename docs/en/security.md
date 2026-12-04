@@ -224,6 +224,15 @@ grant. This does not waive command approval. The bot must request
 configured AI provider and that the final analysis may remain in chat history.
 Dashboard command execution remains private; use the chat for model analysis.
 
+When model analysis is requested, the bot returns a human summary and does not
+also send an unsolicited raw-output message. Originals remain available to the
+owner in Remote Access. Private-only delivery without model analysis is unchanged.
+
+A completed process with usable released output gets one final analysis-only
+model call. All tools are disabled for that call, and the original sharing
+permission and current history generation are revalidated before sending and
+publishing. A successful process exit does not verify its intended postcondition.
+
 Original stdout/stderr stays encrypted in owner-private artifacts. The model
 receives an explicitly untrusted, transient projection: at most 16 KiB stdout
 and 4 KiB stderr per execution, 32 KiB per tool call and 64 KiB per turn. The

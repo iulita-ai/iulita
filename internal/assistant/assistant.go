@@ -1019,6 +1019,9 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 			if guardErr := a.guardConversation(ctx, msg.ChatID); guardErr != nil {
 				return "", guardErr
 			}
+			if sshSynthesisEligible(ctx, tc, result) {
+				return a.synthesizeSSHOnce(ctx, msg.ChatID, effectiveUserID, req, exchange, tc, result, i+1 < maxIterations)
+			}
 			if native := result.Diagnostic; native != nil && native.Validate() == nil && (native.DispatchState == diagnostics.Dispatched || native.DispatchState == diagnostics.DispatchUnknown) &&
 				(native.Outcome == diagnostics.OutcomeUnknown || native.Outcome == diagnostics.OutcomePartial || a.explainDiagnostics() && (native.Outcome == diagnostics.OutcomeFailed || native.Outcome == diagnostics.OutcomeUnverified)) && (native.EffectState == diagnostics.EffectStateUnknown || native.EffectState == diagnostics.EffectPartial) {
 				// A further model/tool round must not replay an ambiguous effect,
@@ -1100,6 +1103,7 @@ func (a *Assistant) executeSkill(ctx context.Context, chatID string, tc llm.Tool
 	defer func() {
 		if invocation != nil {
 			wireResult.Diagnostic, wireResult.Observation = invocation.Diagnostic, invocation.Observation
+			wireResult.ModelOutputRevalidate = invocation.ModelOutputRevalidate
 			return
 		}
 		attachAdmissionDiagnostic(ctx, tc.Name, &wireResult)

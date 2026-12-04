@@ -1,10 +1,16 @@
 # Release guide
 
-This guide summarizes versions v0.38.0 through v0.58.3. Follow the linked release for its
+This guide summarizes versions v0.38.0 through v0.58.4. Follow the linked release for its
 exact changelog. A source feature is not automatically available in an older
 container or binary.
 
 
+
+## v0.58.4: Human summaries of completed SSH commands
+
+[v0.58.4](https://github.com/iulita-ai/iulita/releases/tag/v0.58.4) analyzes explicitly released SSH output after a known process exit without treating an unverified business postcondition as a failed connection. The final model call has no tools, streaming, provider handoff or retry. It cannot execute the rest of a planned tool batch. Current owner scope and the original output-sharing authorization are checked before sending and before publishing the reply; unknown or partial operations remain fenced.
+
+Internal execution DTOs are removed from the analysis input, and successful local catalog reads no longer label a later command as undispatched. When model analysis was requested, raw stdout/stderr is not also pushed into chat; the encrypted original remains owner-private in Remote Access. Private-only delivery is unchanged. Known process completion, output availability and verified cluster health remain separate facts.
 
 ## v0.58.3: SSH replies backed by current evidence
 
