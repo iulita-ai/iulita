@@ -424,3 +424,6 @@ other = "This button is unavailable. Open a new response."
 
 [TelegramPromptCancel]
 other = "Cancel"
+
+[KubernetesDocsSearchUnavailable]
+other = "Web search is unavailable in this chat. I couldn't check the Kubernetes documentation."

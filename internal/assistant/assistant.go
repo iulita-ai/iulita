@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -430,14 +431,6 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 		}
 		tools = append(tools, entry.Definition)
 	}
-	if len(tools) > 0 {
-		var toolNames []string
-		for _, td := range tools {
-			toolNames = append(toolNames, td.Name)
-		}
-		a.logger.Info("tools for LLM", zap.Strings("tools", toolNames), zap.Int("count", len(toolNames)))
-	}
-
 	// Convert channel images to LLM images.
 	var images []llm.ImageAttachment
 	for _, img := range msg.Images {
@@ -652,7 +645,27 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 	}
 	dynamicPrompt := a.dynamicSystemPrompt(directiveText, factsText, insightsText, techFactsText, currentTime, sharedLocations, localeTag)
 	mcpRequired := a.mcpTurnRequirement(ctx, messageText, tools, historyForLLM)
-	sshRequired := a.sshTurnRequirement(ctx, messageText, tools, historyForLLM)
+	routing := sshTurnRouting(msg.Text, historyForLLM)
+	sshRequired := routing.required
+	docsOnly := routing.publicDocs && sshRequired == ""
+	if routing.publicDocs {
+		dynamicPrompt += "\n\n" + kubernetesDocsDirective
+	}
+	if docsOnly {
+		if !slices.ContainsFunc(tools, func(tool llm.ToolDefinition) bool { return tool.Name == "websearch" }) {
+			return a.finishResponse(ctx, msg.ChatID, effectiveUserID, i18n.T(ctx, "KubernetesDocsSearchUnavailable"), true, 0, nil)
+		}
+		tools = slices.DeleteFunc(tools, func(tool llm.ToolDefinition) bool {
+			return sshTool(tool.Name)
+		})
+	}
+	if len(tools) > 0 {
+		var toolNames []string
+		for _, td := range tools {
+			toolNames = append(toolNames, td.Name)
+		}
+		a.logger.Info("tools for LLM", zap.Strings("tools", toolNames), zap.Int("count", len(toolNames)))
+	}
 	if sshRequired != "" {
 		dynamicPrompt += "\n\n" + sshEvidenceDirective
 	}
@@ -684,6 +697,9 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 		req.ForceTool = "remember"
 		a.logger.Info("memory trigger detected, forcing remember tool",
 			zap.String("chat_id", msg.ChatID))
+	}
+	if !translationRequest && req.ForceTool == "" && docsOnly {
+		req.ForceTool = "websearch"
 	}
 
 	// Force external proxy tools when message matches their trigger keywords.
@@ -987,6 +1003,10 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 		for _, tc := range lastResp.ToolCalls {
 			if guardErr := a.guardConversation(ctx, msg.ChatID); guardErr != nil {
 				return "", guardErr
+			}
+			if docsOnly && sshTool(tc.Name) {
+				exchange.Results = append(exchange.Results, llm.ToolResult{ToolCallID: tc.ID, IsError: true, Content: "SSH is unavailable for this public documentation request. Use websearch."})
+				continue
 			}
 			// Check for duplicate tool calls via ledger. Skills with an
 			// execution policy may opt out entirely: identical HTTP calls are

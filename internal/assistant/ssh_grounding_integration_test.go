@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/iulita-ai/iulita/internal/config"
 	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/domain"
+	"github.com/iulita-ai/iulita/internal/i18n"
 	"github.com/iulita-ai/iulita/internal/llm"
 	"github.com/iulita-ai/iulita/internal/skill"
 	"go.uber.org/zap"
@@ -317,6 +319,90 @@ func TestSSHOperationalGuardPreservesAdviceHistoryAndWhyQueries(t *testing.T) {
 				t.Fatalf("non-operational request forced a new execution: %q err=%v models=%d", out, err, calls)
 			}
 		})
+	}
+}
+
+func TestKubernetesPublicDocsUsesWebSearchWithoutSSH(t *testing.T) {
+	const question = "Проверь официальную документацию Kubernetes о liveness, readiness и startup probes и пришли ссылку на найденную страницу."
+	const source = "https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/"
+	for _, failing := range []bool{false, true} {
+		t.Run(map[bool]string{false: "results", true: "provider_failure"}[failing], func(t *testing.T) {
+			registry := skill.NewRegistry()
+			catalog := &sshGroundingIntegrationSkill{name: "remote_status"}
+			execution := &sshGroundingIntegrationSkill{name: "remote_exec", approval: skill.ApprovalPrompt}
+			registry.Register(catalog)
+			registry.Register(execution)
+			web := &sshGroundingIntegrationSkill{name: "websearch", text: source,
+				result: diagnostics.Success(diagnostics.VerifyAcceptancePredicate, "search-results-v1", time.Now())}
+			failure := newFailedSearchFixture()
+			if failing {
+				registry.Register(failure)
+			} else {
+				registry.Register(web)
+			}
+			modelCalls := 0
+			provider := &funcProvider{fn: func(_ context.Context, req llm.Request) (llm.Response, error) {
+				modelCalls++
+				if strings.Contains(req.SystemPrompt, sshEvidenceDirective) || slices.ContainsFunc(req.Tools, func(tool llm.ToolDefinition) bool {
+					return sshTool(tool.Name)
+				}) {
+					t.Fatal("documentation search exposed the SSH route")
+				}
+				if modelCalls == 1 {
+					if req.ForceTool != "websearch" || !strings.Contains(req.SystemPrompt, kubernetesDocsDirective) {
+						t.Fatalf("public docs missing websearch routing: %q", req.ForceTool)
+					}
+					tools := []llm.ToolCall{{Name: "websearch", ID: "search", Input: json.RawMessage(`{"query":"Kubernetes probes"}`)}}
+					if !failing {
+						tools = append(tools, llm.ToolCall{Name: "remote_status", ID: "catalog", Input: json.RawMessage(`{}`)}, llm.ToolCall{Name: "remote_exec", ID: "command", Input: json.RawMessage(`{}`)})
+					}
+					return llm.Response{ToolCalls: tools}, nil
+				}
+				results := req.ToolExchanges[0].Results
+				if failing || modelCalls != 2 || len(results) != 3 || results[0].Content != source ||
+					!results[1].IsError || !results[2].IsError || results[2].PendingApproval {
+					t.Fatalf("incorrect tool evidence: %+v", results)
+				}
+				return llm.Response{Content: "Документация Kubernetes: " + source}, nil
+			}}
+			store := newSynthTestStore(t)
+			a := New(provider, store, registry, "test", "", 200000, zap.NewNop())
+			a.SetDiagnostics(explanationService(t))
+			msg := newTestMsg("kubernetes-docs", question)
+			msg.ChannelType, msg.Locale, msg.LanguageCode, msg.ProvenPrivateRoute = "telegram", "en", "en", true
+			out, err := a.HandleMessage(context.Background(), msg)
+			want := "Документация Kubernetes: " + source
+			if failing {
+				want = "Веб-поиск не удался. DuckDuckGo вернул HTTP 202 вместо результатов. Exa ограничил число запросов (HTTP 429)."
+			}
+			if err != nil || out != want || catalog.calls != 0 || execution.calls != 0 || web.calls+failure.calls != 1 {
+				t.Fatalf("wrong reply or tool dispatch: reply=%q error=%v catalog=%d execution=%d search=%d", out, err, catalog.calls, execution.calls, web.calls+failure.calls)
+			}
+			history, err := store.GetHistory(context.Background(), msg.ChatID, 10)
+			if err != nil || len(history) == 0 || history[len(history)-1].Content != want {
+				t.Fatalf("reply was not persisted: %+v, %v", history, err)
+			}
+		})
+	}
+}
+
+func TestKubernetesPublicDocsWithNoWebSearchReportsUnavailable(t *testing.T) {
+	if err := i18n.Init(); err != nil {
+		t.Fatal(err)
+	}
+	registry := skill.NewRegistry()
+	registry.Register(&sshGroundingIntegrationSkill{name: "remote_status"})
+	registry.Register(&sshGroundingIntegrationSkill{name: "remote_exec"})
+	provider := &funcProvider{fn: func(context.Context, llm.Request) (llm.Response, error) {
+		t.Fatal("unavailable websearch must not report an unverified source")
+		return llm.Response{}, nil
+	}}
+	a := New(provider, newSynthTestStore(t), registry, "test", "", 200000, zap.NewNop())
+	msg := newTestMsg("kubernetes-docs", "Проверь официальную документацию Kubernetes.")
+	msg.ChannelType, msg.Locale, msg.ProvenPrivateRoute = "telegram", "ru", true
+	out, err := a.HandleMessage(context.Background(), msg)
+	if err != nil || !strings.Contains(out, "веб-поиск недоступен") {
+		t.Fatalf("reply=%q error=%v", out, err)
 	}
 }
 
