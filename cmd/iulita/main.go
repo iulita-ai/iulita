@@ -1040,7 +1040,7 @@ func main() {
 	ddgClient := web.NewDDGClient(httpClient)
 	kagiClient := web.NewKagiClient(cfg.Skills.Web.KagiAPIKey, httpClient)
 	exaClient := web.NewExaClient(httpClient)
-	searcher := web.NewFallbackSearcher(braveClient, ddgClient, kagiClient, exaClient)
+	searcher := web.NewFallbackSearcher(braveClient, ddgClient, kagiClient, exaClient).WithLogger(logger)
 	webSearchSkill := websearch.New(searcher, braveClient)
 	registry.RegisterWithManifest(webSearchSkill, webManifest)
 	registry.RegisterInGroup(webfetch.New(web.NewSafeHTTPClient(15*time.Second, httpClient)), "websearch")

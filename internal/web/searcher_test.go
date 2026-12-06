@@ -3,9 +3,15 @@ package web
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
+
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 type mockSearcher struct {
@@ -116,5 +122,30 @@ func TestFallbackOmitsDisabledAndUnsafeErrorText(t *testing.T) {
 	var failure *SearchError
 	if !errors.As(err, &failure) || len(failure.Failures) != 1 || strings.Contains(err.Error(), "sensitive") {
 		t.Fatal(err)
+	}
+}
+
+func TestFallbackEvidenceContainsProviderAndFailureOnly(t *testing.T) {
+	failed := &mockSearcher{err: statusError(ProviderDuckDuckGo, 202)}
+	success := NewBraveClient("test-key-placeholder", &http.Client{Transport: exaTestRoundTrip(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"web":{"results":[{"title":"site","url":"https://example.com/"}]}}`)), Request: req}, nil
+	})})
+	core, observed := observer.New(zap.InfoLevel)
+	chain := NewFallbackSearcher(failed, success).WithLogger(zap.New(core))
+	results, err := chain.Search(context.Background(), "query-canary", 1)
+	if err != nil || len(results) != 1 {
+		t.Fatal(results, err)
+	}
+	logged := observed.FilterMessage("web search fallback succeeded").All()
+	if len(logged) != 1 {
+		t.Fatalf("want exactly one success record, got %d", len(logged))
+	}
+	fields := logged[0].ContextMap()
+	previous, ok := fields["previous_failures"].([]any)
+	if !ok || fields["provider"] != "brave" || len(previous) != 1 || previous[0] != "duckduckgo returned HTTP 202" {
+		t.Fatalf("unexpected fields: %v", fields)
+	}
+	if strings.Contains(fmt.Sprint(fields), "query-canary") || strings.Contains(fmt.Sprint(fields), "test-key-placeholder") || strings.Contains(fmt.Sprint(fields), "example.com") {
+		t.Fatal("search evidence exposed content")
 	}
 }
