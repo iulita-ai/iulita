@@ -424,3 +424,6 @@ other = "Эта кнопка недоступна. Откройте новый �
 
 [TelegramPromptCancel]
 other = "Отмена"
+
+[KubernetesDocsSearchUnavailable]
+other = "В этом чате веб-поиск недоступен. Проверить документацию Kubernetes не удалось."
