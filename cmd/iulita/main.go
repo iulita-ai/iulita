@@ -315,7 +315,9 @@ func main() {
 	credStore.RegisterEnvMapping("deepseek.api_key", "DEEPSEEK_API_KEY")
 	credStore.RegisterEnvMapping("telegram.token", "TELEGRAM_TOKEN")
 	credStore.RegisterEnvMapping("skills.todoist.api_token", "TODOIST_API_TOKEN")
-	credStore.RegisterEnvMapping("skills.websearch.brave_api_key", "BRAVE_API_KEY")
+	credStore.RegisterEnvMapping("skills.web.api_key", "BRAVE_API_KEY")
+	credStore.RegisterEnvMapping("skills.websearch.brave_api_key", "BRAVE_API_KEY") // legacy credential name
+	credStore.RegisterEnvMapping("skills.web.kagi_api_key", "KAGI_API_KEY")
 	// Wire credential store ↔ config store delegation.
 	cfgStore.SetCredentialProvider(credStore)
 	credStore.SetConfigFallback(cfgStore)
@@ -952,11 +954,7 @@ func main() {
 	registry.Register(diagnoseTool)
 	registry.Register(askuser.New())
 
-	var caps []string
-	if cfg.Skills.Web.APIKey != "" {
-		caps = append(caps, "web")
-	}
-	caps = append(caps, "memory")
+	caps := []string{"memory", "web"}
 	registry.SetCapabilities(caps)
 	registry.Register(datetime.New())
 
@@ -1040,9 +1038,10 @@ func main() {
 	}
 	braveClient := web.NewBraveClient(cfg.Skills.Web.APIKey, httpClient)
 	ddgClient := web.NewDDGClient(httpClient)
-	searcher := web.NewFallbackSearcher(braveClient, ddgClient)
+	kagiClient := web.NewKagiClient(cfg.Skills.Web.KagiAPIKey, httpClient)
+	exaClient := web.NewExaClient(httpClient)
+	searcher := web.NewFallbackSearcher(braveClient, ddgClient, kagiClient, exaClient).WithLogger(logger)
 	webSearchSkill := websearch.New(searcher, braveClient)
-	webSearchSkill.SetReloader(registry, cfgStore)
 	registry.RegisterWithManifest(webSearchSkill, webManifest)
 	registry.RegisterInGroup(webfetch.New(web.NewSafeHTTPClient(15*time.Second, httpClient)), "websearch")
 
@@ -1156,15 +1155,6 @@ func main() {
 					return u.Scheme
 				}()))
 		}
-	}
-
-	// Web capability always on — DDG fallback requires no API key.
-	caps = append(caps, "web")
-	registry.SetCapabilities(caps)
-	if cfg.Skills.Web.APIKey != "" {
-		logger.Info("web search: Brave (primary) + DDG (fallback)")
-	} else {
-		logger.Info("web search: DDG only (no Brave API key)")
 	}
 
 	// MCP metadata management remains available while execution is disabled.
@@ -1562,6 +1552,7 @@ func main() {
 		allSecretKeys[k] = v
 	}
 	cfgStore.SetSecretKeys(allSecretKeys)
+	webSearchSkill.SetReloader(cfgStore, kagiClient, exaClient)
 
 	// Auto-migrate secrets from config_overrides → credentials table.
 	if migrated, migrErr := credStore.MigrateFromConfigOverrides(ctx, cfgStore); migrErr != nil {

@@ -134,7 +134,7 @@ func TestSSHReplyLocaleUsesOriginalUserTextBeforeQuoteAndPrivateOutput(t *testin
 func TestSSHAnalysisIntentNeedsExactNativeEnvelopeAndMatchingCall(t *testing.T) {
 	zero := int64(0)
 	native := diagnostics.Result{Outcome: diagnostics.OutcomeUnverified, DispatchState: diagnostics.Dispatched, EffectKind: diagnostics.EffectUnknown, EffectState: diagnostics.EffectStateUnknown, Verification: diagnostics.VerificationUnverified, NativeRef: &diagnostics.NativeRef{Kind: "ssh", ID: "current-native"}, Facts: []diagnostics.Fact{{Key: "exit_code", Number: &zero, Visibility: diagnostics.VisibilityOwner, Provenance: "native_control"}}}
-	ctx := withSSHReplyLocale(i18n.WithLocale(context.Background(), language.English), "en", "en", "надо грохнуть research-e1-20261020-tgnk2")
+	ctx := withTurnReplyLocale(i18n.WithLocale(context.Background(), language.English), "en", "en", "надо грохнуть research-e1-20261020-tgnk2")
 	for _, test := range []struct {
 		name, body, callID, want string
 	}{

@@ -2,7 +2,6 @@ package web
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -18,14 +17,14 @@ type DDGClient struct {
 
 // NewDDGClient creates a new DuckDuckGo search client.
 func NewDDGClient(httpClient *http.Client) *DDGClient {
-	if httpClient == nil {
-		httpClient = http.DefaultClient
-	}
-	return &DDGClient{httpClient: httpClient}
+	return &DDGClient{httpClient: newSearchHTTPClient(httpClient)}
 }
 
 // Search implements Searcher via DuckDuckGo HTML scraping.
 func (c *DDGClient) Search(ctx context.Context, query string, count int) ([]SearchResult, error) {
+	if count <= 0 {
+		count = 5
+	}
 	u := "https://html.duckduckgo.com/html/"
 
 	form := url.Values{}
@@ -33,60 +32,69 @@ func (c *DDGClient) Search(ctx context.Context, query string, count int) ([]Sear
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, strings.NewReader(form.Encode()))
 	if err != nil {
-		return nil, fmt.Errorf("creating DDG request: %w", err)
+		return nil, invalidResponse(ProviderDuckDuckGo)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; Iulita/1.0)")
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("DDG request: %w", err)
+		return nil, requestError(ProviderDuckDuckGo, err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("DDG returned status %d", resp.StatusCode)
+		return nil, statusError(ProviderDuckDuckGo, resp.StatusCode)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024)) // 512KB limit
 	if err != nil {
-		return nil, fmt.Errorf("reading DDG response: %w", err)
+		return nil, requestError(ProviderDuckDuckGo, err)
 	}
 
-	results := parseDDGHTML(string(body), count)
+	results, empty := parseDDGPage(string(body), count)
+	if len(results) == 0 && !empty {
+		return nil, invalidResponse(ProviderDuckDuckGo)
+	}
 	return results, nil
 }
 
-// parseDDGHTML extracts search results from DuckDuckGo HTML response.
+// parseDDGPage extracts search results from DuckDuckGo HTML response.
 // DDG HTML uses <a class="result__a"> for titles/URLs and
 // <a class="result__snippet"> for descriptions.
-func parseDDGHTML(body string, maxResults int) []SearchResult {
+func parseDDGPage(body string, maxResults int) ([]SearchResult, bool) {
 	tokenizer := html.NewTokenizer(strings.NewReader(body))
 
 	var results []SearchResult
+	var empty bool
 	for {
-		if len(results) >= maxResults {
-			break
-		}
-
 		tt := tokenizer.Next()
 		switch tt {
 		case html.ErrorToken:
-			return results //nolint:nilerr
+			return results, empty
 		case html.StartTagToken:
 			tn, hasAttr := tokenizer.TagName()
-			if string(tn) != "a" || !hasAttr {
+			if !hasAttr {
 				continue
 			}
-
+			isLink := string(tn) == "a"
 			attrs := readAttrs(tokenizer)
 			class := attrs["class"]
+			if hasDDGEmptyMarker(class) {
+				empty = true
+			}
+			if !isLink {
+				continue
+			}
 			href := attrs["href"]
 
 			if class == "result__a" && href != "" {
+				if len(results) >= maxResults {
+					return results, empty
+				}
 				title := extractText(tokenizer, "a")
 				parsedURL := extractDDGURL(href)
-				if parsedURL == "" || title == "" {
+				if !validSearchURL(parsedURL) || title == "" {
 					continue
 				}
 				results = append(results, SearchResult{
@@ -99,7 +107,15 @@ func parseDDGHTML(body string, maxResults int) []SearchResult {
 			}
 		}
 	}
-	return results
+}
+
+func hasDDGEmptyMarker(value string) bool {
+	for _, class := range strings.Fields(value) {
+		if class == "no-results" || class == "result--no-result" {
+			return true
+		}
+	}
+	return false
 }
 
 // readAttrs reads all attributes from the current token.

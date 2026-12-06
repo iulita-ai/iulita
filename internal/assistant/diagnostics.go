@@ -7,10 +7,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/iulita-ai/iulita/internal/channel"
 	"github.com/iulita-ai/iulita/internal/diagnostics"
+	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/i18n"
 	"github.com/iulita-ai/iulita/internal/llm"
 	"github.com/iulita-ai/iulita/internal/skill"
+	"github.com/iulita-ai/iulita/internal/skill/interact"
+	"golang.org/x/text/language"
 )
 
 // SetDiagnostics attaches passive observation before message processing starts.
@@ -91,12 +95,70 @@ func (a *Assistant) requiredToolSatisfied(name string, input json.RawMessage, re
 	return result.Diagnostic.Confirmed(proof)
 }
 
+// failedWebSearch accepts the reviewed builtin's failure only. A raw tool
+// error or a model-supplied error string cannot trigger this response.
+func (a *Assistant) failedWebSearch(name string, result llm.ToolResult) bool {
+	native := result.Diagnostic
+	return name == "websearch" && a.registry.IsBuiltin(name) && !result.PendingApproval &&
+		native != nil && native.Outcome == diagnostics.OutcomeFailed && native.Cause != nil &&
+		native.Cause.Code == diagnostics.CodeWebSearchFailed && native.Validate() == nil
+}
+
+type webSearchRussianFallback struct{}
+
+// A photo or file may carry no caption. Reuse the already loaded history of
+// this conversation without giving an attachment, quotation or another actor a vote.
+func withWebSearchMediaLocale(ctx context.Context, msg channel.IncomingMessage, current *domain.ChatMessage, history []domain.ChatMessage) context.Context {
+	if msg.ChannelType != "telegram" || i18n.TagString(i18n.LocaleFrom(ctx)) != "en" {
+		return ctx
+	}
+	if _, hasText := searchProseLanguage(msg.Text); hasText {
+		return ctx
+	}
+	if i18n.ResolveLocale("", msg.LanguageCode) == language.Russian {
+		return context.WithValue(ctx, webSearchRussianFallback{}, true)
+	}
+	if current.UserID == "" {
+		return ctx
+	}
+	for i := len(history) - 1; i >= 0; i-- {
+		item := history[i]
+		if item.ID >= current.ID || item.ChatID != current.ChatID || item.UserID != current.UserID || item.Role != domain.RoleUser {
+			continue
+		}
+		hint, hasText := searchProseLanguage(item.Content)
+		if hasText {
+			if hint == language.Russian {
+				return context.WithValue(ctx, webSearchRussianFallback{}, true)
+			}
+			break
+		}
+	}
+	return ctx
+}
+
+func searchProseLanguage(text string) (language.Tag, bool) {
+	// Stored rows can start with the quote marker after TrimSpace. Include a
+	// newline so sshIntentText recognizes it at the very start of the row too.
+	text = text[:min(len(text), 4096)]
+	text, _, _ = strings.Cut(text, "[document: ")
+	text = strings.ReplaceAll(text, "[image]", "")
+	return replyProseLanguage("\n" + text)
+}
+
 func diagnosticExplanation(ctx context.Context, result *diagnostics.Result) string {
 	if result == nil {
 		fallback := diagnostics.DefaultResult(nil)
 		result = &fallback
 	}
-	return diagnostics.RenderResult(*result, i18n.TagString(i18n.LocaleFrom(ctx)))
+	locale := i18n.TagString(i18n.LocaleFrom(ctx))
+	if locale == "en" && result.Cause != nil && result.Cause.Code == diagnostics.CodeWebSearchFailed {
+		historyRussian := ctx.Value(webSearchRussianFallback{}) != nil
+		if actor, ok := interact.TurnActorFrom(ctx); ok && actor.Channel == "telegram" && (historyRussian || turnReplyLocale(ctx) == language.Russian) {
+			locale = "ru"
+		}
+	}
+	return diagnostics.RenderResult(*result, locale)
 }
 
 func requiredDiagnosticExplanation(ctx context.Context, result *diagnostics.Result) string {

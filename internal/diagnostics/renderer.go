@@ -11,6 +11,9 @@ import (
 func RenderResult(result Result, locale string) string {
 	r := OwnerProjection(result)
 	ru := strings.HasPrefix(locale, "ru")
+	if r.Cause != nil && r.Cause.Code == CodeWebSearchFailed {
+		return renderWebSearchFailure(r.Facts, ru)
+	}
 	message := "The result of the operation could not be verified."
 	if ru {
 		message = "Результат операции не удалось подтвердить."

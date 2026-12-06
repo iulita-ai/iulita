@@ -3,10 +3,11 @@ package web
 import (
 	"context"
 	"encoding/json"
-	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -26,16 +27,13 @@ type BraveClient struct {
 
 // NewBraveClient creates a new Brave Search API client.
 func NewBraveClient(apiKey string, httpClient *http.Client) *BraveClient {
-	if httpClient == nil {
-		httpClient = http.DefaultClient
-	}
-	return &BraveClient{apiKey: apiKey, httpClient: httpClient}
+	return &BraveClient{apiKey: strings.TrimSpace(apiKey), httpClient: newSearchHTTPClient(httpClient)}
 }
 
 // UpdateAPIKey updates the API key at runtime (hot-reload).
 func (c *BraveClient) UpdateAPIKey(key string) {
 	c.mu.Lock()
-	c.apiKey = key
+	c.apiKey = strings.TrimSpace(key)
 	c.mu.Unlock()
 }
 
@@ -47,6 +45,14 @@ func (c *BraveClient) getAPIKey() string {
 
 // Search performs a web search and returns up to count results.
 func (c *BraveClient) Search(ctx context.Context, query string, count int) ([]SearchResult, error) {
+	key := c.getAPIKey()
+	if key == "" {
+		return nil, ErrProviderDisabled
+	}
+	if count <= 0 {
+		count = 5
+	}
+	count = min(count, 10)
 	u, _ := url.Parse("https://api.search.brave.com/res/v1/web/search")
 	q := u.Query()
 	q.Set("q", query)
@@ -55,23 +61,23 @@ func (c *BraveClient) Search(ctx context.Context, query string, count int) ([]Se
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return nil, fmt.Errorf("creating request: %w", err)
+		return nil, invalidResponse(ProviderBrave)
 	}
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("X-Subscription-Token", c.getAPIKey())
+	req.Header.Set("X-Subscription-Token", key)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("search request: %w", err)
+		return nil, requestError(ProviderBrave, err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("search API returned status %d", resp.StatusCode)
+		return nil, statusError(ProviderBrave, resp.StatusCode)
 	}
 
 	var body struct {
-		Web struct {
+		Web *struct {
 			Results []struct {
 				Title       string `json:"title"`
 				URL         string `json:"url"`
@@ -79,17 +85,32 @@ func (c *BraveClient) Search(ctx context.Context, query string, count int) ([]Se
 			} `json:"results"`
 		} `json:"web"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		return nil, fmt.Errorf("decoding response: %w", err)
+	encoded, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes+1))
+	if err != nil {
+		return nil, requestError(ProviderBrave, err)
 	}
-
-	results := make([]SearchResult, 0, len(body.Web.Results))
+	if len(encoded) > maxAPIResponseBytes || json.Unmarshal(encoded, &body) != nil {
+		return nil, invalidResponse(ProviderBrave)
+	}
+	if body.Web == nil {
+		return nil, nil
+	}
+	results := make([]SearchResult, 0, min(len(body.Web.Results), count))
 	for _, r := range body.Web.Results {
+		if !validSearchURL(r.URL) || strings.TrimSpace(r.Title) == "" {
+			continue
+		}
+		if len(results) >= count {
+			break
+		}
 		results = append(results, SearchResult{
 			Title:       r.Title,
 			URL:         r.URL,
 			Description: r.Description,
 		})
+	}
+	if len(results) == 0 && len(body.Web.Results) > 0 {
+		return nil, invalidResponse(ProviderBrave)
 	}
 	return results, nil
 }
