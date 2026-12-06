@@ -12,23 +12,36 @@ import (
 	"golang.org/x/text/language"
 )
 
-type sshReplyLocaleKey struct{}
+type turnReplyLocaleKey struct{}
 
-// withSSHReplyLocale only selects a native SSH fallback language. Current user
+// withTurnReplyLocale records a language hint for native replies. Current user
 // prose follows the existing per-message script pattern, with UI/platform locale
 // as a fallback. Quoted/fenced source and technical identifiers are excluded;
 // neither user text nor private output is retained or sent to a model here.
-func withSSHReplyLocale(ctx context.Context, channelLocale, messageLanguage, text string) context.Context {
+func withTurnReplyLocale(ctx context.Context, channelLocale, messageLanguage, text string) context.Context {
 	locale := i18n.ResolveLocale(channelLocale, messageLanguage)
+	if hint, _ := replyProseLanguage(text); hint != language.Und {
+		locale = hint
+	}
+	return context.WithValue(ctx, turnReplyLocaleKey{}, locale)
+}
+
+// replyProseLanguage returns whether there were any authored letters, even
+// when the text does not provide enough evidence for a Russian/English hint.
+func replyProseLanguage(text string) (language.Tag, bool) {
 	if len(text) > 4096 {
 		text = text[:4096]
 	}
 	var cyrillic, latin int
+	hasLetters := false
 	for _, word := range strings.Fields(sshIntentText(text)) {
 		if strings.ContainsAny(word, "0123456789_-/\\.@:=`") {
 			continue
 		}
 		for _, r := range word {
+			if unicode.IsLetter(r) {
+				hasLetters = true
+			}
 			if unicode.Is(unicode.Cyrillic, r) {
 				cyrillic++
 			} else if unicode.Is(unicode.Latin, r) {
@@ -37,15 +50,16 @@ func withSSHReplyLocale(ctx context.Context, channelLocale, messageLanguage, tex
 		}
 	}
 	if cyrillic >= 5 && cyrillic > latin {
-		locale = language.Russian
-	} else if latin >= 5 && latin > cyrillic {
-		locale = language.English
+		return language.Russian, true
 	}
-	return context.WithValue(ctx, sshReplyLocaleKey{}, locale)
+	if latin >= 5 && latin > cyrillic {
+		return language.English, true
+	}
+	return language.Und, hasLetters
 }
 
-func sshReplyLocale(ctx context.Context) language.Tag {
-	if locale, ok := ctx.Value(sshReplyLocaleKey{}).(language.Tag); ok {
+func turnReplyLocale(ctx context.Context) language.Tag {
+	if locale, ok := ctx.Value(turnReplyLocaleKey{}).(language.Tag); ok {
 		return locale
 	}
 	return i18n.LocaleFrom(ctx)
@@ -128,7 +142,7 @@ func sshSynthesisWireText(result llm.ToolResult) (string, bool) {
 
 // This fallback never includes stdout/stderr, raw DTOs or private control IDs.
 func sshSynthesisFallback(ctx context.Context, result llm.ToolResult, reason string) string {
-	ru := strings.HasPrefix(sshReplyLocale(ctx).String(), "ru")
+	ru := strings.HasPrefix(turnReplyLocale(ctx).String(), "ru")
 	if reason == "authority" {
 		if ru {
 			return "Текущее разрешение на анализ вывода SSH не подтверждено. Данные SSH не включены в этот ответ. Автоматический повтор команды не выполнялся."

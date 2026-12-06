@@ -1,8 +1,6 @@
 package web
 
 import (
-	"net/http"
-	"net/http/httptest"
 	"testing"
 )
 
@@ -27,15 +25,7 @@ const testDDGHTML = `<!DOCTYPE html>
 </html>`
 
 func TestDDGClient_ParseResults(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html")
-		w.Write([]byte(testDDGHTML))
-	}))
-	defer srv.Close()
-
-	// Override the URL by using a custom client that redirects to our test server.
-	// Since DDGClient hardcodes the URL, we test parseDDGHTML directly.
-	results := parseDDGHTML(testDDGHTML, 5)
+	results, _ := parseDDGPage(testDDGHTML, 5)
 	if len(results) != 3 {
 		t.Fatalf("expected 3 results, got %d", len(results))
 	}
@@ -56,16 +46,26 @@ func TestDDGClient_ParseResults(t *testing.T) {
 }
 
 func TestDDGClient_MaxResults(t *testing.T) {
-	results := parseDDGHTML(testDDGHTML, 1)
-	if len(results) != 1 {
-		t.Errorf("expected 1 result with max=1, got %d", len(results))
+	results, _ := parseDDGPage(testDDGHTML, 1)
+	if len(results) != 1 || results[0].Description == "" {
+		t.Fatalf("expected one complete result, got %+v", results)
 	}
 }
 
 func TestDDGClient_EmptyHTML(t *testing.T) {
-	results := parseDDGHTML("<html><body></body></html>", 5)
+	results, empty := parseDDGPage("<html><body></body></html>", 5)
+	if empty {
+		t.Fatal("unrecognized blank page counts as confirmed empty results")
+	}
 	if len(results) != 0 {
 		t.Errorf("expected 0 results for empty HTML, got %d", len(results))
+	}
+}
+
+func TestDDGRecognizesAnEmptyResultsPage(t *testing.T) {
+	results, empty := parseDDGPage(`<html><div class="result result--no-result">No results</div></html>`, 5)
+	if !empty || len(results) != 0 {
+		t.Fatalf("want confirmed empty results, got %v %v", results, empty)
 	}
 }
 

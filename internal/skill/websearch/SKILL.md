@@ -1,13 +1,16 @@
 ---
 name: websearch
-description: Search the web using Brave Search API
+description: Search the public web using the configured providers
 capabilities:
   - web
 config_keys:
   - skills.web.api_key
+  - skills.web.kagi_api_key
+  - skills.web.exa_enabled
   - skills.web.system_prompt
 secret_keys:
   - skills.web.api_key
+  - skills.web.kagi_api_key
 ---
 
 Use websearch for current events, prices, weather, and other real-time information.

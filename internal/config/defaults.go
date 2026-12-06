@@ -41,6 +41,7 @@ func DefaultConfig(paths *Paths) *Config {
 			RefreshExpiry: "168h",
 		},
 		Skills: SkillsConfig{
+			Web: WebConfig{ExaEnabled: true},
 			Dir: paths.SkillsDir(),
 			Memory: MemoryConfig{
 				HalfLifeDays: 30,

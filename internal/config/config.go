@@ -412,6 +412,8 @@ type TodoistConfig struct {
 type WebConfig struct {
 	Provider     string `koanf:"provider"`
 	APIKey       string `koanf:"api_key"`
+	KagiAPIKey   string `koanf:"kagi_api_key"`
+	ExaEnabled   bool   `koanf:"exa_enabled"`
 	SystemPrompt string `koanf:"system_prompt"` // overrides embedded SKILL.md if set
 }
 
@@ -526,6 +528,12 @@ func Load(path string, paths *Paths) (*Config, *koanf.Koanf, bool, error) {
 	if err := k.Load(env.Provider("IULITA_", ".", func(s string) string {
 		// Preserve Telegram feature leaf names for explicit environment opt-outs.
 		switch s {
+		case "IULITA_SKILLS_WEB_API_KEY":
+			return "skills.web.api_key"
+		case "IULITA_SKILLS_WEB_KAGI_API_KEY":
+			return "skills.web.kagi_api_key"
+		case "IULITA_SKILLS_WEB_EXA_ENABLED":
+			return "skills.web.exa_enabled"
 		case "IULITA_TELEGRAM_PREFERRED_USERNAME":
 			return "telegram.preferred_username"
 		case "IULITA_TELEGRAM_TEST_ENVIRONMENT":
@@ -670,6 +678,7 @@ func structToMap(cfg *Config) map[string]interface{} {
 	m["mobile.runtime_file"] = cfg.Mobile.RuntimeFile
 
 	// Skills
+	m["skills.web.exa_enabled"] = cfg.Skills.Web.ExaEnabled
 	m["skills.translate.enabled"] = cfg.Skills.Translate.Enabled
 	m["skills.craft.native_owner_id"] = cfg.Skills.Craft.NativeOwnerID
 	m["skills.todoist.native_owner_id"] = cfg.Skills.Todoist.NativeOwnerID

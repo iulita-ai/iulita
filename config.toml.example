@@ -199,9 +199,13 @@ model = ""
 # system_prompt = "When the user asks about insights, use list_insights tool."
 
 [skills.web]
-# Brave Search API key for websearch/webfetch skills
-# Set via IULITA_SKILLS_WEB_API_KEY env var
+# Web search tries Brave when configured, DuckDuckGo, Kagi when configured, then Exa.
+# Brave key may also be supplied via BRAVE_API_KEY or IULITA_SKILLS_WEB_API_KEY.
 api_key = ""
+# Kagi Search v1 bills each request to this key. Also accepts KAGI_API_KEY or IULITA_SKILLS_WEB_KAGI_API_KEY.
+kagi_api_key = ""
+# Use the anonymous Exa web search fallback (subject to the provider's free rate limit).
+exa_enabled = true
 # System prompt for web search/fetch skills (overrides embedded SKILL.md if set).
 # system_prompt = "Use websearch for current events, prices, weather. Use webfetch to read specific URLs."
 
