@@ -41,6 +41,7 @@ IULITA_CLAUDE_MODEL        → claude.model
 IULITA_STORAGE_PATH        → storage.path
 IULITA_SERVER_ADDRESS      → server.address
 IULITA_PROXY_URL           → proxy.url
+IULITA_TELEGRAM_PROXY_URL  → telegram.proxy_url
 ```
 
 **Mapping rule**: strip `IULITA_` prefix, lowercase, replace `_` with `.`.
@@ -176,6 +177,7 @@ Missing day keys default to true after upgrades; explicit false values and persi
 | Key | Default | Description |
 |-----|---------|-------------|
 | `proxy.url` | — | HTTP/SOCKS5 proxy (restart-only) |
+| `telegram.proxy_url` | — | HTTP(S) proxy for Telegram bot API calls and file transfers. Set `IULITA_TELEGRAM_PROXY_URL` in a database-managed deployment. An empty value inherits the application transport. Restart to apply. |
 
 ### Memory
 

@@ -155,6 +155,8 @@ func newChannel(token string, allowedIDs []int64, clearFn ClearFunc, debounceWin
 		client = &http.Client{Timeout: 100 * time.Second}
 	}
 	opts := []bot.Option{
+		// Read the full identity once below, through the same verified transport.
+		bot.WithSkipGetMe(),
 		// Long-poll window for getUpdates; the client must outlive it.
 		bot.WithHTTPClient(60*time.Second, channel.DiagnosticHTTPClient(client)),
 		bot.WithAllowedUpdates(telegramAllowedUpdates()),
@@ -168,11 +170,7 @@ func newChannel(token string, allowedIDs []int64, clearFn ClearFunc, debounceWin
 	}
 	b, err := bot.New(token, opts...)
 	if err != nil {
-		return nil, fmt.Errorf("creating telegram bot: %w", err)
-	}
-	me, err := b.GetMe(context.Background())
-	if err != nil {
-		return nil, fmt.Errorf("telegram getMe: %w", err)
+		return nil, fmt.Errorf("creating telegram bot: invalid bot configuration")
 	}
 
 	allowed := make(map[int64]struct{}, len(allowedIDs))
@@ -180,14 +178,9 @@ func newChannel(token string, allowedIDs []int64, clearFn ClearFunc, debounceWin
 		allowed[id] = struct{}{}
 	}
 
-	logger.Info("telegram bot authorized", zap.String("username", me.Username))
-
 	result := &Channel{
 		bot:             b,
 		testEnvironment: test,
-		topicsEnabled:   me.HasTopicsEnabled,
-		username:        me.Username,
-		botID:           me.ID,
 		http:            client,
 		allowedIDs:      allowed,
 		clearFn:         clearFn,
@@ -202,12 +195,15 @@ func newChannel(token string, allowedIDs []int64, clearFn ClearFunc, debounceWin
 		locLimiter:      ratelimit.New(MaxLocationSendsPerHour, time.Hour),
 		logger:          logger,
 	}
-	identityCtx, cancelIdentity := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancelIdentity()
-	var identity BotFullInfo
-	if result.businessCall(identityCtx, "getMe", nil, &identity) == nil && identity.ID == result.botID {
-		result.fullInfo = identity
+	identity, err := ReadBotIdentity(context.Background(), client, token, test)
+	if err != nil {
+		return nil, fmt.Errorf("telegram getMe: %w", err)
 	}
+	result.botID = identity.ID
+	result.username = identity.Username
+	result.topicsEnabled = identity.HasTopicsEnabled
+	result.fullInfo = identity
+	logger.Info("telegram bot authorized", zap.String("username", identity.Username))
 	return result, nil
 }
 
@@ -346,7 +342,7 @@ func (c *Channel) Start(ctx context.Context, handler channel.MessageHandler) err
 		c.logger.Info("message debouncing enabled", zap.Duration("window", c.debounceWindow))
 	}
 
-	// Health monitor: periodic bot.GetMe() check.
+	// Health monitor: periodic identity check.
 	go c.healthMonitor(ctx)
 	go c.runDayDelivery(ctx)
 	syncCtx, stopTopicSync := context.WithCancel(ctx)
@@ -1036,7 +1032,7 @@ func (c *Channel) healthMonitor(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if _, err := c.bot.GetMe(ctx); err != nil {
+			if _, err := ReadBotIdentity(ctx, c.http, c.bot.Token(), c.testEnvironment); err != nil {
 				consecutiveFailures++
 				c.logger.Error("telegram health check failed",
 					zap.Error(err),

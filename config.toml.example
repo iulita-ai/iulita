@@ -52,6 +52,8 @@ quota_global_bytes = 5000000000
 quota_user_bytes = 1000000000
 
 [telegram]
+# Optional Telegram-only HTTP(S) proxy. An empty value inherits the app transport.
+# proxy_url = ""
 # Optional verified secondary usernames assigned in BotFather (without @):
 # aliases = ["IulitaAgent"]
 # preferred_username = "IulitaAgent"

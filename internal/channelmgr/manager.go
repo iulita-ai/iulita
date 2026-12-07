@@ -109,6 +109,7 @@ type Config struct {
 	Store              storage.Repository
 	CfgStore           cryptoProvider     // may be nil; used to decrypt dashboard channel configs
 	CredentialResolver credentialResolver // may be nil; credential binding support
+	TelegramProxyURL   string             // Telegram-only override for the deployment HTTP transport
 	HTTPClient         *http.Client       // may be nil; used for Telegram API calls
 	UserResolver       channel.UserResolver
 
@@ -151,6 +152,7 @@ type Manager struct {
 	cfgStore           cryptoProvider
 	credentialResolver credentialResolver
 	httpClient         *http.Client
+	httpClientErr      error // invalid Telegram override prevents only Telegram channels from starting
 	userResolver       channel.UserResolver
 	clearFn            func(ctx context.Context, chatID string) error
 	bus                *eventbus.Bus      // observability (nil-safe)
@@ -190,12 +192,14 @@ type Manager struct {
 
 // New creates a new Manager with the given configuration.
 func New(cfg Config) *Manager {
+	client, clientErr := telegram.NewHTTPClient(cfg.HTTPClient, cfg.TelegramProxyURL)
 	return &Manager{
 		running:                 make(map[string]*ManagedChannel),
 		store:                   cfg.Store,
 		cfgStore:                cfg.CfgStore,
 		credentialResolver:      cfg.CredentialResolver,
-		httpClient:              cfg.HTTPClient,
+		httpClient:              client,
+		httpClientErr:           clientErr,
 		userResolver:            cfg.UserResolver,
 		clearFn:                 cfg.ClearFn,
 		configToken:             cfg.ConfigToken,
@@ -941,6 +945,9 @@ func (m *Manager) restartInstance(ctx context.Context, instance domain.ChannelIn
 }
 
 func (m *Manager) createTelegramChannel(instance domain.ChannelInstance) (*telegram.Channel, error) {
+	if m.httpClientErr != nil {
+		return nil, m.httpClientErr
+	}
 	var (
 		token             string
 		testEnvironment   bool

@@ -231,6 +231,7 @@ type TelegramConfig struct {
 	Aliases               []string `koanf:"aliases"`
 	PreferredUsername     string   `koanf:"preferred_username"`
 	BrandedAvatarUsername string   `koanf:"branded_avatar_username"`
+	ProxyURL              string   `koanf:"proxy_url"`        // optional deployment-owned transport override
 	TestEnvironment       bool     `koanf:"test_environment"` // isolated Telegram test server; requires dedicated test credentials
 	DayWidgets            bool     `koanf:"day_widgets"`      // default on; explicit false disables cards
 	DayActions            bool     `koanf:"day_actions"`      // default on; writes still require owner checks and confirmation
@@ -537,6 +538,8 @@ func Load(path string, paths *Paths) (*Config, *koanf.Koanf, bool, error) {
 			return "skills.web.exa_enabled"
 		case "IULITA_TELEGRAM_PREFERRED_USERNAME":
 			return "telegram.preferred_username"
+		case "IULITA_TELEGRAM_PROXY_URL":
+			return "telegram.proxy_url"
 		case "IULITA_TELEGRAM_BRANDED_AVATAR_USERNAME":
 			return "telegram.branded_avatar_username"
 		case "IULITA_TELEGRAM_TEST_ENVIRONMENT":
@@ -743,6 +746,7 @@ func structToMap(cfg *Config) map[string]interface{} {
 	if cfg.Telegram.PreferredUsername != "" {
 		m["telegram.preferred_username"] = cfg.Telegram.PreferredUsername
 	}
+	m["telegram.proxy_url"] = cfg.Telegram.ProxyURL
 	m["telegram.test_environment"] = cfg.Telegram.TestEnvironment
 	m["telegram.day_widgets"] = cfg.Telegram.DayWidgets
 	m["telegram.day_actions"] = cfg.Telegram.DayActions

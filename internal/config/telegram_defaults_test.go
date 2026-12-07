@@ -125,3 +125,41 @@ func TestTelegramBrandedAvatarEnv(t *testing.T) {
 		t.Fatalf("avatar target not loaded: %v", err)
 	}
 }
+
+func TestTelegramProxyConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		name, env, want string
+		managed         bool
+	}{
+		{"toml", "", "https://from-file.example", false},
+		{"env", "http://from-env.example", "http://from-env.example", false},
+		{"db-managed", "http://from-env.example", "http://from-env.example", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			paths := testPaths(t)
+			if err := os.MkdirAll(paths.ConfigDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			file := filepath.Join(paths.ConfigDir, "config.toml")
+			if err := os.WriteFile(file, []byte("[telegram]\nproxy_url = \"https://from-file.example\"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.managed {
+				if err := os.WriteFile(filepath.Join(paths.ConfigDir, "db_managed"), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("IULITA_PROXY_URL", "http://global.example")
+			if tc.env != "" {
+				t.Setenv("IULITA_TELEGRAM_PROXY_URL", tc.env)
+			}
+			cfg, _, _, err := Load(file, paths)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Telegram.ProxyURL != tc.want || cfg.Proxy.URL != "http://global.example" {
+				t.Fatal("incorrect proxy scope or precedence")
+			}
+		})
+	}
+}
