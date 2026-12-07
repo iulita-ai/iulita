@@ -228,11 +228,12 @@ type TelegramConfig struct {
 	BusinessDailyStars               int64  `koanf:"business_daily_stars"`
 	BusinessRestoreGeneration        string `koanf:"business_restore_generation"` // rotate before activating a restored database
 
-	Aliases           []string `koanf:"aliases"`
-	PreferredUsername string   `koanf:"preferred_username"`
-	TestEnvironment   bool     `koanf:"test_environment"` // isolated Telegram test server; requires dedicated test credentials
-	DayWidgets        bool     `koanf:"day_widgets"`      // default on; explicit false disables cards
-	DayActions        bool     `koanf:"day_actions"`      // default on; writes still require owner checks and confirmation
+	Aliases               []string `koanf:"aliases"`
+	PreferredUsername     string   `koanf:"preferred_username"`
+	BrandedAvatarUsername string   `koanf:"branded_avatar_username"`
+	TestEnvironment       bool     `koanf:"test_environment"` // isolated Telegram test server; requires dedicated test credentials
+	DayWidgets            bool     `koanf:"day_widgets"`      // default on; explicit false disables cards
+	DayActions            bool     `koanf:"day_actions"`      // default on; writes still require owner checks and confirmation
 
 	Token          string  `koanf:"token"`
 	AllowedIDs     []int64 `koanf:"allowed_ids"`
@@ -536,6 +537,8 @@ func Load(path string, paths *Paths) (*Config, *koanf.Koanf, bool, error) {
 			return "skills.web.exa_enabled"
 		case "IULITA_TELEGRAM_PREFERRED_USERNAME":
 			return "telegram.preferred_username"
+		case "IULITA_TELEGRAM_BRANDED_AVATAR_USERNAME":
+			return "telegram.branded_avatar_username"
 		case "IULITA_TELEGRAM_TEST_ENVIRONMENT":
 			return "telegram.test_environment"
 		case "IULITA_TELEGRAM_DAY_WIDGETS":

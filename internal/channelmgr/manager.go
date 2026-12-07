@@ -127,6 +127,8 @@ type Config struct {
 	// DraftStreaming enables experimental sendMessageDraft reply streaming.
 	ConfigTestEnvironment bool
 	ConfigDraftStreaming  bool
+	BrandedAvatarUsername string
+	LoadBrandedAvatar     func() ([]byte, error)
 
 	// Transcriber for voice messages (nil = disabled).
 	Transcriber telegram.TranscriptionProvider
@@ -165,11 +167,13 @@ type Manager struct {
 	configRateLimit         int
 	configRateWindow        time.Duration
 
-	transcriber     telegram.TranscriptionProvider
-	testEnvironment bool
-	draftStreaming  bool
-	business        *telegrambusiness.Service
-	businessPoll    telegrambusiness.PollRepository
+	brandedAvatarUsername string
+	loadBrandedAvatar     func() ([]byte, error)
+	transcriber           telegram.TranscriptionProvider
+	testEnvironment       bool
+	draftStreaming        bool
+	business              *telegrambusiness.Service
+	businessPoll          telegrambusiness.PollRepository
 
 	bookmarkSvc       bookmark.Service       // nil = no bookmark feature
 	commandRegistrar  CommandRegistrar       // set via SetCommandRegistrar
@@ -204,6 +208,8 @@ func New(cfg Config) *Manager {
 		transcriber:             cfg.Transcriber,
 		testEnvironment:         cfg.ConfigTestEnvironment,
 		draftStreaming:          cfg.ConfigDraftStreaming,
+		brandedAvatarUsername:   strings.TrimPrefix(strings.TrimSpace(cfg.BrandedAvatarUsername), "@"),
+		loadBrandedAvatar:       cfg.LoadBrandedAvatar,
 		bus:                     cfg.Bus,
 		logger:                  cfg.Logger,
 	}
@@ -520,6 +526,9 @@ func (m *Manager) SetBotPhoto(ctx context.Context, instanceID string, data []byt
 	}
 	if mc.tg == nil {
 		return fmt.Errorf("channel instance %q is not a Telegram channel", instanceID)
+	}
+	if m.managesAvatar(mc.tg) {
+		return m.updateBrandedAvatar(ctx, mc.tg, data, true)
 	}
 	return mc.tg.SetBotPhoto(ctx, data)
 }
@@ -892,6 +901,9 @@ func (m *Manager) startInstance(parentCtx context.Context, instance domain.Chann
 	m.mu.Unlock()
 	m.recomputeSlackWrite() // a newly-started Slack instance may enable posting
 
+	if mc.tg != nil && m.managesAvatar(mc.tg) {
+		m.wg.Go(func() { m.syncBrandedAvatar(instanceCtx, mc.tg) })
+	}
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()

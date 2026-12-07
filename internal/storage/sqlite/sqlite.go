@@ -117,6 +117,7 @@ func (s *Store) RunMigrations(ctx context.Context) error {
 		{(*domain.User)(nil), "users"},
 		{(*domain.UserChannel)(nil), "user_channels"},
 		{(*domain.ChannelInstance)(nil), "channel_instances"},
+		{(*telegramAvatar)(nil), "telegram_avatars"},
 		{(*domain.ChatMessage)(nil), "chat_messages"},
 		{(*domain.Reminder)(nil), "reminders"},
 		{(*reminderDeliveryClaim)(nil), "reminder_delivery_claims"},
