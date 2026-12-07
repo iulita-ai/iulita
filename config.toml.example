@@ -55,6 +55,8 @@ quota_user_bytes = 1000000000
 # Optional verified secondary usernames assigned in BotFather (without @):
 # aliases = ["IulitaAgent"]
 # preferred_username = "IulitaAgent"
+# Set to one production bot’s canonical getMe username to apply bundled avatar updates.
+# branded_avatar_username = ""
 # Telegram isolated test server only; requires test-server credentials:
 # test_environment = false
 # Enabled by default, including upgrades of configs without these keys.

@@ -1790,6 +1790,8 @@ func main() {
 		ConfigRateWindow:      configRateWindow,
 		ConfigTestEnvironment: cfg.Telegram.TestEnvironment,
 		ConfigDraftStreaming:  cfg.Telegram.DraftStreaming,
+		BrandedAvatarUsername: cfg.Telegram.BrandedAvatarUsername,
+		LoadBrandedAvatar:     ui.BotAvatar,
 		Transcriber:           transcriber,
 		Bus:                   bus,
 		Logger:                logger,

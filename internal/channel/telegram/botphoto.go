@@ -4,81 +4,122 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"image"
+	"image/draw"
+	"image/jpeg"
+	_ "image/png" // dashboard uploads also accept PNG
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
-
-	"go.uber.org/zap"
+	"time"
 )
 
-// SetBotPhoto uploads a new profile photo for the bot.
-// data must be JPEG or PNG bytes, max 5 MB.
-func (c *Channel) SetBotPhoto(_ context.Context, data []byte) error {
-	c.logger.Info("SetBotPhoto called", zap.Int("data_len", len(data)))
+// ErrPhotoRejected means the update failed before dispatch or Telegram declined it.
+var ErrPhotoRejected = errors.New("telegram profile photo rejected")
 
-	// Telegram Bot API 9.4: setMyProfilePhoto expects "photo" as an InputProfilePhoto
-	// JSON object. For a static photo, the structure is:
-	//   photo = {"type": "static", "photo": "attach://photo_file"}
-	// and the actual file is sent as a multipart field named "photo_file".
-	var buf bytes.Buffer
-	w := multipart.NewWriter(&buf)
+// PhotoRetryError reports a definitive, temporary refusal before an upload was applied.
+type PhotoRetryError struct{ After time.Duration }
 
-	// 1. Add the "photo" field as JSON describing the InputProfilePhotoStatic.
-	if err := w.WriteField("photo", `{"type":"static","photo":"attach://photo_file"}`); err != nil {
-		return fmt.Errorf("setMyProfilePhoto: writing photo field: %w", err)
+func (e *PhotoRetryError) Error() string {
+	return fmt.Sprintf("Telegram avatar update busy, retry in %s", e.After)
+}
+func (e *PhotoRetryError) Unwrap() error { return ErrPhotoRejected }
+
+const maxBotPhotoBytes = 5 << 20
+
+func botPhotoJPEG(data []byte) ([]byte, error) {
+	if len(data) == 0 || len(data) > maxBotPhotoBytes {
+		return nil, fmt.Errorf("%w: expected an image up to 5 MB", ErrPhotoRejected)
 	}
-
-	// 2. Add the actual image file as "photo_file" multipart part.
-	partHeader := make(textproto.MIMEHeader)
-	partHeader.Set("Content-Disposition", `form-data; name="photo_file"; filename="photo.png"`)
-	partHeader.Set("Content-Type", "image/png")
-	part, err := w.CreatePart(partHeader)
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || (format != "png" && format != "jpeg") || cfg.Width < 1 || cfg.Height < 1 ||
+		cfg.Width > 4096 || cfg.Height > 4096 || cfg.Width*cfg.Height > 4<<20 {
+		return nil, fmt.Errorf("%w: expected JPEG or PNG up to four megapixels and 4096 pixels per side", ErrPhotoRejected)
+	}
+	if format == "jpeg" {
+		return data, nil
+	}
+	img, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
-		return fmt.Errorf("setMyProfilePhoto: creating form file: %w", err)
+		return nil, fmt.Errorf("%w: invalid PNG", ErrPhotoRejected)
 	}
-	if _, writeErr := part.Write(data); writeErr != nil {
-		return fmt.Errorf("setMyProfilePhoto: writing data: %w", writeErr)
+	opaque := image.NewRGBA(img.Bounds())
+	draw.Draw(opaque, opaque.Bounds(), image.White, image.Point{}, draw.Src)
+	draw.Draw(opaque, opaque.Bounds(), img, img.Bounds().Min, draw.Over)
+	var encoded bytes.Buffer
+	if err := jpeg.Encode(&encoded, opaque, &jpeg.Options{Quality: 92}); err != nil || encoded.Len() > maxBotPhotoBytes {
+		return nil, fmt.Errorf("%w: unable to produce a JPEG under 5 MB", ErrPhotoRejected)
 	}
-	if closeErr := w.Close(); closeErr != nil {
-		return fmt.Errorf("setMyProfilePhoto: closing multipart: %w", closeErr)
-	}
+	return encoded.Bytes(), nil
+}
 
-	c.logger.Info("SetBotPhoto multipart built",
-		zap.Int("total_body_size", buf.Len()),
-		zap.String("content_type", w.FormDataContentType()))
-
-	apiURL := fmt.Sprintf("https://api.telegram.org/bot%s/setMyProfilePhoto", c.bot.Token())
-	req, err := http.NewRequest(http.MethodPost, apiURL, &buf)
+// SetBotPhoto uploads an InputProfilePhotoStatic (Telegram requires a fresh JPEG).
+func (c *Channel) SetBotPhoto(ctx context.Context, data []byte) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	photo, err := botPhotoJPEG(data)
 	if err != nil {
-		return fmt.Errorf("setMyProfilePhoto: creating request: %w", err)
+		return err
 	}
-	req.Header.Set("Content-Type", w.FormDataContentType())
-
-	resp, err := http.DefaultClient.Do(req)
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	if err = form.WriteField("photo", `{"type":"static","photo":"attach://photo_file"}`); err != nil {
+		return ErrPhotoRejected
+	}
+	part, err := form.CreatePart(textproto.MIMEHeader{
+		"Content-Disposition": {`form-data; name="photo_file"; filename="avatar.jpg"`},
+		"Content-Type":        {"image/jpeg"},
+	})
 	if err != nil {
-		return fmt.Errorf("setMyProfilePhoto: %w", err)
+		return ErrPhotoRejected
 	}
-	defer resp.Body.Close() //nolint:errcheck // best-effort close
-
-	body, readErr := io.ReadAll(resp.Body)
-	if readErr != nil {
-		return fmt.Errorf("setMyProfilePhoto: reading response: %w", readErr)
+	if _, err = part.Write(photo); err != nil || form.Close() != nil {
+		return ErrPhotoRejected
 	}
-	c.logger.Info("SetBotPhoto response",
-		zap.Int("status", resp.StatusCode),
-		zap.String("body", string(body)))
 
+	api := "https://api.telegram.org/bot" + c.bot.Token() + "/"
+	if c.testEnvironment {
+		api += "test/"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, api+"setMyProfilePhoto", &body)
+	if err != nil || ctx.Err() != nil {
+		return ErrPhotoRejected
+	}
+	req.Header.Set("Content-Type", form.FormDataContentType())
+	client := *c.http
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	// Transport errors can include the token-bearing URL and proxy responses may echo it.
+	unacknowledged := errors.New("telegram profile photo update was not acknowledged")
+	if err != nil {
+		return unacknowledged
+	}
+	defer resp.Body.Close() //nolint:errcheck // response body is bounded
 	var result struct {
-		Ok          bool   `json:"ok"`
-		Description string `json:"description"`
+		OK         bool `json:"ok"`
+		Result     bool `json:"result"`
+		ErrorCode  int  `json:"error_code"`
+		Parameters struct {
+			RetryAfter int64 `json:"retry_after"`
+		} `json:"parameters"`
 	}
-	if err := json.Unmarshal(body, &result); err != nil {
-		return fmt.Errorf("setMyProfilePhoto: status %d, body: %s", resp.StatusCode, string(body))
+	reply, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
+	if err != nil || len(reply) > 4096 || json.Unmarshal(reply, &result) != nil {
+		return unacknowledged
 	}
-	if !result.Ok {
-		return fmt.Errorf("setMyProfilePhoto: %s", result.Description)
+	if resp.StatusCode == http.StatusOK && result.OK && result.Result {
+		return nil
 	}
-	return nil
+	if !result.OK && result.ErrorCode == http.StatusTooManyRequests && resp.StatusCode == result.ErrorCode {
+		// Treat any wait beyond a day as a day; the startup retry window is shorter.
+		wait := min(max(result.Parameters.RetryAfter, 1), 86400)
+		return &PhotoRetryError{After: time.Duration(wait) * time.Second}
+	}
+	if !result.OK && result.ErrorCode >= 400 && result.ErrorCode < 500 && result.ErrorCode == resp.StatusCode {
+		return fmt.Errorf("%w (HTTP %d)", ErrPhotoRejected, resp.StatusCode)
+	}
+	return unacknowledged
 }

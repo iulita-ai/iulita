@@ -117,3 +117,11 @@ func TestTelegramDayMissingAndInvalidOverrides(t *testing.T) {
 		t.Fatal("partially applied invalid overrides")
 	}
 }
+
+func TestTelegramBrandedAvatarEnv(t *testing.T) {
+	t.Setenv("IULITA_TELEGRAM_BRANDED_AVATAR_USERNAME", "fixture_bot")
+	cfg, _, _, err := Load("", testPaths(t))
+	if err != nil || cfg.Telegram.BrandedAvatarUsername != "fixture_bot" {
+		t.Fatalf("avatar target not loaded: %v", err)
+	}
+}
