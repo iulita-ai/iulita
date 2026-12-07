@@ -13,7 +13,7 @@ import (
 type transactionKey struct{}
 type repoRequest struct {
 	repository *Repository
-	tx         *sql.Tx
+	tx         *repoTx
 	done       bool
 }
 type repoTx struct {
@@ -21,6 +21,9 @@ type repoTx struct {
 	owns    bool
 	release func()
 	once    sync.Once
+	change  func(string)
+	changed map[string]struct{}
+	parent  *repoTx
 }
 
 // Commit commits the transaction boundary owned by this operation.
@@ -29,7 +32,27 @@ func (t *repoTx) Commit() error {
 		return nil
 	}
 	defer t.once.Do(t.release)
-	return t.Tx.Commit()
+	if err := t.Tx.Commit(); err != nil {
+		return err
+	}
+	for owner := range t.changed {
+		t.change(owner)
+	}
+	return nil
+}
+
+func (t *repoTx) changedOwner(owner string) {
+	if t.parent != nil {
+		t.parent.changedOwner(owner)
+		return
+	}
+	if t.change == nil {
+		return
+	}
+	if t.changed == nil {
+		t.changed = make(map[string]struct{})
+	}
+	t.changed[owner] = struct{}{}
 }
 
 // Rollback rolls back the transaction boundary owned by this operation.
@@ -45,7 +68,7 @@ func (r *Repository) begin(ctx context.Context) (*repoTx, error) {
 		if root.repository != r || root.done {
 			return nil, ErrConflict
 		}
-		return &repoTx{Tx: root.tx}, nil
+		return &repoTx{Tx: root.tx.Tx, parent: root.tx}, nil
 	}
 	// Queue local writers before occupying pooled connections or SQLite's
 	// unfair busy handler. BEGIN IMMEDIATE remains the cross-process fence.
@@ -57,7 +80,7 @@ func (r *Repository) begin(ctx context.Context) (*repoTx, error) {
 		r.writers.Release(1)
 		return nil, err
 	}
-	owned := &repoTx{Tx: tx, owns: true, release: func() { r.writers.Release(1) }}
+	owned := &repoTx{Tx: tx, owns: true, change: r.browserChange, release: func() { r.writers.Release(1) }}
 	handedOff := false
 	defer func() {
 		if !handedOff {
@@ -104,7 +127,7 @@ func (r *Repository) Operation(ctx context.Context, owner, client, method, id st
 		return nil, false, err
 	}
 	defer tx.Rollback() //nolint:errcheck // Cleanup only; preserve the operation result.
-	root := &repoRequest{repository: r, tx: tx.Tx}
+	root := &repoRequest{repository: r, tx: tx}
 	defer func() { root.done = true }()
 	digest := sha256.Sum256(payload)
 	// Bodies are a bounded cache; compact effect/digest tombstones never expire.

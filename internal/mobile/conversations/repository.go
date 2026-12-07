@@ -51,6 +51,8 @@ type Message struct {
 
 // Repository stores owned conversations, turns and durable operation metadata.
 type Repository struct {
+	browser        bool
+	browserChange  func(string)
 	media          cipher.AEAD
 	db             *sql.DB
 	authorityReads *sql.DB
@@ -168,15 +170,17 @@ func (r *Repository) Create(ctx context.Context, owner, title string, settings S
 	if n != 1 {
 		return Conversation{}, ErrNotFound
 	}
-	if checkErr2 := bump(ctx, tx, owner); checkErr2 != nil {
-		return Conversation{}, checkErr2
-	}
 	c, err := getFull(ctx, tx, owner, id)
 	if err != nil {
 		return c, err
 	}
-	if checkErr3 := r.event(ctx, tx, owner, id, c.Generation, "", 0, "", "conversation.changed"); checkErr3 != nil {
-		return c, checkErr3
+	if !r.browser || ctx.Value(browserDraftKey{}) == nil {
+		if checkErr := bump(ctx, tx, owner); checkErr != nil {
+			return c, checkErr
+		}
+		if operationErr := r.event(ctx, tx, owner, id, c.Generation, "", 0, "", "conversation.changed"); operationErr != nil {
+			return c, operationErr
+		}
 	}
 	return c, tx.Commit()
 }

@@ -144,10 +144,12 @@ type Config struct {
 // It implements channel.MessageSender and channel.StreamingSender as a multiplexer,
 // routing calls to the correct running channel based on chatID lookup.
 type Manager struct {
-	diagnostics *diagnostics.Service
-	mu          sync.RWMutex
-	running     map[string]*ManagedChannel // instanceID → running channel
+	workspaceBookmark func(context.Context, string, string) (int64, bool, error)
+	diagnostics       *diagnostics.Service
+	mu                sync.RWMutex
+	running           map[string]*ManagedChannel // instanceID → running channel
 
+	workspaceDelivery  func(context.Context, string, string) (diagnostics.Result, error)
 	store              storage.Repository
 	cfgStore           cryptoProvider
 	credentialResolver credentialResolver
@@ -539,6 +541,20 @@ func (m *Manager) SetBotPhoto(ctx context.Context, instanceID string, data []byt
 
 // --- SendMessage / StartStream (channel.MessageSender + channel.StreamingSender) ---
 
+// SetWorkspaceBookmark configures the resolver used by legacy web instances.
+func (m *Manager) SetWorkspaceBookmark(fn func(context.Context, string, string) (int64, bool, error)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.workspaceBookmark = fn
+}
+
+// SetWorkspaceDelivery installs the durable route for switched web accounts.
+func (m *Manager) SetWorkspaceDelivery(fn func(context.Context, string, string) (diagnostics.Result, error)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.workspaceDelivery = fn
+}
+
 // SendMessage routes the message to the channel instance associated with chatID.
 // Falls back to the first running channel if no specific instance is found.
 func (m *Manager) SendMessage(ctx context.Context, chatID string, text string) error {
@@ -549,16 +565,52 @@ func (m *Manager) SendMessage(ctx context.Context, chatID string, text string) e
 // SendMessageDiagnostic routes one send and preserves the selected transport's native proof.
 func (m *Manager) SendMessageDiagnostic(ctx context.Context, chatID, text string) (diagnostics.Result, error) {
 	callCtx, observation := diagnostics.Begin(ctx, diagnostics.FamilyDelivery, "send")
-	sender := m.senderFor(ctx, chatID)
-	if sender == nil {
-		err := fmt.Errorf("no running channel available")
-		result := diagnostics.Result{Outcome: diagnostics.OutcomeBlocked, DispatchState: diagnostics.NotDispatched, EffectKind: diagnostics.EffectNone, EffectState: diagnostics.EffectStateNone, Verification: diagnostics.VerificationNotApplicable, Cause: &diagnostics.Cause{Category: diagnostics.CategoryConfiguration, Code: "delivery_unconfirmed"}}
+	if result, handled, err := m.sendWorkspaceDelivery(callCtx, chatID, text, func() (diagnostics.Result, error) {
+		return m.sendToChannel(callCtx, m.senderFor(ctx, chatID), chatID, text)
+	}); handled {
 		diagnostics.End(callCtx, observation, result)
 		return result, err
 	}
-	result, err := channel.SendMessageDiagnostic(callCtx, sender, chatID, text)
+	result, err := m.sendToChannel(callCtx, m.senderFor(ctx, chatID), chatID, text)
 	diagnostics.End(callCtx, observation, result)
 	return result, err
+}
+
+func (m *Manager) sendWorkspaceDelivery(ctx context.Context, chatID, text string, legacy func() (diagnostics.Result, error)) (diagnostics.Result, bool, error) {
+	owner, web := domain.WebConversationOwner(chatID)
+	gate, available := m.store.(interface {
+		BeginWorkspaceLegacyWrite(context.Context, string, bool) (func(), bool, error)
+	})
+	if !web || !available {
+		return diagnostics.Result{}, false, nil
+	}
+	release, frozen, err := gate.BeginWorkspaceLegacyWrite(ctx, owner, true)
+	if err != nil {
+		return diagnostics.DefaultResult(err), true, err
+	}
+	defer release()
+	if !frozen {
+		result, checkErr := legacy()
+		return result, true, checkErr
+	}
+	m.mu.RLock()
+	deliver := m.workspaceDelivery
+	m.mu.RUnlock()
+	if deliver == nil {
+		checkErr := fmt.Errorf("workspace delivery unavailable")
+		return diagnostics.DefaultResult(checkErr), true, checkErr
+	}
+	result, err := deliver(ctx, owner, text)
+	return result, true, err
+}
+
+func (m *Manager) sendToChannel(ctx context.Context, sender channel.StreamingSender, chatID, text string) (diagnostics.Result, error) {
+	if sender == nil {
+		err := fmt.Errorf("no running channel available")
+		result := diagnostics.Result{Outcome: diagnostics.OutcomeBlocked, DispatchState: diagnostics.NotDispatched, EffectKind: diagnostics.EffectNone, EffectState: diagnostics.EffectStateNone, Verification: diagnostics.VerificationNotApplicable, Cause: &diagnostics.Cause{Category: diagnostics.CategoryConfiguration, Code: "delivery_unconfirmed"}}
+		return result, err
+	}
+	return channel.SendMessageDiagnostic(ctx, sender, chatID, text)
 }
 
 // StartStream opens a streaming session on the channel instance associated with chatID.
@@ -832,6 +884,7 @@ func (m *Manager) startInstance(parentCtx context.Context, instance domain.Chann
 		web := webchat.New(m.logger)
 		web.SetInstanceID(instance.ID)
 		web.SetDiagnostics(m.diagnostics)
+		web.SetWorkspaceBookmark(m.workspaceBookmark)
 		if m.bookmarkSvc != nil {
 			web.SetBookmarkService(m.bookmarkSvc)
 		}
@@ -1211,6 +1264,12 @@ func (m *Manager) firstRunning() channel.StreamingSender {
 
 // senderFor returns the StreamingSender for a chatID, with fallback to any running channel.
 func (m *Manager) senderFor(ctx context.Context, chatID string) channel.StreamingSender {
+	if _, web := domain.WebConversationOwner(chatID); web {
+		if sender := m.GetWebChat(); sender != nil {
+			return sender
+		}
+		return nil
+	}
 	instanceID := m.lookupInstanceForChat(ctx, chatID)
 	if instanceID != "" {
 		m.mu.RLock()
@@ -1257,6 +1316,13 @@ func (m *Manager) SendToInstance(ctx context.Context, instance, chat, text strin
 	m.mu.RUnlock()
 	if sender == nil {
 		return fmt.Errorf("channel instance unavailable")
+	}
+	if managed.web != nil {
+		if _, handled, err := m.sendWorkspaceDelivery(ctx, chat, text, func() (diagnostics.Result, error) {
+			return m.sendToChannel(ctx, sender, chat, text)
+		}); handled {
+			return err
+		}
 	}
 	return sender.SendMessage(ctx, chat, text)
 }

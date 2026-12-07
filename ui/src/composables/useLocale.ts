@@ -1,5 +1,6 @@
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { getAccessToken } from '../api'
 
 const STORAGE_KEY = 'iulita.locale'
 const RTL_LOCALES = ['he']
@@ -26,7 +27,7 @@ export function useLocale() {
 
     // Persist to backend (best-effort).
     try {
-      const token = localStorage.getItem('token')
+      const token = getAccessToken()
       if (token) {
         await fetch('/api/auth/locale', {
           method: 'PATCH',

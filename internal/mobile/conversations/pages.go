@@ -61,7 +61,11 @@ func (r *Repository) List(ctx context.Context, owner string, archived bool, limi
 			return nil, "", securetoken.ErrCursor
 		}
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT id FROM mobile_conversations WHERE owner_id=? AND (? OR archived=0) AND id>? ORDER BY id LIMIT ?`, owner, archived, c.AfterID, limit+1)
+	query := `SELECT id FROM mobile_conversations WHERE owner_id=? AND (? OR archived=0) AND id>?`
+	if r.browser {
+		query += ` AND NOT EXISTS (SELECT 1 FROM web_drafts WHERE conversation_id=mobile_conversations.id)`
+	}
+	rows, err := tx.QueryContext(ctx, query+` ORDER BY id LIMIT ?`, owner, archived, c.AfterID, limit+1)
 	if err != nil {
 		return nil, "", err
 	}

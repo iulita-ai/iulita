@@ -30,6 +30,9 @@ func (r *Repository) event(ctx context.Context, tx *repoTx, owner, conversation 
 		return err
 	}
 	_, err := tx.ExecContext(ctx, `DELETE FROM mobile_events WHERE owner_id=? AND (event_seq<=? OR created_at<?)`, owner, int64(seq)-10000, time.Now().Add(-7*24*time.Hour).UnixMilli())
+	if err == nil {
+		tx.changedOwner(owner)
+	}
 	return err
 }
 

@@ -144,10 +144,14 @@ describe('Models admin controls', () => {
     data.connections[0]!.source = 'environment'
     vi.mocked(modelsApi.settings).mockResolvedValue(data)
     const wrapper = mount(Models); await flushPromises()
+    const providers = wrapper.findAll('.provider-option')
+    await providers.find(button => button.text().includes('DeepSeek'))!.trigger('click')
     const inputs = wrapper.findAllComponents(NInput)
-    expect(inputs.filter(input => input.props('type') === 'password' && !input.props('disabled'))).toHaveLength(1)
     expect(inputs.find(input => input.props('value') === 'https://api.deepseek.com/v1')!.props('disabled')).toBe(true)
+    expect(inputs.find(input => input.props('type') === 'password')!.props('disabled')).toBe(true)
     expect(wrapper.text()).toContain('environment setting controls this connection')
+    await providers.find(button => button.text().includes('Z.ai'))!.trigger('click')
+    expect(wrapper.findAllComponents(NInput).some(input => input.props('type') === 'password' && !input.props('disabled'))).toBe(true)
     wrapper.unmount()
   })
 

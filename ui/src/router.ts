@@ -1,5 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router'
-import { isLoggedIn, isAdmin } from './api'
+import { ensureFreshAccessToken, isAdmin } from './api'
 
 const router = createRouter({
   history: createWebHistory(),
@@ -12,7 +12,7 @@ const router = createRouter({
       meta: { public: true },
     },
     {
-      path: '/',
+      path: '/overview',
       name: 'dashboard',
       component: () => import('./views/Dashboard.vue'),
     },
@@ -42,25 +42,25 @@ const router = createRouter({
       component: () => import('./views/TechFacts.vue'),
     },
     {
-      path: '/usage',
+      path: '/admin/usage', alias: '/usage',
       name: 'usage',
       component: () => import('./views/Usage.vue'),
       meta: { admin: true },
     },
     {
-      path: '/skill-stats',
+      path: '/admin/skill-stats', alias: '/skill-stats',
       name: 'skill-stats',
       component: () => import('./views/SkillStats.vue'),
       meta: { admin: true },
     },
     {
-      path: '/skill-proposals',
+      path: '/admin/skill-proposals', alias: '/skill-proposals',
       name: 'skill-proposals',
       component: () => import('./views/SkillProposals.vue'),
       meta: { admin: true },
     },
     {
-      path: '/models',
+      path: '/admin/models', alias: '/models',
       name: 'models',
       component: () => import('./views/Models.vue'),
       meta: { admin: true },
@@ -71,25 +71,25 @@ const router = createRouter({
       component: () => import('./views/Settings.vue'),
     },
     {
-      path: '/users',
+      path: '/admin/users', alias: '/users',
       name: 'users',
       component: () => import('./views/Users.vue'),
       meta: { admin: true },
     },
     {
-      path: '/channels',
+      path: '/admin/channels', alias: '/channels',
       name: 'channels',
       component: () => import('./views/Channels.vue'),
       meta: { admin: true },
     },
     {
-      path: '/remote-access',
+      path: '/admin/remote-access', alias: '/remote-access',
       name: 'remote-access',
       component: () => import('./views/RemoteAccess.vue'),
       meta: { admin: true },
     },
     {
-      path: '/credentials',
+      path: '/admin/credentials', alias: '/credentials',
       name: 'credentials',
       component: () => import('./views/Credentials.vue'),
       meta: { admin: true },
@@ -107,16 +107,18 @@ const router = createRouter({
       // Available to every authenticated user: artifacts are owner-scoped.
     },
     {
-      path: '/agent-jobs',
+      path: '/admin/agent-jobs', alias: '/agent-jobs',
       name: 'agent-jobs',
       component: () => import('./views/AgentJobs.vue'),
       meta: { admin: true },
     },
-    {
-      path: '/chat',
-      name: 'chat',
-      component: () => import('./views/Chat.vue'),
-    },
+    { path: '/', redirect: { name: 'chat' } },
+    { path: '/chat', name: 'chat', meta: { chat: true }, component: () => import('./views/WorkspaceChat.vue') },
+    { path: '/chats', name: 'chats', meta: { chat: true }, component: () => import('./views/WorkspaceChat.vue') },
+    { path: '/chat/new', name: 'chat-new', meta: { chat: true }, component: () => import('./views/WorkspaceChat.vue') },
+    { path: '/chat/history', name: 'chat-history', meta: { chat: true }, component: () => import('./views/WorkspaceChat.vue') },
+    { path: '/chat/legacy', name: 'chat-legacy', component: () => import('./views/Chat.vue') },
+    { path: '/chat/:conversationId', name: 'conversation', meta: { chat: true }, component: () => import('./views/WorkspaceChat.vue') },
     {
       path: '/tasks',
       name: 'tasks',
@@ -129,25 +131,25 @@ const router = createRouter({
       meta: { admin: true },
     },
     {
-      path: '/skills',
+      path: '/admin/skills', alias: '/skills',
       name: 'skills',
       component: () => import('./views/ExternalSkills.vue'),
       meta: { admin: true },
     },
     {
-      path: '/config-debug',
+      path: '/admin/config-debug', alias: '/config-debug',
       name: 'config-debug',
       component: () => import('./views/ConfigDebug.vue'),
       meta: { admin: true },
     },
     {
-      path: '/import',
+      path: '/admin/import', alias: '/import',
       name: 'import',
       component: () => import('./views/Import.vue'),
       meta: { admin: true },
     },
     {
-      path: '/slack-activity',
+      path: '/admin/slack-activity', alias: '/slack-activity',
       name: 'slack-activity',
       component: () => import('./views/SlackActivity.vue'),
       meta: { admin: true },
@@ -155,13 +157,13 @@ const router = createRouter({
   ],
 })
 
-router.beforeEach((to, _from, next) => {
+router.beforeEach(async (to, _from, next) => {
   if (to.meta.public) {
     next()
     return
   }
-  if (!isLoggedIn()) {
-    next({ name: 'login' })
+  if (!await ensureFreshAccessToken()) {
+    next({ name: 'login', query: { next: to.fullPath } })
     return
   }
   if (to.meta.admin && !isAdmin()) {

@@ -24,6 +24,9 @@ type EmbedFunc func(ctx context.Context, texts []string) ([][]float32, error)
 
 // Store implements storage.Repository using SQLite via bun.
 type Store struct {
+	filePath             string
+	webHistoryLocks      webHistoryLocks
+	webHistoryReader     atomic.Pointer[WorkspaceHistoryReader]
 	diagnosticHeadroomMu sync.RWMutex
 	diagnosticHeadroom   *diagnosticHeadroomGuard
 	diagnosticClosed     bool
@@ -104,7 +107,7 @@ func New(path string) (*Store, error) {
 	}
 	diagnosticSQL.SetMaxOpenConns(1)
 	diagnosticSQL.SetMaxIdleConns(1)
-	return &Store{db: db, diagnosticDB: bun.NewDB(diagnosticSQL, sqlitedialect.New()), securityReservations: semaphore.NewWeighted(1), writeReservations: semaphore.NewWeighted(1), diagnosticMemory: path == ":memory:"}, nil
+	return &Store{filePath: path, db: db, diagnosticDB: bun.NewDB(diagnosticSQL, sqlitedialect.New()), securityReservations: semaphore.NewWeighted(1), writeReservations: semaphore.NewWeighted(1), diagnosticMemory: path == ":memory:"}, nil
 }
 
 func (s *Store) RunMigrations(ctx context.Context) error {
@@ -546,6 +549,9 @@ func (s *Store) RunMigrations(ctx context.Context) error {
 		s.db.ExecContext(ctx, stmt)
 	}
 
+	if err := s.migrateWorkspaceHistory(ctx); err != nil {
+		return err
+	}
 	return s.migrateDiagnostics(ctx)
 }
 
@@ -565,6 +571,9 @@ func (s *Store) SaveMessage(ctx context.Context, msg *domain.ChatMessage) error 
 func (s *Store) GetHistory(ctx context.Context, chatID string, limit int) ([]domain.ChatMessage, error) {
 	if err := domain.CheckLegacyChatID(chatID); err != nil {
 		return nil, err
+	}
+	if rows, handled, err := s.readWorkspaceHistory(ctx, chatID, 0, limit); handled {
+		return rows, err
 	}
 	var msgs []domain.ChatMessage
 
@@ -591,6 +600,9 @@ func (s *Store) GetHistory(ctx context.Context, chatID string, limit int) ([]dom
 func (s *Store) GetHistoryBefore(ctx context.Context, chatID string, beforeID int64, limit int) ([]domain.ChatMessage, error) {
 	if err := domain.CheckLegacyChatID(chatID); err != nil {
 		return nil, err
+	}
+	if rows, handled, err := s.readWorkspaceHistory(ctx, chatID, beforeID, limit); handled {
+		return rows, err
 	}
 	var msgs []domain.ChatMessage
 	err := s.db.NewSelect().

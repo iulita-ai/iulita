@@ -7,6 +7,7 @@ export interface SystemInfo {
   go_version: string
   started_at: string
   setup_mode?: boolean
+  workspace_enabled?: boolean
   wizard_completed?: boolean
   encryption_enabled?: boolean
 }
@@ -635,6 +636,7 @@ export function getRefreshToken(): string | null {
 }
 
 export function setTokens(access: string, refresh: string) {
+  if (currentUser()?.user_id !== parseToken(access)?.user_id) clearWorkspaceDrafts()
   localStorage.setItem(TOKEN_KEY, access)
   localStorage.setItem(REFRESH_KEY, refresh)
 }
@@ -645,7 +647,16 @@ export function onLogout(cb: () => void) {
   logoutCallbacks.push(cb)
 }
 
+export function clearWorkspaceDrafts() {
+  try {
+    for (const key of Object.keys(sessionStorage)) {
+      if (key.startsWith('iulita.workspace.draft.')) sessionStorage.removeItem(key)
+    }
+  } catch { /* session storage may be disabled */ }
+}
+
 export function clearTokens() {
+  clearWorkspaceDrafts()
   localStorage.removeItem(TOKEN_KEY)
   localStorage.removeItem(REFRESH_KEY)
   for (const cb of logoutCallbacks) cb()
@@ -659,7 +670,8 @@ export function isLoggedIn(): boolean {
 export function parseToken(token: string): { user_id: string; username: string; role: string; exp: number } | null {
   try {
     const payload = token.split('.')[1]
-    return JSON.parse(atob(payload))
+    const decoded = atob(payload.replace(/-/g, '+').replace(/_/g, '/'))
+    return JSON.parse(new TextDecoder().decode(Uint8Array.from(decoded, value => value.charCodeAt(0))))
   } catch {
     return null
   }
@@ -672,7 +684,7 @@ export function currentUser(): { user_id: string; username: string; role: string
   if (!parsed) return null
   // Check expiry
   if (parsed.exp * 1000 < Date.now()) {
-    clearTokens()
+    if (!getRefreshToken()?.startsWith('w1.')) clearTokens()
     return null
   }
   return { user_id: parsed.user_id, username: parsed.username, role: parsed.role }
@@ -693,10 +705,13 @@ function authHeaders(): Record<string, string> {
 async function handleResponse<T>(res: Response): Promise<T> {
   if (res.status === 401) {
     // Try refresh
+    const token = getAccessToken()
     const refreshed = await tryRefresh()
     if (!refreshed) {
-      clearTokens()
-      window.location.href = '/login'
+      if (getAccessToken() === token) {
+        clearTokens()
+        window.location.href = '/login'
+      }
       throw new Error('Session expired')
     }
     // Retry is handled by caller
@@ -729,8 +744,12 @@ export async function ensureFreshAccessToken(): Promise<string | null> {
   const claims = token ? parseToken(token) : null
   if (claims && Number.isFinite(claims.exp) && claims.exp * 1000 > Date.now() + 30_000) return token
   if (await tryRefresh()) return getAccessToken()
-  clearTokens()
+  if (getAccessToken() === token) clearTokens()
   return null
+}
+
+function sameRefreshFamily(old: string, current: string | null): boolean {
+  return old.startsWith('w1.') && !!current && current.split('.').slice(0, 3).join('.') === old.split('.').slice(0, 3).join('.')
 }
 
 async function tryRefresh(): Promise<boolean> {
@@ -740,13 +759,18 @@ async function tryRefresh(): Promise<boolean> {
     const rt = getRefreshToken()
     if (!rt) return false
     try {
-      const res = await fetch('/api/auth/refresh', {
+      const res = await fetch(rt.startsWith('w1.') ? '/api/workspace/v1/auth/refresh' : '/api/auth/refresh', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ refresh_token: rt }),
       })
+      const current = getRefreshToken()
+      if (current !== rt) return sameRefreshFamily(rt, current) && !!getAccessToken()
       if (!res.ok) return false
       const data = await res.json()
+      const latest = getRefreshToken()
+      if (latest !== rt) return sameRefreshFamily(rt, latest) && !!getAccessToken()
+      if (typeof data.refresh_token === 'string') localStorage.setItem(REFRESH_KEY, data.refresh_token)
       localStorage.setItem(TOKEN_KEY, data.access_token)
       return true
     } catch {

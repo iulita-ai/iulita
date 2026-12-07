@@ -68,6 +68,57 @@ func TestStructToMapCoversNonZeroDefaults(t *testing.T) {
 	}
 }
 
+func TestWorkspaceEnabledByDefault(t *testing.T) {
+	paths := testPaths(t)
+	cfg, _, _, err := Load("", paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Server.WorkspaceEnabled {
+		t.Fatal("authenticated dashboards should enable the workspace by default")
+	}
+
+	path := filepath.Join(paths.ConfigDir, "workspace.toml")
+	if writeErr := os.WriteFile(path, []byte("[server]\nworkspace_enabled = false\n"), 0o600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	cfg, _, _, err = Load(path, paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Server.WorkspaceEnabled {
+		t.Fatal("explicitly disabling the workspace should override the default")
+	}
+}
+
+func TestWorkspaceRepositoryAllowlistTOML(t *testing.T) {
+	paths := testPaths(t)
+	path := filepath.Join(paths.ConfigDir, "workspace.toml")
+	raw := `[server]
+[[server.workspace_repositories]]
+id = "alpha"
+label = "Alpha"
+root = "/fixture/alpha"
+owner = "owner-a"
+test = ["/bin/true"]
+[[server.workspace_repositories]]
+id = "beta"
+root = "/fixture/beta"
+owner = "owner-b"
+`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, _, err := Load(path, paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := cfg.Server.WorkspaceRepositories
+	if len(got) != 2 || got[0].ID != "alpha" || got[0].Label != "Alpha" || len(got[0].Test) != 1 || got[1].Owner != "owner-b" {
+		t.Fatalf("repository configuration: %+v", got)
+	}
+}
+
 // TestValidateSetupMode verifies that setup accepts legacy configurations with
 // no LLM or channels. Mobile dependency checks still apply in setup mode.
 func TestValidateSetupMode(t *testing.T) {
@@ -218,7 +269,7 @@ func TestLoadSkipsTOMLWhenSentinel(t *testing.T) {
 model = "claude-haiku-4-5-20251001"
 max_tokens = 8192
 `
-	if err := os.WriteFile(tomlPath, []byte(tomlContent), 0644); err != nil {
+	if err := os.WriteFile(tomlPath, []byte(tomlContent), 0o644); err != nil {
 		t.Fatalf("writing config.toml: %v", err)
 	}
 

@@ -56,10 +56,11 @@ type wsOutgoingMessage struct {
 
 // Channel implements channel.InputChannel and channel.StreamingSender for web chat.
 type Channel struct {
-	diagnostics *diagnostics.Service
-	instanceID  string
-	logger      *zap.Logger
-	bookmarkSvc bookmark.Service // nil = no bookmark feature
+	workspaceBookmark func(context.Context, string, string) (int64, bool, error)
+	diagnostics       *diagnostics.Service
+	instanceID        string
+	logger            *zap.Logger
+	bookmarkSvc       bookmark.Service // nil = no bookmark feature
 
 	mu             sync.RWMutex
 	clients        map[string]*websocket.Conn // chatID → connection
@@ -81,6 +82,11 @@ func New(logger *zap.Logger) *Channel {
 // SetInstanceID sets the channel instance ID.
 func (c *Channel) SetInstanceID(id string) {
 	c.instanceID = id
+}
+
+// SetWorkspaceBookmark configures the shared-history bookmark resolver at startup.
+func (c *Channel) SetWorkspaceBookmark(fn func(context.Context, string, string) (int64, bool, error)) {
+	c.workspaceBookmark = fn
 }
 
 // SetBookmarkService attaches a bookmark service for the "remember" button feature.
@@ -124,6 +130,7 @@ func (c *Channel) handleConnection(conn *websocket.Conn) {
 	}
 	ctx, cancel := context.WithDeadline(context.Background(), claims.ExpiresAt.Time)
 	defer cancel()
+	ctx = auth.WithChannelSession(ctx, claims)
 	// Fiber returns its connection wrapper to a pool as soon as this handler
 	// exits. The asynchronous cancellation callback must hold the raw socket.
 	rawSocket := conn.Conn
@@ -256,6 +263,7 @@ func (c *Channel) processMessage(ctx context.Context, conn *websocket.Conn, msg 
 	msg.ChannelType = "web"
 	msg.ProvenPrivateRoute = msg.ResolvedUserID != "" && msg.ChatID == "web:"+msg.ResolvedUserID
 	ctx, request := channel.BeginDiagnosticRequest(ctx, c.diagnostics, msg)
+	ctx, reply := channel.WithReplyIdentity(ctx)
 	response, err := handler(ctx, msg)
 	defer request.Finish(err)
 	if ctx.Err() != nil {
@@ -267,6 +275,9 @@ func (c *Channel) processMessage(ctx context.Context, conn *websocket.Conn, msg 
 	}
 
 	msgIDStr := strconv.FormatInt(time.Now().UnixNano(), 10)
+	if id := reply.Load(); id > 0 {
+		msgIDStr = strconv.FormatInt(id, 10)
+	}
 	sendErr := channel.DiagnosticDelivery(ctx, "websocket_final", func(context.Context) (bool, error) {
 		if !c.sendToConn(conn, wsOutgoingMessage{Type: "message", Text: response, MessageID: msgIDStr, Timestamp: time.Now().Format(time.RFC3339)}) {
 			return false, fmt.Errorf("websocket unavailable")
@@ -321,7 +332,6 @@ func (c *Channel) sendToConn(conn *websocket.Conn, msg wsOutgoingMessage) bool {
 // cachedMsg stores message content alongside its owner for security validation.
 type cachedMsg struct {
 	content string
-	chatID  string // owner's chat ID (e.g. "web:user-uuid")
 }
 
 // handleRemember processes a bookmark request from the frontend.
@@ -329,7 +339,18 @@ func (c *Channel) handleRemember(ctx context.Context, conn *websocket.Conn, chat
 	if ctx.Err() != nil {
 		return
 	}
-	raw, ok := c.msgCache.LoadAndDelete(messageID)
+	if c.workspaceBookmark != nil {
+		fact, handled, err := c.workspaceBookmark(ctx, userID, messageID)
+		if handled {
+			ack := &rememberAck{MessageID: messageID, FactID: fact, Status: "saved"}
+			if err != nil {
+				ack.Status = "error"
+			}
+			c.sendToConn(conn, wsOutgoingMessage{Type: "remember_ack", RememberAck: ack})
+			return
+		}
+	}
+	raw, ok := c.msgCache.LoadAndDelete(chatID + ":" + messageID)
 	if !ok {
 		c.sendToConn(conn, wsOutgoingMessage{
 			Type:        "remember_ack",
@@ -340,17 +361,6 @@ func (c *Channel) handleRemember(ctx context.Context, conn *websocket.Conn, chat
 
 	cached, ok := raw.(cachedMsg)
 	if !ok {
-		return
-	}
-	// Verify the requesting user owns this message.
-	if cached.chatID != chatID {
-		c.logger.Warn("bookmark ownership mismatch",
-			zap.String("requested_by", chatID),
-			zap.String("owned_by", cached.chatID))
-		c.sendToConn(conn, wsOutgoingMessage{
-			Type:        "remember_ack",
-			RememberAck: &rememberAck{MessageID: messageID, Status: "expired"},
-		})
 		return
 	}
 
@@ -381,9 +391,10 @@ func (c *Channel) cacheMessage(messageID, chatID, content string) {
 	if messageID == "" || content == "" {
 		return
 	}
-	c.msgCache.Store(messageID, cachedMsg{content: content, chatID: chatID})
+	key := chatID + ":" + messageID
+	c.msgCache.Store(key, cachedMsg{content: content})
 	time.AfterFunc(10*time.Minute, func() {
-		c.msgCache.Delete(messageID)
+		c.msgCache.Delete(key)
 	})
 }
 

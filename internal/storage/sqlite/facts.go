@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"time"
 
@@ -110,9 +111,17 @@ func (s *Store) DeleteFactByID(ctx context.Context, id int64) error {
 }
 
 func (s *Store) UpdateFactContent(ctx context.Context, id int64, content string) error {
+	return s.updateFactContent(ctx, "", id, content)
+}
+
+func (s *Store) updateFactContent(ctx context.Context, owner string, id int64, content string) error {
 	err := s.runWriteTransaction(ctx, func(ctx context.Context, tx bun.IDB) error {
 		f := new(domain.Fact)
-		if e := tx.NewSelect().Model(f).Where("id = ?", id).Scan(ctx); e != nil {
+		query := tx.NewSelect().Model(f).Where("id = ?", id)
+		if owner != "" {
+			query.Where("user_id = ?", owner).Where(legacyChatPredicate)
+		}
+		if e := query.Scan(ctx); e != nil {
 			return e
 		}
 		if e := conversationAvailable(ctx, tx, f.ChatID); e != nil {
@@ -214,4 +223,26 @@ func (s *Store) GetAllFacts(ctx context.Context, chatID string) ([]domain.Fact, 
 		return nil, fmt.Errorf("getting all facts: %w", err)
 	}
 	return facts, nil
+}
+
+// MutateOwnedFact is the authenticated dashboard version of the legacy fact
+// mutation. Ownership is checked inside the same writer transaction.
+func (s *Store) MutateOwnedFact(ctx context.Context, owner string, id int64, content *string) error {
+	if owner == "" {
+		return sql.ErrNoRows
+	}
+	if content != nil {
+		return s.updateFactContent(ctx, owner, id, *content)
+	}
+	return s.runWriteTransaction(ctx, func(ctx context.Context, tx bun.IDB) error {
+		res, err := tx.NewDelete().Model((*domain.Fact)(nil)).Where(legacyChatPredicate).Where("id = ? AND user_id = ?", id, owner).Exec(ctx)
+		if err != nil {
+			return err
+		}
+		count, err := res.RowsAffected()
+		if err == nil && count != 1 {
+			return sql.ErrNoRows
+		}
+		return err
+	})
 }

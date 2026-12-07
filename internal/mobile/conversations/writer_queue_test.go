@@ -115,7 +115,7 @@ func TestWriterOwnershipReleasesExactlyOnceAndRechecksVerifier(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer outer.Rollback()
-	root := &repoRequest{repository: r, tx: outer.Tx}
+	root := &repoRequest{repository: r, tx: outer}
 	nestedContext := context.WithValue(ctx, transactionKey{}, root)
 	nested, err := r.begin(nestedContext)
 	if err != nil {

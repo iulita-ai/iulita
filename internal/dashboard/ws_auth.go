@@ -38,11 +38,11 @@ func (s *Server) authenticateWebSocket(c *fiber.Ctx) error {
 		token = strings.TrimPrefix(header, "Bearer ")
 	}
 	claims, err := s.authService.ValidateToken(token)
-	if err != nil || claims.ExpiresAt == nil || claims.UserID == "" {
+	if err != nil || claims.ExpiresAt == nil || claims.UserID == "" || claims.TokenUse == "refresh" || !s.dashboardSessionActive(c.UserContext(), claims) {
 		return fiber.ErrUnauthorized
 	}
 	user, err := s.store.GetUser(c.UserContext(), claims.UserID)
-	if err != nil || user == nil || user.ID != claims.UserID {
+	if err != nil || user == nil || user.ID != claims.UserID || user.Disabled || claims.SecurityEpoch != 0 && claims.SecurityEpoch != user.SecurityEpoch {
 		return fiber.ErrUnauthorized
 	}
 	if user.MustChangePass || c.Path() == "/ws" && user.Role != domain.RoleAdmin {

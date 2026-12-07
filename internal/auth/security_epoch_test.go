@@ -19,7 +19,7 @@ func TestRefreshCannotUpgradeRevokedOrLegacyEpoch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	token, err := svc.createToken(current, time.Hour)
+	token, err := svc.createToken(current, time.Hour, "refresh", "test-session")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,7 +31,7 @@ func TestRefreshCannotUpgradeRevokedOrLegacyEpoch(t *testing.T) {
 	}
 	legacy := *current
 	legacy.SecurityEpoch = 0
-	legacyToken, err := svc.createToken(&legacy, time.Hour)
+	legacyToken, err := svc.createToken(&legacy, time.Hour, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}

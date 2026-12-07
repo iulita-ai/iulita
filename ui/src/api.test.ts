@@ -112,6 +112,13 @@ describe('currentUser', () => {
     expect(currentUser()).toBeNull()
     expect(getAccessToken()).toBeNull()
   })
+
+  it('preserves the rotating refresh secret when the access token expires', () => {
+    const refresh = 'w1.owner.session.secret'
+    setTokens(expiredToken(), refresh)
+    expect(currentUser()).toBeNull()
+    expect(getRefreshToken()).toBe(refresh)
+  })
 })
 
 describe('isAdmin', () => {

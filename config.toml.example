@@ -108,11 +108,30 @@ streaming = false
 # path = "/custom/path/iulita.db"
 
 [server]
+# The browser workspace is available by default on the authenticated dashboard.
+# workspace_enabled = false  # Set explicitly to disable the browser workspace.
+# Optional single-repository configuration for one dashboard account.
+# workspace_project_root = "/absolute/path/to/repository"
+# workspace_project_owner = "dashboard-user-uuid"
+# Optional isolated coding tests. Use an existing local Docker Unix socket,
+# a pinned local image ID, and a fixed project test command inside that image.
+# workspace_coding_socket = "/var/run/docker.sock"
+# workspace_coding_image = "sha256:<local-image-id>"
+# workspace_coding_test = ["/usr/local/go/bin/go", "test", "./..."]
 # Personal dashboard (web UI for viewing facts, insights, reminders, etc.)
 # Serves embedded Vue SPA + REST API.
 # Automatically enabled when running with --server flag.
 # Set via IULITA_SERVER_ADDRESS env var.
 address = ":8080"
+
+# Add an entry for each repository available in coding chats. The IDs are
+# stable, and the dashboard never accepts a path from the browser.
+# [[server.workspace_repositories]]
+# id = "example"
+# label = "Example project"
+# root = "/absolute/path/to/repository"
+# owner = "dashboard-user-uuid"
+# test = ["/usr/local/go/bin/go", "test", "./..."]
 
 [auth]
 # JWT authentication for the dashboard. When jwt_secret is set, auth is enabled.

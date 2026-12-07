@@ -23,8 +23,11 @@ func (i turnInteraction) wait(ctx context.Context, p conversations.Prompt) (conv
 	if i.a.PrincipalType == "service" || i.a.OwnerID != i.f.OwnerID || i.a.DeviceID == "" || i.e.VerifyAuthority == nil {
 		return p, interact.ErrNoPrompter
 	}
-	p.ExpectedDevice = i.a.DeviceID
-	p.ExpectedFamily = i.a.FamilyID
+	browserChoice := i.e.Browser && p.Kind == "choice"
+	if !browserChoice {
+		p.ExpectedDevice = i.a.DeviceID
+		p.ExpectedFamily = i.a.FamilyID
+	}
 	p.RequiredScopes = append([]string(nil), i.a.Scopes...)
 	expiry := time.Now().Add(interact.DefaultTimeout)
 	if p.ExpiresAt.IsZero() || p.ExpiresAt.After(expiry) {
@@ -57,7 +60,8 @@ func (i turnInteraction) wait(ctx context.Context, p conversations.Prompt) (conv
 			if p.State != "answered" || p.Approver == nil {
 				return p, interact.ErrConfirmRejected
 			}
-			if p.Approver.FamilyID != i.a.FamilyID || p.Approver.DeviceID != i.a.DeviceID || i.e.VerifyAuthority(ctx, Authority(*p.Approver)) != nil {
+			if (!browserChoice && (p.Approver.FamilyID != i.a.FamilyID || p.Approver.DeviceID != i.a.DeviceID)) ||
+				i.e.VerifyAuthority(ctx, Authority(*p.Approver)) != nil {
 				return p, conversations.ErrApproval
 			}
 			return p, nil
