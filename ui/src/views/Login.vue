@@ -1,8 +1,11 @@
 <template>
-  <n-config-provider :theme="darkTheme">
+  <n-config-provider :theme="dark ? darkTheme : null" :theme-overrides="themeOverrides">
     <n-message-provider>
-      <div class="login-container">
-        <n-card title="Iulita" style="width: 380px">
+      <div class="login-container" :class="{ 'is-dark': dark }">
+        <n-card class="login-card">
+          <template #header>
+            <div class="login-brand"><img :src="logo" alt=""><span>Iulita.ai</span></div>
+          </template>
           <n-form @submit.prevent="handleLogin">
             <n-form-item :label="t('login.username')">
               <n-input v-model:value="username" :placeholder="t('login.username')" :disabled="loading" @keydown.enter="handleLogin" />
@@ -40,13 +43,21 @@
 
 <script setup lang="ts">
 import { ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { darkTheme, NConfigProvider, NMessageProvider, NCard, NForm, NFormItem, NInput, NButton, NAlert, NDivider, NText } from 'naive-ui'
 import { api, setTokens, clearTokens } from '../api'
+import { workspaceLogin, WorkspaceError } from '../workspaceApi'
+import logo from '../assets/logo.svg'
 
+const selectedTheme = localStorage.getItem('iulita.workspace.theme')
+const dark = selectedTheme === 'dark' || selectedTheme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches
+const themeOverrides = { common: dark
+  ? { primaryColor:'#c4afff',primaryColorHover:'#d3c4ff' }
+  : { primaryColor:'#6542bd',primaryColorHover:'#5a38a6',primaryColorPressed:'#512e96' } }
 const { t } = useI18n()
 const router = useRouter()
+const route = useRoute()
 
 const username = ref('')
 const password = ref('')
@@ -69,10 +80,19 @@ async function redirectAfterLogin() {
   } catch {
     // If system check fails, proceed to dashboard
   }
-  router.push('/')
+  const next = route?.query?.next
+  const target = typeof next === 'string' && next.startsWith('/') && !next.startsWith('//') && !next.includes('\\')
+    ? router.resolve(next) : undefined
+  router.push(target?.name && target.name !== 'login' ? target.fullPath : '/')
+}
+
+async function login(username: string, password: string) {
+  const supported = await api.getSystem().then(sys => sys.workspace_enabled === true).catch(() => false)
+  return supported ? workspaceLogin(username, password) : api.login(username, password)
 }
 
 async function handleLogin() {
+  if (loading.value) return
   if (!username.value || !password.value) {
     error.value = t('login.usernameRequired')
     return
@@ -80,7 +100,7 @@ async function handleLogin() {
   loading.value = true
   error.value = ''
   try {
-    const resp = await api.login(username.value, password.value)
+    const resp = await login(username.value, password.value)
     setTokens(resp.access_token, resp.refresh_token)
     if (resp.must_change_password) {
       mustChangePassword.value = true
@@ -88,7 +108,7 @@ async function handleLogin() {
       await redirectAfterLogin()
     }
   } catch (e: any) {
-    error.value = e.message?.includes('401') ? t('login.invalidCredentials') : t('login.loginFailed')
+    error.value = (e instanceof WorkspaceError && e.status === 401 || e.message?.includes('401')) ? t('login.invalidCredentials') : t('login.loginFailed')
     clearTokens()
   } finally {
     loading.value = false
@@ -109,7 +129,7 @@ async function handleChangePassword() {
   try {
     await api.changePassword(password.value, newPassword.value)
     // Re-login with new password to get fresh tokens
-    const resp = await api.login(username.value, newPassword.value)
+    const resp = await login(username.value, newPassword.value)
     setTokens(resp.access_token, resp.refresh_token)
     await redirectAfterLogin()
   } catch (e: any) {
@@ -126,6 +146,14 @@ async function handleChangePassword() {
   align-items: center;
   justify-content: center;
   min-height: 100vh;
-  background: #1a1a2e;
+  min-height: 100dvh;
+  box-sizing: border-box;
+  background: #f6f4fa;
+  padding: 16px;
 }
+.login-container.is-dark { background:#1e1a27; }
+.login-card { width: min(100%, 380px); }
+.login-brand { display:flex; align-items:center; gap:9px; font-size:26px; font-weight:700; letter-spacing:-.04em; }
+.login-brand img { width:38px; height:38px; }
+@media (max-width:760px) { .login-card :deep(input) { font-size:16px; } .login-card :deep(button) { min-height:44px; } }
 </style>

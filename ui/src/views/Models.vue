@@ -1,6 +1,12 @@
 <template>
   <n-space vertical :size="20" class="models-page">
-    <n-h2>{{ t('models.title') }}</n-h2>
+    <header class="models-heading">
+      <div>
+        <div class="models-path">{{ t('workspace.administration') }} / {{ t('workspace.configure') }}</div>
+        <h1>{{ t('models.title') }}</h1>
+      </div>
+      <n-button v-if="admin && view" @click="openHistory">{{ t('models.previousSettings') }}</n-button>
+    </header>
     <n-alert v-if="!admin" type="info" :show-icon="false">{{ t('models.adminManaged') }}</n-alert>
     <template v-else>
       <n-p>{{ t('models.intro') }}</n-p>
@@ -37,8 +43,16 @@
           <n-tabs v-model:value="activeTab" type="line" animated class="section-gap">
             <n-tab-pane name="models" :tab="t('models.connectionsProfiles')">
               <n-h3>{{ t('models.connections') }}</n-h3>
-              <div class="connection-grid">
-                <n-card v-for="connection in connections" :key="connection.provider" size="small" :title="providerLabel(connection.provider)">
+              <div class="model-connections">
+                <nav class="provider-list" :aria-label="t('models.connections')">
+                  <button v-for="connection in connections" :key="connection.provider" type="button" class="provider-option"
+                     :aria-pressed="visibleConnections[0]?.provider === connection.provider" @click="providerSelection = connection.provider">
+                    <strong>{{ providerLabel(connection.provider) }}</strong>
+                    <span>{{ t('workspace.profileCount', { count: draft.profiles.filter(p => p.connection === connection.provider).length }) }}</span>
+                  </button>
+                </nav>
+                <div class="connection-grid">
+                <n-card v-for="connection in visibleConnections" :key="connection.provider" size="small" :title="providerLabel(connection.provider)">
                   <n-space vertical :size="8">
                     <n-space align="center">
                       <n-tag :type="connection.credential_set ? 'success' : 'warning'" size="small">{{ t(connection.credential_set ? 'models.keySet' : 'models.keyMissing') }}</n-tag>
@@ -58,6 +72,7 @@
                     </n-popconfirm>
                   </n-space>
                 </n-card>
+                </div>
               </div>
               <n-h3>{{ t('models.profiles') }}</n-h3>
               <n-space align="center">
@@ -138,7 +153,7 @@
               <n-p depth="3" class="helper">{{ t('models.forbidClaudeHint') }}</n-p>
             </n-tab-pane>
           </n-tabs>
-          <n-collapse class="section-gap">
+          <n-collapse ref="historyPanel" v-model:expanded-names="historySections" class="section-gap">
             <n-collapse-item name="history" :title="t('models.previousSettings')">
               <n-p class="helper">{{ t('models.historyHint') }}</n-p>
               <n-button size="small" :loading="historyLoading" @click="loadHistory">{{ t('models.refreshHistory') }}</n-button>
@@ -159,7 +174,8 @@
           </n-space>
           <n-card v-if="operation || pendingProbe" class="section-gap" size="small" :title="t('models.testStatus')" aria-live="polite">
             <n-space vertical>
-              <n-text>{{ operation ? t(`models.probeStates.${operation.status}`, t('models.probeStates.unknown')) : t('models.probeStates.unknown') }}</n-text>
+              <n-text>{{ operation ? t(`models.probeStates.${operation.status}`, t('models.probeStates.unknown')) : t('models.probeStates.unknown') }}
+                <template v-if="operation?.profile_id"> · <bdi>{{ operation.profile_id }}</bdi> · {{ t(`models.tests.${operation.kind}`) }}</template></n-text>
               <n-alert v-if="operation?.error_code" type="error" data-testid="probe-error">{{ t(`models.errors.${operation.error_code}`, t('models.errors.request_failed')) }}</n-alert>
               <n-text :depth="3">{{ t('models.probeCharge') }}</n-text>
               <n-space>
@@ -179,7 +195,7 @@
 import { computed, nextTick, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
-import { NAlert, NButton, NCard, NCheckbox, NCollapse, NCollapseItem, NEmpty, NFormItem, NH2, NH3, NInput, NInputNumber, NLi, NP, NPopconfirm, NSelect, NSpace, NSpin, NTabPane, NTabs, NTag, NText, NUl } from 'naive-ui'
+import { NAlert, NButton, NCard, NCheckbox, NCollapse, NCollapseItem, NEmpty, NFormItem, NH3, NInput, NInputNumber, NLi, NP, NPopconfirm, NSelect, NSpace, NSpin, NTabPane, NTabs, NTag, NText, NUl } from 'naive-ui'
 import { api, currentUser, isAdmin } from '../api'
 import { modelsApi, ModelAPIError, type ConnectionMutation, type ModelConnection, type ModelDefinition, type ModelFieldError, type ModelHistoryEntry, type ModelProbe, type ModelProfile, type ModelSettings, type ModelSettingsView, type ModelStage, type ProbeRequest } from '../modelApi'
 const { t } = useI18n()
@@ -219,6 +235,20 @@ const activeConnection = (provider: string) => view.value?.connections.find(c =>
 const providerOptions = providers.map(value => ({ value, label: providerLabel(value) }))
 const thinkingOptions = computed(() => ['disabled', 'enabled'].map(value => ({ value, label: t(`models.thinkingValues.${value}`) })))
 const connections = computed(() => providers.map(provider => (stage.value?.connections || view.value?.connections || []).find(item => item.provider === provider) || { provider, endpoint: defaults[provider] || '', credential_set: false, source: 'none', generation: '', availability: 'unconfigured' }))
+const providerSelection = ref('')
+const visibleConnections = computed(() => {
+  const selected = providerSelection.value || connections.value.find(item => item.credential_set)?.provider || connections.value[0]?.provider
+  return connections.value.filter(item => item.provider === selected)
+})
+const historySections = ref<string[]>([])
+const historyPanel = ref<InstanceType<typeof NCollapse>>()
+async function openHistory() {
+  historySections.value = ['history']
+  await nextTick()
+  historyPanel.value?.$el.scrollIntoView?.({ block: 'nearest' })
+  if (!historyLoaded.value) await loadHistory()
+}
+
 const dirty = computed(() => !!view.value && (JSON.stringify(draft.value) !== JSON.stringify(stage.value?.settings || view.value.settings) || Object.values(keys.value).some(Boolean) || connections.value.some(c => (endpoints.value[c.provider] || '') !== c.endpoint)))
 const operationRunning = computed(() => !!pendingProbe.value || ['running', 'cancel_requested'].includes(operation.value?.status || ''))
 const claudeForbidden = computed({ get: () => draft.value.policy.forbidden_providers?.includes('claude') || false, set: (enabled: boolean) => { draft.value.policy.forbidden_providers = [...(draft.value.policy.forbidden_providers || []).filter(p => p !== 'claude'), ...(enabled ? ['claude'] : [])] } })
@@ -425,13 +455,23 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(pollTimer); preserveDraft(
 </script>
 
 <style scoped>
-.models-page { max-width: 1120px; }
+.models-page { max-width: 1120px; margin-inline:auto; }
+.models-heading { display:flex; justify-content:space-between; gap:12px; align-items:center; flex-wrap:wrap; }
+.models-heading h1 { margin:0; font-size:clamp(28px,4vw,40px); letter-spacing:-.04em; }
+.models-path { color:var(--ws-secondary); margin-bottom:5px; }
+.model-connections { display:grid; grid-template-columns: minmax(160px, 238px) minmax(0, 1fr); gap:18px; }
+.provider-list { display:flex; flex-direction:column; gap:6px; }
+.provider-option { display:flex; flex-direction:column; justify-content:center; text-align:start; gap:3px; min-height:54px; padding:8px 12px; color:var(--ws-ink); background:var(--ws-bg); border:1px solid var(--ws-divider); border-radius:9px; font:inherit; cursor:pointer; }
+.provider-option[aria-pressed=true] { border-color:var(--ws-control); background:var(--ws-selected); color:var(--ws-accent-text); }
+.provider-option span { color:var(--ws-secondary); font-size:12px; }
+.models-page .connection-grid { grid-template-columns:minmax(0,1fr); }
+@media (max-width:680px) { .model-connections { grid-template-columns:minmax(0,1fr); } .provider-list { flex-direction:row; overflow:auto; padding-block-end:3px; } .provider-option { flex:none; min-width:105px; } }
 .models-page :deep(.n-h2) { margin: 0; }
 .connection-grid, .profile-grid, .role-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 .models-page :deep(.n-input-number) { width: 100%; }
 .section-gap { margin-block-start: 16px; }
 .helper { display: block; max-width: 75ch; font-size: 13px; }
-.save-bar { margin-block-start: 24px; padding-block: 16px; border-block-start: 1px solid rgba(255,255,255,.12); }
+.save-bar { margin-block-start: 24px; padding-block: 16px; border-block-start: 1px solid var(--ws-divider); }
 .models-page :deep(.n-collapse-item__header-extra) { flex-shrink: 0; }
 @media (max-width: 680px) { .connection-grid, .profile-grid, .role-grid { grid-template-columns: minmax(0, 1fr); } .models-page :deep(.n-button) { min-height: 40px; } }
 @media (prefers-reduced-motion: reduce) { .models-page :deep(*) { transition: none !important; animation: none !important; } }

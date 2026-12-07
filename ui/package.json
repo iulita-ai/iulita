@@ -16,12 +16,14 @@
     "@vicons/ionicons5": "^0.12.0",
     "@xterm/addon-fit": "0.11.0",
     "@xterm/xterm": "6.0.0",
+    "markdown-it": "15.0.3",
     "naive-ui": "^2.41.0",
     "vue": "^3.5.13",
     "vue-i18n": "^9.14.5",
     "vue-router": "^4.5.0"
   },
   "devDependencies": {
+    "@types/markdown-it": "14.2.0",
     "@vitejs/plugin-vue": "^5.2.0",
     "@vitest/coverage-v8": "^4.0.18",
     "@vue/test-utils": "^2.4.6",

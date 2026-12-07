@@ -186,6 +186,7 @@
 </template>
 
 <script setup lang="ts">
+import { operationID } from '../workspaceApi'
 import { ref, reactive, nextTick, onMounted, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useLocale } from '../composables/useLocale'
@@ -383,7 +384,7 @@ function sendMessage() {
   trimMessages()
   scrollToBottom()
 
-  send({ text })
+  send({ text, client_message_id: operationID() })
 }
 
 // Status events (processing, skill_start, skill_done, stream_start)
@@ -503,12 +504,19 @@ on('private_result', (payload: unknown) => {
 on('message', (payload: any) => {
   resetProcessingState()
   streamingText.value = ''
+  const messageID = typeof payload.message_id === 'string' ? payload.message_id : undefined
+  const numericID = Number(messageID)
+  const dbId = Number.isSafeInteger(numericID) && numericID > 0 ? numericID : undefined
+  if (messageID && messages.value.some(msg => msg.messageId === messageID || (dbId !== undefined && msg.dbId === dbId))) {
+    return
+  }
   messages.value.push({
-    id: `msg-${Date.now()}`,
+    id: messageID ? `msg-${messageID}` : `msg-${Date.now()}`,
+    dbId,
     role: 'assistant',
     text: payload.text,
     timestamp: payload.timestamp ? formatTime(payload.timestamp) : new Date().toLocaleTimeString(),
-    messageId: payload.message_id || undefined,
+    messageId: messageID,
     bookmarkState: payload.message_id ? 'idle' : undefined,
   })
   trimMessages()

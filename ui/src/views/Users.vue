@@ -25,7 +25,7 @@
     </n-modal>
 
     <!-- Channels Modal -->
-    <n-modal v-model:show="showChannels" preset="card" :title="t('users.channelBindings')" style="width: 600px">
+    <n-modal v-model:show="showChannels" preset="card" :title="t('users.channelBindings')" style="width: min(600px, calc(100vw - 24px)); max-height: 85dvh; overflow: auto">
       <n-space vertical :size="12">
         <n-data-table :columns="channelColumns" :data="channels" size="small" :row-key="(r: UserChannel) => r.id" />
         <n-divider />
