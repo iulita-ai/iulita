@@ -2,8 +2,11 @@ package dashboard
 
 import (
 	"context"
+	"errors"
 	"runtime"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gofiber/fiber/v2"
@@ -16,6 +19,7 @@ import (
 	"github.com/iulita-ai/iulita/internal/domain"
 	ollamallm "github.com/iulita-ai/iulita/internal/llm/ollama"
 	openaillm "github.com/iulita-ai/iulita/internal/llm/openai"
+	"github.com/iulita-ai/iulita/internal/mobile/conversations"
 	"github.com/iulita-ai/iulita/internal/models"
 	"github.com/iulita-ai/iulita/internal/skill"
 	"github.com/iulita-ai/iulita/internal/storage"
@@ -24,13 +28,14 @@ import (
 
 func (s *Server) handleSystem(c *fiber.Ctx) error {
 	resp := fiber.Map{
-		"app":        "iulita",
-		"version":    version.String(),
-		"uptime":     time.Since(s.startedAt).String(),
-		"uptime_sec": int(time.Since(s.startedAt).Seconds()),
-		"go_version": runtime.Version(),
-		"started_at": s.startedAt.Format(time.RFC3339),
-		"setup_mode": s.setupMode,
+		"app":               "iulita",
+		"version":           version.String(),
+		"uptime":            time.Since(s.startedAt).String(),
+		"uptime_sec":        int(time.Since(s.startedAt).Seconds()),
+		"go_version":        runtime.Version(),
+		"started_at":        s.startedAt.Format(time.RFC3339),
+		"setup_mode":        s.setupMode,
+		"workspace_enabled": s.workspaceEnabled,
 	}
 	if s.configStore != nil {
 		wizardCompleted := false
@@ -46,6 +51,9 @@ func (s *Server) handleSystem(c *fiber.Ctx) error {
 func (s *Server) handleStats(c *fiber.Ctx) error {
 	ctx := c.Context()
 	chatID := c.Query("chat_id")
+	if claims := auth.GetClaims(c); claims != nil {
+		return s.handleOwnedStats(c, claims.UserID, chatID)
+	}
 
 	var msgCount int
 	if chatID != "" {
@@ -60,7 +68,7 @@ func (s *Server) handleStats(c *fiber.Ctx) error {
 			return s.errorResponse(c, err)
 		}
 		for _, id := range chatIDs {
-			if domain.IsMobileChatID(id) {
+			if domain.IsMobileChatID(id) || !canReadLegacyWebChat(c, id) {
 				continue
 			}
 			count, err := s.store.CountMessages(ctx, id)
@@ -114,12 +122,22 @@ func (s *Server) handleChats(c *fiber.Ctx) error {
 		TopicURL string `json:"topic_url,omitempty"`
 	}
 
+	if claims := auth.GetClaims(c); claims != nil && s.workspaceService != nil {
+		main, err := s.workspaceService.Repo.BrowserMain(c.UserContext(), claims.UserID)
+		if err != nil && !errors.Is(err, conversations.ErrNotFound) {
+			return s.errorResponse(c, err)
+		}
+		if err == nil && main.MessageSeq != 0 && !slices.Contains(chatIDs, "web:"+claims.UserID) {
+			chatIDs = append(chatIDs, "web:"+claims.UserID)
+		}
+	}
+
 	result := make([]chatInfo, 0, len(chatIDs))
 	for _, id := range chatIDs {
-		if domain.IsMobileChatID(id) {
+		if domain.IsMobileChatID(id) || !s.canReadLegacyConversation(c, id) {
 			continue
 		}
-		count, err := s.store.CountMessages(ctx, id)
+		count, err := s.countLegacyMessages(ctx, id)
 		if err != nil {
 			return s.errorResponse(c, err)
 		}
@@ -146,6 +164,12 @@ func (s *Server) handleFacts(c *fiber.Ctx) error {
 	userID := c.Query("user_id")
 	query := c.Query("q")
 	limit := queryInt(c, "limit", 100)
+	if claims := auth.GetClaims(c); claims != nil {
+		if userID != "" && userID != claims.UserID {
+			return c.SendStatus(404)
+		}
+		return s.readOwnedFacts(c, claims.UserID, chatID, query, limit)
+	}
 
 	if query != "" {
 		if userID != "" {
@@ -193,6 +217,19 @@ func (s *Server) handleInsights(c *fiber.Ctx) error {
 	chatID := c.Query("chat_id")
 	userID := c.Query("user_id")
 	limit := queryInt(c, "limit", 50)
+	if claims := auth.GetClaims(c); claims != nil {
+		if userID != "" && userID != claims.UserID {
+			return c.SendStatus(404)
+		}
+		out, err := s.store.GetRecentInsightsByUser(ctx, claims.UserID, max(1, min(250, limit)))
+		if err != nil {
+			return s.errorResponse(c, err)
+		}
+		if chatID != "" {
+			out = slices.DeleteFunc(out, func(v domain.Insight) bool { return v.ChatID != chatID })
+		}
+		return c.JSON(out)
+	}
 
 	if userID != "" {
 		insights, err := s.store.GetRecentInsightsByUser(ctx, userID, limit)
@@ -254,13 +291,16 @@ func (s *Server) handleReminders(c *fiber.Ctx) error {
 	if err != nil {
 		return s.errorResponse(c, err)
 	}
+	if claims := auth.GetClaims(c); claims != nil {
+		reminders = slices.DeleteFunc(reminders, func(v domain.Reminder) bool { return v.UserID != claims.UserID })
+	}
 	return c.JSON(reminders)
 }
 
 func (s *Server) handleDirectives(c *fiber.Ctx) error {
 	ctx := c.Context()
 	chatID := c.Query("chat_id")
-	if domain.IsMobileChatID(chatID) {
+	if domain.IsMobileChatID(chatID) || !s.canReadLegacyConversation(c, chatID) {
 		return c.SendStatus(fiber.StatusNotFound)
 	}
 
@@ -280,10 +320,40 @@ func (s *Server) handleDirectives(c *fiber.Ctx) error {
 	return c.JSON(directive)
 }
 
+func canReadLegacyWebChat(c *fiber.Ctx, chatID string) bool {
+	if !strings.HasPrefix(chatID, "web:") {
+		return true
+	}
+	claims := auth.GetClaims(c)
+	return claims == nil || chatID == "web:"+claims.UserID
+}
+
+func (s *Server) canReadLegacyConversation(c *fiber.Ctx, chatID string) bool {
+	claims := auth.GetClaims(c)
+	if claims == nil || strings.HasPrefix(chatID, "web:") {
+		return canReadLegacyWebChat(c, chatID)
+	}
+	if domain.IsMobileChatID(chatID) {
+		return false
+	}
+	if links, ok := s.channelManager.(interface {
+		TelegramTopicLink(context.Context, string, string) (string, error)
+	}); ok {
+		if url, err := links.TelegramTopicLink(c.UserContext(), chatID, claims.UserID); err == nil && url != "" {
+			return true
+		}
+	}
+	if strings.HasPrefix(chatID, "tgconv:") {
+		return false
+	}
+	channels, err := s.store.ListUserChannels(c.UserContext(), claims.UserID)
+	return err == nil && slices.ContainsFunc(channels, func(ch domain.UserChannel) bool { return ch.Enabled && ch.ChannelID == chatID })
+}
+
 func (s *Server) handleMessages(c *fiber.Ctx) error {
 	ctx := c.Context()
 	chatID := c.Query("chat_id")
-	if domain.IsMobileChatID(chatID) {
+	if domain.IsMobileChatID(chatID) || !s.canReadLegacyConversation(c, chatID) {
 		return c.SendStatus(fiber.StatusNotFound)
 	}
 	limit := queryInt(c, "limit", 50)
@@ -295,6 +365,15 @@ func (s *Server) handleMessages(c *fiber.Ctx) error {
 		})
 	}
 
+	if owner, web := domain.WebConversationOwner(chatID); web && s.workspaceService != nil && auth.GetClaims(c) != nil {
+		items, err := s.workspaceService.LegacyPage(c.UserContext(), owner, beforeID, limit)
+		if err == nil {
+			return c.JSON(items)
+		}
+		if !errors.Is(err, conversations.ErrNotFound) {
+			return s.errorResponse(c, err)
+		}
+	}
 	var messages []domain.ChatMessage
 	var err error
 	if beforeID > 0 {
@@ -538,7 +617,13 @@ func (s *Server) handleTechFacts(c *fiber.Ctx) error {
 	ctx := c.Context()
 	chatID := c.Query("chat_id")
 
-	facts, err := s.store.GetTechFacts(ctx, chatID)
+	var facts []domain.TechFact
+	var err error
+	if claims := auth.GetClaims(c); claims != nil {
+		facts, err = s.store.GetTechFactsByUser(ctx, claims.UserID)
+	} else {
+		facts, err = s.store.GetTechFacts(ctx, chatID)
+	}
 	if err != nil {
 		return s.errorResponse(c, err)
 	}
@@ -861,6 +946,12 @@ func (s *Server) handleDeleteFact(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid id"})
 	}
 
+	if claims := auth.GetClaims(c); claims != nil {
+		if err := s.mutateOwnedFact(c, claims.UserID, id, nil); err != nil {
+			return err
+		}
+		return c.JSON(fiber.Map{"status": "deleted", "id": id})
+	}
 	// Support legacy chat_id filter, but no longer require it.
 	chatID := c.Query("chat_id")
 	if chatID != "" {
@@ -890,6 +981,12 @@ func (s *Server) handleUpdateFact(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "content is required"})
 	}
 
+	if claims := auth.GetClaims(c); claims != nil {
+		if err := s.mutateOwnedFact(c, claims.UserID, id, &body.Content); err != nil {
+			return err
+		}
+		return c.JSON(fiber.Map{"status": "updated", "id": id})
+	}
 	if err := s.store.UpdateFactContent(c.Context(), id, body.Content); err != nil {
 		return s.errorResponse(c, err)
 	}
@@ -904,6 +1001,9 @@ func (s *Server) handleSearchFacts(c *fiber.Ctx) error {
 
 	if query == "" {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "q parameter is required"})
+	}
+	if claims := auth.GetClaims(c); claims != nil {
+		return s.readOwnedFacts(c, claims.UserID, chatID, query, limit)
 	}
 	if chatID == "" {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "chat_id is required"})

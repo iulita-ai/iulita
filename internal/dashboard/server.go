@@ -25,6 +25,7 @@ import (
 	slackskill "github.com/iulita-ai/iulita/internal/skill/slack"
 	"github.com/iulita-ai/iulita/internal/storage"
 	"github.com/iulita-ai/iulita/internal/telegrambusiness"
+	"github.com/iulita-ai/iulita/internal/workspace"
 )
 
 // ChannelLifecycle is the subset of channelmgr.Manager needed by the dashboard.
@@ -146,37 +147,39 @@ type CredentialManager interface {
 
 // Config holds dependencies for the dashboard server.
 type Config struct {
-	Diagnostics            *diagnostics.Service
-	DiagnosticRuntime      DiagnosticPlanner
-	DiagnosticMetrics      http.Handler
-	MCP                    *mcpclient.Service
-	MCPOAuthRedirect       string
-	RemoteAccess           *remoteaccess.Service
-	Address                string
-	Store                  storage.Repository
-	Registry               *skill.Registry
-	StaticFS               fs.FS
-	Logger                 *zap.Logger
-	TaskScheduler          *scheduler.Scheduler
-	WorkerToken            string // auth token for remote worker API
-	ConfigStore            *config.Store
-	AuthService            *auth.Service         // nil = auth disabled (backward compat)
-	ChannelManager         ChannelLifecycle      // nil = no runtime channel management
-	WSHub                  *WSHub                // nil = WebSocket disabled
-	WebChat                WebChatProvider       // nil = web chat disabled
-	GoogleClient           GoogleOAuthClient     // nil = Google OAuth disabled
-	SlackClient            SlackOAuthClient      // nil = Slack personal OAuth disabled
-	SkillManager           ExternalSkillManager  // nil = external skills disabled
-	TodoProviders          []TodoProvider        // external task providers (Todoist, etc.)
-	CredentialManager      CredentialManager     // nil = credential API disabled
-	Embedder               llm.EmbeddingProvider // nil = FTS-only import-archive search
-	SetupMode              bool                  // true = web wizard only, no full app
-	ModelManager           *modelruntime.Manager
-	ModelHTTPClient        *http.Client
-	LegacyModelSettings    *models.Settings
-	LegacyClassifierActive bool
-	HTTPArtifacts          HTTPArtifactStore      // nil = artifact delivery unavailable; requires auth
-	StandingGrants         HTTPStandingGrantStore // nil = standing approvals unmanaged
+	Workspace                  *workspace.Service
+	WorkspaceCompatibilityOnly bool
+	Diagnostics                *diagnostics.Service
+	DiagnosticRuntime          DiagnosticPlanner
+	DiagnosticMetrics          http.Handler
+	MCP                        *mcpclient.Service
+	MCPOAuthRedirect           string
+	RemoteAccess               *remoteaccess.Service
+	Address                    string
+	Store                      storage.Repository
+	Registry                   *skill.Registry
+	StaticFS                   fs.FS
+	Logger                     *zap.Logger
+	TaskScheduler              *scheduler.Scheduler
+	WorkerToken                string // auth token for remote worker API
+	ConfigStore                *config.Store
+	AuthService                *auth.Service         // nil = auth disabled (backward compat)
+	ChannelManager             ChannelLifecycle      // nil = no runtime channel management
+	WSHub                      *WSHub                // nil = WebSocket disabled
+	WebChat                    WebChatProvider       // nil = web chat disabled
+	GoogleClient               GoogleOAuthClient     // nil = Google OAuth disabled
+	SlackClient                SlackOAuthClient      // nil = Slack personal OAuth disabled
+	SkillManager               ExternalSkillManager  // nil = external skills disabled
+	TodoProviders              []TodoProvider        // external task providers (Todoist, etc.)
+	CredentialManager          CredentialManager     // nil = credential API disabled
+	Embedder                   llm.EmbeddingProvider // nil = FTS-only import-archive search
+	SetupMode                  bool                  // true = web wizard only, no full app
+	ModelManager               *modelruntime.Manager
+	ModelHTTPClient            *http.Client
+	LegacyModelSettings        *models.Settings
+	LegacyClassifierActive     bool
+	HTTPArtifacts              HTTPArtifactStore      // nil = artifact delivery unavailable; requires auth
+	StandingGrants             HTTPStandingGrantStore // nil = standing approvals unmanaged
 
 	TelegramBusiness          *telegrambusiness.Service
 	BusinessProvider          string
@@ -215,6 +218,10 @@ type Server struct {
 	todoProviders          []TodoProvider
 	credentialManager      CredentialManager
 	embedder               llm.EmbeddingProvider
+	workspaceEnabled       bool
+	workspaceService       *workspace.Service
+	workspaceTickets       workspaceTickets
+	workspaceViews         workspaceViews
 	setupMode              bool
 	modelManager           *modelruntime.Manager
 	modelHTTPClient        *http.Client
@@ -259,6 +266,8 @@ func New(cfg Config) *Server {
 		todoProviders:          cfg.TodoProviders,
 		credentialManager:      cfg.CredentialManager,
 		embedder:               cfg.Embedder,
+		workspaceEnabled:       cfg.Workspace != nil && cfg.AuthService != nil && !cfg.SetupMode && !cfg.WorkspaceCompatibilityOnly,
+		workspaceService:       cfg.Workspace,
 		setupMode:              cfg.SetupMode,
 		modelManager:           cfg.ModelManager,
 		modelHTTPClient:        cfg.ModelHTTPClient,
@@ -336,6 +345,10 @@ func New(cfg Config) *Server {
 		authGroup := api.Group("/auth")
 		authGroup.Post("/login", s.handleLogin)
 		authGroup.Post("/refresh", s.handleRefresh)
+		if s.workspaceEnabled {
+			api.Post("/workspace/v1/auth/login", s.workspaceLogin)
+			api.Post("/workspace/v1/auth/refresh", s.workspaceRefresh)
+		}
 	}
 
 	// System info is public (health checks, version).
@@ -369,6 +382,19 @@ func New(cfg Config) *Server {
 	// Protected routes: require JWT when auth is enabled.
 	if s.authService != nil {
 		api.Use(auth.FiberMiddleware(s.authService))
+		if s.workspaceEnabled {
+			api.Use(s.enforceDashboardSession)
+		}
+	}
+
+	if s.workspaceEnabled {
+		s.workspaceTickets.items = make(map[[32]byte]workspaceTicket)
+		cfg.Workspace.SetViewVerifier(s.workspaceViews.permitsIDs)
+		webAPI := workspaceAPI{cfg.Workspace, s}
+		webAPI.register(api)
+		webAPI.registerStream(app)
+	} else if cfg.WorkspaceCompatibilityOnly && cfg.Workspace != nil && cfg.AuthService != nil && !cfg.SetupMode {
+		workspaceAPI{cfg.Workspace, s}.registerReadOnly(api)
 	}
 
 	if s.remoteAccess != nil && s.authService != nil {

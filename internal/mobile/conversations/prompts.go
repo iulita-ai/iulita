@@ -28,6 +28,8 @@ type ApprovalAuthority struct {
 
 // Prompt records an expiring choice or action-confirmation request.
 type Prompt struct {
+	BrowserNonceRevision                                                                                           string
+	BrowserRuntime                                                                                                 Runtime
 	ExpectedFamily                                                                                                 string
 	AllowText                                                                                                      bool
 	ExpectedDevice                                                                                                 string
@@ -65,6 +67,10 @@ func approvalPermits(p Prompt, a ApprovalAuthority) bool {
 }
 
 func (r *Repository) promptNonce(p Prompt) string {
+	if p.BrowserNonceRevision != "" {
+		nonce, _ := r.cursors.Seal("web.prompt.nonce.v1", struct{ ID, Owner, Turn, Revision string }{p.ID, p.OwnerID, p.TurnID, p.BrowserNonceRevision}) //nolint:errcheck // The nonce payload contains only JSON-encodable strings.
+		return nonce
+	}
 	nonce, _ := r.cursors.Seal("prompt.nonce.v1", struct{ ID, Owner, Turn string }{p.ID, p.OwnerID, p.TurnID}) //nolint:errcheck // The nonce payload contains only strings, which always JSON-encode.
 	return nonce
 }
@@ -103,6 +109,9 @@ func (r *Repository) OpenPrompt(ctx context.Context, f Fence, p Prompt) (Prompt,
 	p.TurnID = f.TurnID
 	p.Generation = f.Generation
 	p.ProcessingEpoch = f.ProcessingEpoch
+	if r.browser && p.Kind == "confirmation" {
+		p.BrowserRuntime = f.Runtime
+	}
 	p.State = "open"
 	p.Nonce = ""
 	p.Decision = ""
@@ -128,7 +137,7 @@ func (r *Repository) OpenPrompt(ctx context.Context, f Fence, p Prompt) (Prompt,
 	p.Nonce = nonce
 	return p, tx.Commit()
 }
-func (r *Repository) readPrompt(ctx context.Context, tx *repoTx, owner, conversation, turn, id string) (Prompt, error) {
+func (r *Repository) readPrompt(ctx context.Context, tx queryer, owner, conversation, turn, id string) (Prompt, error) {
 	var body []byte
 	var p Prompt
 	err := tx.QueryRowContext(ctx, `SELECT body,state,decision,actor_device FROM mobile_prompts WHERE id=? AND owner_id=? AND conversation_id=? AND turn_id=?`, id, owner, conversation, turn).Scan(&body, &p.State, &p.Decision, &p.ActorDevice)
@@ -177,7 +186,13 @@ func (r *Repository) Prompt(ctx context.Context, owner, conversation, turn, id s
 	}
 	return p, tx.Commit()
 }
-func (r *Repository) prompts(ctx context.Context, tx *repoTx, owner, conversation string, generation uint64) ([]Prompt, error) {
+
+type promptReader interface {
+	queryer
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func (r *Repository) prompts(ctx context.Context, tx promptReader, owner, conversation string, generation uint64) ([]Prompt, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT id,turn_id FROM mobile_prompts WHERE owner_id=? AND conversation_id=? AND generation=? AND state='open' AND expires_at>? ORDER BY id`, owner, conversation, generation, time.Now().UnixMilli())
 	if err != nil {
 		return nil, err

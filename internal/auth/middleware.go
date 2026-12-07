@@ -27,7 +27,7 @@ func FiberMiddleware(svc *Service) fiber.Handler {
 		}
 
 		claims, err := svc.ValidateToken(token)
-		if err != nil {
+		if err != nil || claims.TokenUse == "refresh" {
 			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "invalid or expired token"})
 		}
 

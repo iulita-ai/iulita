@@ -1,6 +1,8 @@
 package dashboard
 
 import (
+	"context"
+
 	"github.com/gofiber/fiber/v2"
 
 	"github.com/iulita-ai/iulita/internal/auth"
@@ -41,6 +43,12 @@ func (s *Server) handleRefresh(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "refresh_token required"})
 	}
 
+	if s.workspaceEnabled {
+		claims, err := s.authService.ValidateToken(body.RefreshToken)
+		if err != nil || !s.dashboardSessionActive(c.UserContext(), claims) {
+			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "invalid refresh token"})
+		}
+	}
 	newToken, err := s.authService.RefreshToken(c.Context(), body.RefreshToken)
 	if err != nil {
 		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "invalid refresh token"})
@@ -98,4 +106,23 @@ func (s *Server) handleMe(c *fiber.Ctx) error {
 		"needs_setup":      s.setupMode,
 	}
 	return c.JSON(resp)
+}
+
+func (s *Server) dashboardSessionActive(ctx context.Context, claims *auth.Claims) bool {
+	if claims == nil {
+		return false
+	}
+	// Preserve the legacy contract for tokens issued without a session ID.
+	if !s.workspaceEnabled || claims.SessionID == "" {
+		return true
+	}
+	revoked, err := s.workspaceService.Repo.BrowserSessionRevoked(ctx, claims.UserID, claims.SessionID)
+	return err == nil && !revoked
+}
+
+func (s *Server) enforceDashboardSession(c *fiber.Ctx) error {
+	if !s.dashboardSessionActive(c.UserContext(), auth.GetClaims(c)) {
+		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "workspace_login_required"})
+	}
+	return c.Next()
 }

@@ -10,7 +10,7 @@ func (r *Repository) Admit(ctx context.Context, owner, conversation string, in I
 		return Turn{}, false, err
 	}
 	defer tx.Rollback() //nolint:errcheck // Cleanup only; preserve the operation result.
-	root := &repoRequest{repository: r, tx: tx.Tx}
+	root := &repoRequest{repository: r, tx: tx}
 	ownedRoot := root
 	defer func() { ownedRoot.done = true }()
 	if existing, ok := ctx.Value(transactionKey{}).(*repoRequest); ok {

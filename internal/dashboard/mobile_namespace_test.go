@@ -26,6 +26,10 @@ func (*mobileBoundaryRepo) CountMessages(_ context.Context, id string) (int, err
 	return 1, nil
 }
 
+func (*mobileBoundaryRepo) ListUserChannels(context.Context, string) ([]domain.UserChannel, error) {
+	return nil, nil
+}
+
 // Other methods deliberately panic via the embedded nil interface if reached.
 func TestLegacyRoutesDenyMobileRegardlessOfActor(t *testing.T) {
 	for _, actor := range []string{"foreign-user", "foreign-admin", "auth-disabled"} {

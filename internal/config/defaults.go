@@ -34,7 +34,8 @@ func DefaultConfig(paths *Paths) *Config {
 			Path: paths.DatabaseFile(),
 		},
 		Server: ServerConfig{
-			Address: ":8080",
+			Address:          ":8080",
+			WorkspaceEnabled: true,
 		},
 		Auth: AuthConfig{
 			TokenExpiry:   "24h",

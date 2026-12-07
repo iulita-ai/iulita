@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -32,6 +33,7 @@ import (
 	"github.com/iulita-ai/iulita/internal/dashboard"
 	"github.com/iulita-ai/iulita/internal/dayview"
 	"github.com/iulita-ai/iulita/internal/diagnosticruntime"
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/doctor"
 	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/eventbus"
@@ -49,6 +51,7 @@ import (
 	"github.com/iulita-ai/iulita/internal/mobile"
 	"github.com/iulita-ai/iulita/internal/mobile/assistanttools"
 	"github.com/iulita-ai/iulita/internal/mobile/browseroauth"
+	"github.com/iulita-ai/iulita/internal/mobile/conversations"
 	mobileexternal "github.com/iulita-ai/iulita/internal/mobile/external"
 	mobileruntime "github.com/iulita-ai/iulita/internal/mobile/runtime"
 	"github.com/iulita-ai/iulita/internal/modelruntime"
@@ -57,6 +60,7 @@ import (
 	"github.com/iulita-ai/iulita/internal/remoteaccess"
 	"github.com/iulita-ai/iulita/internal/scheduler"
 	"github.com/iulita-ai/iulita/internal/scheduler/handlers"
+	"github.com/iulita-ai/iulita/internal/security"
 	"github.com/iulita-ai/iulita/internal/skill"
 	"github.com/iulita-ai/iulita/internal/skill/askuser"
 	"github.com/iulita-ai/iulita/internal/skill/craft"
@@ -99,6 +103,7 @@ import (
 	"github.com/iulita-ai/iulita/internal/translation"
 	"github.com/iulita-ai/iulita/internal/version"
 	"github.com/iulita-ai/iulita/internal/web"
+	"github.com/iulita-ai/iulita/internal/workspace"
 	"github.com/iulita-ai/iulita/ui"
 )
 
@@ -2177,6 +2182,46 @@ func main() {
 		concurrency = 2
 	}
 
+	var workspaceRuntime atomic.Pointer[workspace.Service]
+	mgr.SetWorkspaceBookmark(func(ctx context.Context, owner, message string) (int64, bool, error) {
+		if current := workspaceRuntime.Load(); current != nil {
+			return current.RememberLegacyAnswer(ctx, store, owner, message)
+		}
+		return 0, false, nil
+	})
+	mgr.SetWorkspaceDelivery(func(ctx context.Context, owner, text string) (diagnostics.Result, error) {
+		current := workspaceRuntime.Load()
+		if current == nil {
+			checkErr := sqlite.ErrWorkspaceSwitching
+			return diagnostics.DefaultResult(checkErr), checkErr
+		}
+		if scope, ok := diagnostics.ScopeFrom(ctx); ok && scope.OwnerID != "" && scope.OwnerID != owner {
+			checkErr := conversations.ErrNotFound
+			return diagnostics.DefaultResult(checkErr), checkErr
+		}
+		key := "delivery-" + uuid.NewString()
+		if task := scheduler.TaskIDFrom(ctx); task > 0 {
+			key = fmt.Sprintf("scheduler-%d", task)
+		}
+		appended, checkErr := current.StoreLegacyDelivery(ctx, store, owner, key, text)
+		if checkErr != nil {
+			return diagnostics.DefaultResult(checkErr), checkErr
+		}
+		if appended {
+			if old := mgr.GetWebChat(); old != nil {
+				_ = old.SendMessage(ctx, "web:"+owner, security.RedactSensitiveText(text)) //nolint:errcheck // The durable delivery has committed; the old live socket is optional.
+			}
+		}
+		return diagnostics.Success(diagnostics.VerifyResourceReadback, "workspace-transcript-v1", time.Now()), nil
+	})
+	store.SetWorkspaceHistoryReader(func(ctx context.Context, owner string, before int64, limit int) ([]domain.ChatMessage, error) {
+		current := workspaceRuntime.Load()
+		if current == nil {
+			return nil, sqlite.ErrWorkspaceSwitching
+		}
+		return current.LegacyPage(ctx, owner, before, limit)
+	})
+
 	worker := scheduler.NewWorker(store, scheduler.WorkerConfig{
 		Capabilities: workerCaps,
 		Concurrency:  concurrency,
@@ -2224,13 +2269,6 @@ func main() {
 	sshJobHandler.SetDiagnostics(diagnosticService)
 	sshJobHandler.SetRemoteAccess(remoteAccessService)
 	agentJobWorker.Register(sshJobHandler)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		if err := agentJobWorker.Start(ctx); err != nil && ctx.Err() == nil {
-			logger.Error("agent job worker error", zap.Error(err))
-		}
-	}()
 
 	// Claude export import — runs on its own worker (capability "import",
 	// concurrency 1) so a long import cannot starve other background tasks and two
@@ -2275,14 +2313,6 @@ func main() {
 	// Register todo sync task handler.
 	worker.Register(todoSyncHandler)
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		if err := worker.Start(ctx); err != nil && ctx.Err() == nil {
-			logger.Error("worker error", zap.Error(err))
-		}
-	}()
-
 	// Assistant priority message queue loop (processes steer/followUp injections).
 	wg.Add(1)
 	go func() {
@@ -2294,6 +2324,53 @@ func main() {
 	wsHub := dashboard.NewWSHub(logger)
 	wsHub.RegisterEventSubscribers(bus)
 
+	var webWorkspace *workspace.Service
+	compatibilityRequired, fenceErr := store.WorkspaceHistoryRequiresAdapter(ctx)
+	if fenceErr != nil {
+		logger.Error("reading web history writer state", zap.Error(fenceErr))
+	}
+	if (cfg.Server.Enabled && cfg.Server.WorkspaceEnabled || compatibilityRequired) && authService != nil {
+		if cfg.Storage.Path == "" || cfg.Storage.Path == ":memory:" {
+			logger.Warn("web workspace requires persistent storage")
+		} else {
+			webWorkspace, err = workspace.Open(ctx, cfg.Storage.Path+".workspace.sqlite", store, routingProvider, registry, cfg.App.SystemPrompt)
+			if err != nil {
+				logger.Error("web workspace initialization failed", zap.Error(err))
+			}
+		}
+	}
+	if webWorkspace != nil {
+		workspaceRuntime.Store(webWorkspace)
+		if cfg.Server.Enabled && cfg.Server.WorkspaceEnabled {
+			repositories := make([]workspace.RegisteredRepositoryConfig, 0, len(cfg.Server.WorkspaceRepositories)+1)
+			for _, item := range cfg.Server.WorkspaceRepositories {
+				test := item.Test
+				if len(test) == 0 {
+					test = cfg.Server.WorkspaceCodingTest
+				}
+				repositories = append(repositories, workspace.RegisteredRepositoryConfig{ID: item.ID, Label: item.Label, Owner: item.Owner, Root: item.Root, Test: test})
+			}
+			if cfg.Server.WorkspaceProjectRoot != "" || cfg.Server.WorkspaceProjectOwner != "" {
+				repositories = append(repositories, workspace.RegisteredRepositoryConfig{ID: "default", Owner: cfg.Server.WorkspaceProjectOwner, Root: cfg.Server.WorkspaceProjectRoot, Test: cfg.Server.WorkspaceCodingTest})
+			}
+			if err := webWorkspace.OpenRepositories(ctx, cfg.Storage.Path, cfg.Server.WorkspaceCodingSocket, cfg.Server.WorkspaceCodingImage, repositories); err != nil {
+				logger.Error("web workspace repository setup failed", zap.Error(err))
+			}
+		}
+		defer func() {
+			if err := webWorkspace.Close(); err != nil {
+				logger.Warn("workspace close failed", zap.Error(err))
+			}
+		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := webWorkspace.Run(ctx); err != nil && ctx.Err() == nil {
+				logger.Error("workspace runtime failed", zap.Error(err))
+			}
+		}()
+	}
+
 	// Dashboard server (optional)
 	if cfg.Server.Enabled {
 		staticFS, err := ui.DistFS()
@@ -2304,29 +2381,32 @@ func main() {
 		if extMgr != nil {
 			dashSkillMgr = &extSkillMgrAdapter{mgr: extMgr}
 		}
+
 		dashSrv := dashboard.New(dashboard.Config{
-			Diagnostics:       diagnosticService,
-			DiagnosticRuntime: diagnosticRuntime,
-			DiagnosticMetrics: diagnosticMetrics(cfg, diagnosticService),
-			Address:           cfg.Server.Address,
-			Store:             store,
-			Registry:          registry,
-			StaticFS:          staticFS,
-			Logger:            logger,
-			TaskScheduler:     taskScheduler,
-			WorkerToken:       cfg.Scheduler.WorkerToken,
-			ConfigStore:       cfgStore,
-			AuthService:       authService,
-			ChannelManager:    mgr,
-			WSHub:             wsHub,
-			WebChat:           mgr,
-			GoogleClient:      dashboardGoogleClient,
-			SlackClient:       dashboardSlackClient,
-			SkillManager:      dashSkillMgr,
-			TodoProviders:     todoProviders,
-			CredentialManager: credStore,
-			RemoteAccess:      remoteAccessService,
-			MCP:               mcpService, MCPOAuthRedirect: cfg.Skills.MCP.OAuthRedirect,
+			Workspace:                  webWorkspace,
+			WorkspaceCompatibilityOnly: !cfg.Server.WorkspaceEnabled,
+			Diagnostics:                diagnosticService,
+			DiagnosticRuntime:          diagnosticRuntime,
+			DiagnosticMetrics:          diagnosticMetrics(cfg, diagnosticService),
+			Address:                    cfg.Server.Address,
+			Store:                      store,
+			Registry:                   registry,
+			StaticFS:                   staticFS,
+			Logger:                     logger,
+			TaskScheduler:              taskScheduler,
+			WorkerToken:                cfg.Scheduler.WorkerToken,
+			ConfigStore:                cfgStore,
+			AuthService:                authService,
+			ChannelManager:             mgr,
+			WSHub:                      wsHub,
+			WebChat:                    mgr,
+			GoogleClient:               dashboardGoogleClient,
+			SlackClient:                dashboardSlackClient,
+			SkillManager:               dashSkillMgr,
+			TodoProviders:              todoProviders,
+			CredentialManager:          credStore,
+			RemoteAccess:               remoteAccessService,
+			MCP:                        mcpService, MCPOAuthRedirect: cfg.Skills.MCP.OAuthRedirect,
 			Embedder:       embedder,
 			HTTPArtifacts:  httpArtifactStore, // nil unless downloads enabled + auth wired
 			StandingGrants: store,
@@ -2350,6 +2430,9 @@ func main() {
 
 	logger.Info("starting iulita", zap.String("version", version.String()))
 	if err := mgr.StartAll(ctx, func(ctx context.Context, msg channel.IncomingMessage) (string, error) {
+		if _, web := domain.WebConversationOwner(msg.ChatID); web {
+			return workspace.RouteLegacyWeb(ctx, store, workspaceRuntime.Load(), cfg.Server.WorkspaceEnabled, msg, asst.HandleMessage)
+		}
 		if mobileService != nil {
 			response, handled, err := mobileService.HandleExternal(ctx, msg)
 			if handled {
@@ -2360,6 +2443,22 @@ func main() {
 	}); err != nil {
 		logger.Fatal("failed to start channel manager", zap.Error(err))
 	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := agentJobWorker.Start(ctx); err != nil && ctx.Err() == nil {
+			logger.Error("agent job worker error", zap.Error(err))
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := worker.Start(ctx); err != nil && ctx.Err() == nil {
+			logger.Error("worker error", zap.Error(err))
+		}
+	}()
+
 	<-ctx.Done()
 	logger.Info("shutdown signal received, stopping services...")
 

@@ -43,12 +43,14 @@ var turnSchema = []string{
 
 // Input contains a client message and its idempotency identity.
 type Input struct {
-	ClientMessageID string
-	Generation      uint64
-	Text            string
-	TargetDeviceID  string  `json:",omitempty"`
-	Photos          []Photo `json:",omitempty"`
-	ActorDeviceID   string  `json:"-"`
+	ClientMessageID       string
+	Generation            uint64
+	Text                  string
+	TargetDeviceID        string   `json:",omitempty"`
+	Photos                []Photo  `json:",omitempty"`
+	ActorDeviceID         string   `json:"-"`
+	PreferredTools        []string `json:",omitempty"` // Dashboard-selected registered tools.
+	PreferredInstructions []string `json:",omitempty"`
 }
 
 // Turn records the admission, execution and cancellation state of a message.
@@ -61,6 +63,7 @@ type Turn struct {
 	CancellationRequestedAt                                             time.Time
 	OutcomeReason, OutputMessageID                                      string
 	TargetDeviceID                                                      string
+	BrowserSkills                                                       []BrowserSkill `json:",omitempty"`
 }
 
 const turnColumns = `id,owner_id,conversation_id,client_message_id,input_message_id,state,generation,turn_seq,admission_seq,conversation_version,profile_id,memory_mode,cancellation_requested,created_at,cancelled_at,outcome_reason,COALESCE((SELECT m.id FROM mobile_messages m WHERE m.turn_id=mobile_turns.id AND m.owner_id=mobile_turns.owner_id AND m.role='assistant' LIMIT 1),''),target_device_id`
@@ -128,6 +131,15 @@ func (r *Repository) Accept(ctx context.Context, owner, id string, in Input) (Tu
 	if c.Archived {
 		return Turn{}, false, ErrArchived
 	}
+	if r.browser {
+		running, operationErr := browserTurnActive(ctx, tx, owner, id, c.Generation)
+		if operationErr != nil {
+			return Turn{}, false, operationErr
+		}
+		if running {
+			return Turn{}, false, ErrBrowserTurnActive
+		}
+	}
 	account, err := accountStamp(ctx, tx, owner)
 	if err != nil {
 		return Turn{}, false, err
@@ -173,8 +185,17 @@ func (r *Repository) Accept(ctx context.Context, owner, id string, in Input) (Tu
 	if _, err = tx.ExecContext(ctx, `INSERT INTO mobile_events(owner_id,event_seq,id,conversation_id,generation,turn_id,turn_seq,input_message_id,event_type,created_at) VALUES(?,?,?,?,?,?,?,?,'turn.accepted',?)`, owner, admission, uuid.NewString(), id, t.Generation, t.ID, t.TurnSeq, t.InputMessageID, t.CreatedAt.UnixMilli()); err != nil {
 		return Turn{}, false, err
 	}
+	tx.changedOwner(owner)
 	if stepError1 := r.storePhotos(ctx, tx, t, in.Photos); stepError1 != nil {
 		return Turn{}, false, stepError1
+	}
+	if r.browser {
+		if err := saveBrowserSkills(ctx, tx, t, in); err != nil {
+			return Turn{}, false, err
+		}
+		if stepErr := r.publishBrowserDraft(ctx, tx, id); stepErr != nil {
+			return Turn{}, false, stepErr
+		}
 	}
 	if checkErr6 := bump(ctx, tx, owner); checkErr6 != nil {
 		return Turn{}, false, checkErr6

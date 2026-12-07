@@ -151,7 +151,7 @@ func (r *Repository) Claim(ctx context.Context, rt Runtime, owner string) (Turn,
 	if checkErr2 := checkRuntime(ctx, tx, rt); checkErr2 != nil {
 		return Turn{}, Fence{}, checkErr2
 	}
-	root := &repoRequest{repository: r, tx: tx.Tx}
+	root := &repoRequest{repository: r, tx: tx}
 	defer func() { root.done = true }()
 	t, err := r.ClaimNext(context.WithValue(ctx, transactionKey{}, root), owner)
 	if err != nil {
@@ -359,7 +359,14 @@ func (r *Repository) ContextFor(ctx context.Context, f Fence) ([]Message, string
 	if err != nil {
 		return nil, "", err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT m.id,m.turn_id,m.turn_seq,m.message_seq,m.role,m.text,m.created_at FROM mobile_messages m JOIN mobile_turns t ON t.id=m.turn_id AND t.owner_id=m.owner_id AND t.conversation_id=m.conversation_id WHERE m.owner_id=? AND m.conversation_id=? AND m.generation=? AND m.turn_seq<? AND t.state='completed' ORDER BY m.turn_seq DESC,m.message_seq DESC LIMIT 100`, f.OwnerID, f.ConversationID, f.Generation, seq)
+	join := "JOIN"
+	completed := "t.state='completed'"
+	if r.browser {
+		join = "LEFT JOIN"
+		completed = "(t.state='completed' OR EXISTS(SELECT 1 FROM web_legacy_messages legacy WHERE legacy.message_id=m.id AND legacy.owner_id=m.owner_id))"
+	}
+	query := `SELECT m.id,m.turn_id,m.turn_seq,m.message_seq,m.role,m.text,m.created_at FROM mobile_messages m ` + join + ` mobile_turns t ON t.id=m.turn_id AND t.owner_id=m.owner_id AND t.conversation_id=m.conversation_id WHERE m.owner_id=? AND m.conversation_id=? AND m.generation=? AND m.turn_seq<? AND ` + completed + ` ORDER BY m.turn_seq DESC,m.message_seq DESC LIMIT 100`
+	rows, err := tx.QueryContext(ctx, query, f.OwnerID, f.ConversationID, f.Generation, seq)
 	if err != nil {
 		return nil, "", err
 	}

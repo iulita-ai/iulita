@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/iulita-ai/iulita/internal/domain"
@@ -26,6 +27,8 @@ type Claims struct {
 	UserID        string          `json:"user_id"`
 	Username      string          `json:"username"`
 	Role          domain.UserRole `json:"role"`
+	SessionID     string          `json:"sid,omitempty"`
+	TokenUse      string          `json:"token_use,omitempty"`
 	SecurityEpoch uint64          `json:"security_epoch,omitempty"`
 	jwt.RegisteredClaims
 }
@@ -67,11 +70,12 @@ func (s *Service) Login(ctx context.Context, username, password string) (accessT
 		return "", "", false, err
 	}
 
-	accessToken, err = s.createToken(user, s.tokenTTL)
+	sid := uuid.NewString()
+	accessToken, err = s.createToken(user, s.tokenTTL, "access", sid)
 	if err != nil {
 		return "", "", false, err
 	}
-	refreshToken, err = s.createToken(user, s.refreshTTL)
+	refreshToken, err = s.createToken(user, s.refreshTTL, "refresh", sid)
 	if err != nil {
 		return "", "", false, err
 	}
@@ -85,6 +89,9 @@ func (s *Service) RefreshToken(ctx context.Context, tokenStr string) (string, er
 	if err != nil {
 		return "", fmt.Errorf("invalid refresh token: %w", err)
 	}
+	if claims.TokenUse != "" && claims.TokenUse != "refresh" {
+		return "", ErrInvalidCredentials
+	}
 	user, err := s.store.GetUser(ctx, claims.UserID)
 	if err != nil || user == nil || user.Disabled {
 		return "", ErrUserNotFound
@@ -96,7 +103,11 @@ func (s *Service) RefreshToken(ctx context.Context, tokenStr string) (string, er
 	// capability. Only a fresh password login stamps the current epoch.
 	refreshed := *user
 	refreshed.SecurityEpoch = claims.SecurityEpoch
-	return s.createToken(&refreshed, s.tokenTTL)
+	use := ""
+	if claims.TokenUse == "refresh" {
+		use = "access"
+	}
+	return s.createToken(&refreshed, s.tokenTTL, use, claims.SessionID)
 }
 
 // ValidateToken parses and validates a JWT token, returning the claims.
@@ -144,13 +155,15 @@ func (s *Service) ChangePassword(ctx context.Context, userID, oldPass, newPass s
 	return s.store.UpdateUser(ctx, user)
 }
 
-func (s *Service) createToken(user *domain.User, ttl time.Duration) (string, error) {
+func (s *Service) createToken(user *domain.User, ttl time.Duration, use, sid string) (string, error) {
 	now := time.Now()
 	claims := Claims{
 		UserID:        user.ID,
 		Username:      user.Username,
 		Role:          user.Role,
 		SecurityEpoch: user.SecurityEpoch,
+		TokenUse:      use,
+		SessionID:     sid,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ExpiresAt: jwt.NewNumericDate(now.Add(ttl)),
 			IssuedAt:  jwt.NewNumericDate(now),

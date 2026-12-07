@@ -31,9 +31,22 @@ func (e *Engine) confirmTool(ctx context.Context, f conversations.Fence, t Tool,
 	if deadline, ok := ctx.Deadline(); ok && deadline.Before(expires) {
 		expires = deadline
 	}
-	p, err := e.Repo.OpenPrompt(ctx, f, conversations.Prompt{Kind: "confirmation", OperationID: uuid.NewString(), Question: "Подтвердить действие «" + t.Definition.Name + "»?", Preview: preview, Fingerprint: fingerprint[:], ExpiresAt: expires, RequiredScopes: append(append([]string(nil), t.RequiredScopes...), a.Scopes...)})
+	prompt := conversations.Prompt{Kind: "confirmation", OperationID: uuid.NewString(), Question: "Подтвердить действие «" + t.Definition.Name + "»?", Preview: preview,
+		Fingerprint: fingerprint[:], ExpiresAt: expires, RequiredScopes: append(append([]string(nil), t.RequiredScopes...), a.Scopes...)}
+	if e.Browser {
+		if e.VerifyBrowserView == nil || e.ShowBrowserPrompt == nil || !e.VerifyBrowserView(authority, f) {
+			return nil, conversations.ErrApproval
+		}
+		prompt.ExpectedDevice, prompt.ExpectedFamily = authority.DeviceID, authority.FamilyID
+		prompt.Preview = ""
+	}
+	p, err := e.Repo.OpenPrompt(ctx, f, prompt)
 	if err != nil {
 		return nil, err
+	}
+	if e.Browser {
+		hide := e.ShowBrowserPrompt(p, preview)
+		defer hide()
 	}
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
@@ -57,7 +70,12 @@ func (e *Engine) confirmTool(ctx context.Context, f conversations.Fence, t Tool,
 					return nil, conversations.ErrApproval
 				}
 				check := func(ctx context.Context) error {
-					return e.Repo.PhoneConsent(ctx, f, p.OperationID, fingerprint[:], func(a conversations.ApprovalAuthority) error { return e.VerifyAuthority(ctx, Authority(a)) })
+					return e.Repo.PhoneConsent(ctx, f, p.OperationID, fingerprint[:], func(a conversations.ApprovalAuthority) error {
+						if e.Browser && !e.VerifyBrowserView(Authority(a), f) {
+							return conversations.ErrApproval
+						}
+						return e.VerifyAuthority(ctx, Authority(a))
+					})
 				}
 				if verifyErr := check(ctx); verifyErr != nil {
 					return nil, verifyErr

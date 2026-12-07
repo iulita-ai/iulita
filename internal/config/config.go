@@ -281,9 +281,25 @@ type StorageConfig struct {
 	Path string `koanf:"path"`
 }
 
+// WorkspaceRepositoryConfig assigns an operator-configured Git worktree to one dashboard account.
+type WorkspaceRepositoryConfig struct {
+	ID    string   `koanf:"id"`
+	Label string   `koanf:"label"`
+	Root  string   `koanf:"root"`
+	Owner string   `koanf:"owner"`
+	Test  []string `koanf:"test"`
+}
+
 type ServerConfig struct {
-	Enabled bool   `koanf:"enabled"`
-	Address string `koanf:"address"`
+	WorkspaceRepositories []WorkspaceRepositoryConfig `koanf:"workspace_repositories"`
+	WorkspaceProjectRoot  string                      `koanf:"workspace_project_root"`
+	WorkspaceProjectOwner string                      `koanf:"workspace_project_owner"`
+	WorkspaceCodingSocket string                      `koanf:"workspace_coding_socket"`
+	WorkspaceCodingImage  string                      `koanf:"workspace_coding_image"`
+	WorkspaceCodingTest   []string                    `koanf:"workspace_coding_test"`
+	WorkspaceEnabled      bool                        `koanf:"workspace_enabled"`
+	Enabled               bool                        `koanf:"enabled"`
+	Address               string                      `koanf:"address"`
 }
 
 // TranslationConfig controls the opt-in service using the shared Z.ai connection.
@@ -672,6 +688,12 @@ func structToMap(cfg *Config) map[string]interface{} {
 
 	// Server
 	m["server.address"] = cfg.Server.Address
+	m["server.workspace_enabled"] = cfg.Server.WorkspaceEnabled
+	m["server.workspace_project_root"] = cfg.Server.WorkspaceProjectRoot
+	m["server.workspace_project_owner"] = cfg.Server.WorkspaceProjectOwner
+	m["server.workspace_coding_socket"] = cfg.Server.WorkspaceCodingSocket
+	m["server.workspace_coding_image"] = cfg.Server.WorkspaceCodingImage
+	m["server.workspace_coding_test"] = cfg.Server.WorkspaceCodingTest
 
 	// Auth
 	m["auth.jwt_secret"] = cfg.Auth.JWTSecret
