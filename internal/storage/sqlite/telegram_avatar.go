@@ -29,7 +29,7 @@ func (s *Store) ClaimTelegramAvatar(ctx context.Context, botID int64, version, a
 			previous_sha = pending_sha, pending_sha = excluded.pending_sha,
 			attempt = excluded.attempt, lease_until = excluded.lease_until
 		WHERE lease_until <= unixepoch()
-		  AND (? OR (handled_sha <> excluded.pending_sha AND pending_sha <> excluded.pending_sha))`,
+		  AND (? OR (pending_sha <> excluded.pending_sha AND (pending_sha <> '' OR handled_sha <> excluded.pending_sha)))`,
 		botID, version, attempt, manual)
 	if err != nil {
 		return false, 0, err
@@ -43,7 +43,7 @@ func (s *Store) ClaimTelegramAvatar(ctx context.Context, botID int64, version, a
 	var wait int64
 	err = s.db.NewRaw(`
 		SELECT CASE WHEN lease_until > unixepoch() THEN lease_until - unixepoch()
-		            WHEN ? OR (handled_sha <> ? AND pending_sha <> ?) THEN 1 ELSE 0 END
+		            WHEN ? OR (pending_sha <> ? AND (pending_sha <> '' OR handled_sha <> ?)) THEN 1 ELSE 0 END
 		FROM telegram_avatars WHERE bot_id = ?`, manual, version, version, botID).Scan(ctx, &wait)
 	return false, time.Duration(wait) * time.Second, err
 }

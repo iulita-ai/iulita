@@ -64,4 +64,22 @@ func TestTelegramAvatarReservationAcrossRuntimes(t *testing.T) {
 	if ok, wait, err := second.ClaimTelegramAvatar(ctx, 10, "new", "replay", false); ok || wait != 0 || err != nil {
 		t.Fatal("a rejected manual retry lost the previous uncertain outcome", err)
 	}
+	// If an intervening release lost its acknowledgement, the actual photo may
+	// have changed. Rolling back must still be able to restore a confirmed SHA.
+	if ok, _, err := first.ClaimTelegramAvatar(ctx, 10, "new", "resolve", true); !ok || err != nil {
+		t.Fatal("manual recovery blocked", err)
+	}
+	if err := first.FinishTelegramAvatar(ctx, 10, "resolve", true); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _, err := second.ClaimTelegramAvatar(ctx, 10, "future", "unacknowledged", false); !ok || err != nil {
+		t.Fatal("new version blocked", err)
+	}
+	if _, err := first.db.ExecContext(ctx, "UPDATE telegram_avatars SET lease_until = 0"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _, err := first.ClaimTelegramAvatar(ctx, 10, "new", "rollback", false); !ok || err != nil {
+		t.Fatal("rollback skipped despite intervening uncertain upload", err)
+	}
+
 }
