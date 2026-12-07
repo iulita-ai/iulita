@@ -46,7 +46,7 @@ import { ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { darkTheme, NConfigProvider, NMessageProvider, NCard, NForm, NFormItem, NInput, NButton, NAlert, NDivider, NText } from 'naive-ui'
-import { api, setTokens, clearTokens } from '../api'
+import { api, setTokens, clearTokens, isAdmin } from '../api'
 import { workspaceLogin, WorkspaceError } from '../workspaceApi'
 import logo from '../assets/logo.svg'
 
@@ -71,19 +71,18 @@ const changingPassword = ref(false)
 const changeError = ref('')
 
 async function redirectAfterLogin() {
-  try {
-    const sys = await api.getSystem()
-    if (sys.setup_mode || (sys.wizard_completed === false)) {
+  const admin = isAdmin()
+  if (admin) {
+    const sys = await api.getSystem().catch(() => undefined)
+    if (sys?.setup_mode || sys?.wizard_completed === false) {
       router.push('/setup')
       return
     }
-  } catch {
-    // If system check fails, proceed to dashboard
   }
   const next = route?.query?.next
   const target = typeof next === 'string' && next.startsWith('/') && !next.startsWith('//') && !next.includes('\\')
     ? router.resolve(next) : undefined
-  router.push(target?.name && target.name !== 'login' ? target.fullPath : '/')
+  router.push(target?.name && target.name !== 'login' && (!target.meta.admin || admin) ? target.fullPath : '/')
 }
 
 async function login(username: string, password: string) {
