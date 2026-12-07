@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/iulita-ai/iulita/internal/channel/telegram"
 )
 
 // CheckResult represents a single health check result.
@@ -78,26 +80,21 @@ func CheckSQLite(dbPath string) func(ctx context.Context) CheckResult {
 
 // CheckTelegram returns a check that calls the Telegram getMe API.
 func CheckTelegram(token string) func(ctx context.Context) CheckResult {
+	return CheckTelegramRoute(token, false, nil, "")
+}
+
+// CheckTelegramRoute checks the same bot identity, proxy and API environment as the server.
+func CheckTelegramRoute(token string, testEnvironment bool, base *http.Client, proxyURL string) func(context.Context) CheckResult {
 	return func(ctx context.Context) CheckResult {
 		if token == "" {
 			return CheckResult{Name: "Telegram", Status: "WARN", Details: "no token configured"}
 		}
-
-		url := fmt.Sprintf("https://api.telegram.org/bot%s/getMe", token)
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		client, err := telegram.NewHTTPClient(base, proxyURL)
+		if err == nil {
+			_, err = telegram.ReadBotIdentity(ctx, client, token, testEnvironment)
+		}
 		if err != nil {
 			return CheckResult{Name: "Telegram", Status: "FAIL", Details: err.Error()}
-		}
-
-		client := &http.Client{Timeout: 10 * time.Second}
-		resp, err := client.Do(req)
-		if err != nil {
-			return CheckResult{Name: "Telegram", Status: "FAIL", Details: err.Error()}
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			return CheckResult{Name: "Telegram", Status: "FAIL", Details: fmt.Sprintf("HTTP %d", resp.StatusCode)}
 		}
 		return CheckResult{Name: "Telegram", Status: "OK"}
 	}

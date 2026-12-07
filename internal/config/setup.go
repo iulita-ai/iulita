@@ -596,6 +596,7 @@ func GenerateDefaultConfig(paths *Paths) (string, error) {
 	b.WriteString("\n")
 
 	b.WriteString("[telegram]\n")
+	b.WriteString("# proxy_url = \"\"  # optional Telegram-only HTTP(S) proxy\n")
 	b.WriteString("# Day cards and confirmed actions are enabled by default; set false to disable.\n")
 	fmt.Fprintf(&b, "day_widgets = %t\n", cfg.Telegram.DayWidgets)
 	fmt.Fprintf(&b, "day_actions = %t\n", cfg.Telegram.DayActions)

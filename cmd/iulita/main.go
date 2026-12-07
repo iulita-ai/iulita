@@ -1781,6 +1781,7 @@ func main() {
 		CfgStore:              cfgStore,
 		CredentialResolver:    credStore,
 		HTTPClient:            tgHTTPClient,
+		TelegramProxyURL:      cfg.Telegram.ProxyURL,
 		UserResolver:          userResolver,
 		ClearFn:               asst.ClearConversation,
 		ConfigToken:           effectiveTelegramToken(cfgStore, cfg.Telegram.Token),
@@ -2951,7 +2952,8 @@ func runDoctor() {
 
 	doc := doctor.New()
 	doc.AddCheck(doctor.CheckSQLite(cfg.Storage.Path))
-	doc.AddCheck(doctor.CheckTelegram(cfg.Telegram.Token))
+	telegramBase := &http.Client{Transport: buildTransport(cfg.Proxy.URL, zap.NewNop())}
+	doc.AddCheck(doctor.CheckTelegramRoute(cfg.Telegram.Token, cfg.Telegram.TestEnvironment, telegramBase, cfg.Telegram.ProxyURL))
 	doc.AddCheck(doctor.CheckClaude(cfg.Claude.APIKey, cfg.Claude.Model))
 	doc.AddCheck(doctor.CheckOllama(cfg.Ollama.URL))
 	if cfg.Server.Enabled {

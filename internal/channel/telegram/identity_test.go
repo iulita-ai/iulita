@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/go-telegram/bot"
+	"go.uber.org/zap"
 )
 
 func TestAliasesRequireSameBotIdentity(t *testing.T) {
@@ -68,5 +69,36 @@ func TestCanonicalAliasPromotionKeepsOriginalActiveCommandsWithoutConfig(t *test
 	}
 	if c.linkUsername() != "ExampleAgentAI" {
 		t.Fatal("canonical fallback was changed")
+	}
+}
+
+func TestStartupGetMeWithoutActiveUsernamesResolvesAliasesForSameID(t *testing.T) {
+	var getMe, getChat int
+	client := &http.Client{Transport: presentationTransport(func(r *http.Request) (*http.Response, error) {
+		result := ""
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/getMe"):
+			getMe++
+			result = `{"id":42,"username":"NewNameBot","is_bot":true}`
+		case strings.HasSuffix(r.URL.Path, "/getChat"):
+			getChat++
+			if err := r.ParseMultipartForm(1 << 20); err != nil || r.FormValue("chat_id") != "42" {
+				t.Fatal("unverified getChat target")
+			}
+			result = `{"id":42,"username":"NewNameBot","active_usernames":["NewNameBot","PreviousBot"]}`
+		default:
+			t.Fatal("unexpected method")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"ok":true,"result":` + result + `}`)), Header: make(http.Header)}, nil
+	})}
+	c, err := New("7:fixture", nil, nil, 0, client, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = c.ConfigureAliases(context.Background(), nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c.commandName("/day@PreviousBot"); !ok || getMe != 1 || getChat != 1 || c.linkUsername() != "NewNameBot" {
+		t.Fatal("legacy alias or canonical identity lost")
 	}
 }

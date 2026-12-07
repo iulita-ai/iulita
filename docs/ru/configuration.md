@@ -41,6 +41,7 @@ IULITA_CLAUDE_MODEL        → claude.model
 IULITA_STORAGE_PATH        → storage.path
 IULITA_SERVER_ADDRESS      → server.address
 IULITA_PROXY_URL           → proxy.url
+IULITA_TELEGRAM_PROXY_URL  → telegram.proxy_url
 ```
 
 **Правило маппинга**: убрать префикс `IULITA_`, привести к нижнему регистру, заменить `_` на `.`.
@@ -176,6 +177,7 @@ IULITA_PROXY_URL           → proxy.url
 | Ключ | По умолчанию | Описание |
 |------|-------------|----------|
 | `proxy.url` | — | HTTP/SOCKS5 прокси (только перезапуск) |
+| `telegram.proxy_url` | — | HTTP(S)-прокси для Bot API и передачи файлов Telegram. Для установки с конфигурацией в БД задайте `IULITA_TELEGRAM_PROXY_URL`. Пустое значение использует сетевые настройки приложения. Для применения перезапустите сервер. |
 
 ### Память
 

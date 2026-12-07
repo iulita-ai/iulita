@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/go-telegram/bot"
 )
@@ -20,9 +21,11 @@ func (c *Channel) ConfigureAliases(ctx context.Context, aliases []string, prefer
 	// Username-based getChat is documented for groups/channels. Resolve our
 	// numeric bot identity and accept only its reported active usernames.
 	known := append([]string{c.fullInfo.Username}, c.fullInfo.ActiveUsernames...)
-	if c.fullInfo.ID != c.botID {
-		info, err := c.bot.GetChat(ctx, &bot.GetChatParams{ChatID: c.botID})
-		if err != nil || info.ID != c.botID {
+	if c.fullInfo.ID != c.botID || c.fullInfo.ActiveUsernames == nil {
+		lookupCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		info, err := c.bot.GetChat(lookupCtx, &bot.GetChatParams{ChatID: c.botID})
+		if err != nil || info == nil || info.ID != c.botID {
 			return fmt.Errorf("bot aliases could not be verified")
 		}
 		known = append([]string{info.Username}, info.ActiveUsernames...)
