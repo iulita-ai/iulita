@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
-import { createRouter, createWebHistory } from 'vue-router'
+import { createRouter, createMemoryHistory } from 'vue-router'
 import Login from './Login.vue'
 
 // Mock api module
@@ -12,24 +12,33 @@ vi.mock('../api', () => ({
   },
   setTokens: vi.fn(),
   clearTokens: vi.fn(),
+  isAdmin: vi.fn(),
 }))
 
-import { api, setTokens, clearTokens } from '../api'
+vi.mock('../workspaceApi', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../workspaceApi')>(),
+  workspaceLogin: vi.fn(),
+}))
+
+import { api, setTokens, clearTokens, isAdmin } from '../api'
+import { workspaceLogin } from '../workspaceApi'
 
 function createTestRouter() {
   return createRouter({
-    history: createWebHistory(),
+    history: createMemoryHistory(),
     routes: [
       { path: '/login', name: 'login', component: { template: '<div />' } },
-      { path: '/', name: 'dashboard', component: { template: '<div />' } },
-      { path: '/setup', name: 'setup', component: { template: '<div />' } },
+      { path: '/', redirect: '/chat' },
+      { path: '/chat', name: 'chat', component: { template: '<div />' } },
+      { path: '/chat/:id', name: 'conversation', component: { template: '<div />' } },
+      { path: '/setup', name: 'setup', component: { template: '<div />' }, meta: { admin: true } },
     ],
   })
 }
 
-function mountLogin() {
+async function mountLogin(path = '/login') {
   const router = createTestRouter()
-  router.push('/login')
+  await router.push(path)
 
   const wrapper = mount(Login, {
     global: {
@@ -42,6 +51,7 @@ function mountLogin() {
 describe('Login.vue', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    vi.mocked(isAdmin).mockReturnValue(false)
     // Default: system is normal (not setup mode)
     vi.mocked(api.getSystem).mockResolvedValue({
       app: 'iulita',
@@ -55,14 +65,14 @@ describe('Login.vue', () => {
     })
   })
 
-  it('renders login form', () => {
-    const { wrapper } = mountLogin()
+  it('renders login form', async () => {
+    const { wrapper } = await mountLogin()
     expect(wrapper.text()).toContain('Iulita')
     expect(wrapper.text()).toContain('Sign In')
   })
 
   it('shows error when submitting empty form', async () => {
-    const { wrapper } = mountLogin()
+    const { wrapper } = await mountLogin()
 
     // Click Sign In button
     const buttons = wrapper.findAll('button')
@@ -74,14 +84,14 @@ describe('Login.vue', () => {
     expect(api.login).not.toHaveBeenCalled()
   })
 
-  it('calls login API and redirects to dashboard on success', async () => {
+  it('calls login API and redirects to the default route on success', async () => {
     vi.mocked(api.login).mockResolvedValue({
       access_token: 'at',
       refresh_token: 'rt',
       must_change_password: false,
     })
 
-    const { wrapper, router } = mountLogin()
+    const { wrapper, router } = await mountLogin()
     const pushSpy = vi.spyOn(router, 'push')
 
     // Set form values via vm
@@ -107,7 +117,7 @@ describe('Login.vue', () => {
       must_change_password: true,
     })
 
-    const { wrapper } = mountLogin()
+    const { wrapper } = await mountLogin()
     const vm = wrapper.vm as any
     vm.username = 'admin'
     vm.password = 'admin'
@@ -124,7 +134,7 @@ describe('Login.vue', () => {
   it('shows error on invalid credentials', async () => {
     vi.mocked(api.login).mockRejectedValue(new Error('API error 401: unauthorized'))
 
-    const { wrapper } = mountLogin()
+    const { wrapper } = await mountLogin()
     const vm = wrapper.vm as any
     vm.username = 'admin'
     vm.password = 'wrong'
@@ -138,7 +148,32 @@ describe('Login.vue', () => {
     expect(clearTokens).toHaveBeenCalled()
   })
 
-  it('redirects to /setup when in setup mode', async () => {
+  it.each([
+    ['/login', '/chat'],
+    ['/login?next=/setup', '/chat'],
+    ['/login?next=/chat/42', '/chat/42'],
+  ])('routes a workspace user from %s to %s on a configured server with an incomplete wizard', async (path, target) => {
+    const system = await api.getSystem()
+    vi.mocked(api.getSystem).mockResolvedValue({ ...system, workspace_enabled: true, wizard_completed: false })
+    vi.mocked(workspaceLogin).mockResolvedValue({
+      access_token: 'at',
+      refresh_token: 'rt',
+      must_change_password: false,
+    })
+
+    const { wrapper, router } = await mountLogin(path)
+    await wrapper.get('input[type="text"]').setValue('alice')
+    await wrapper.get('input[type="password"]').setValue('pass123')
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+
+    expect(workspaceLogin).toHaveBeenCalledWith('alice', 'pass123')
+    expect(setTokens).toHaveBeenCalledWith('at', 'rt')
+    expect(router.currentRoute.value.fullPath).toBe(target)
+  })
+
+  it('redirects administrators to /setup when in setup mode', async () => {
+    vi.mocked(isAdmin).mockReturnValue(true)
     vi.mocked(api.login).mockResolvedValue({
       access_token: 'at',
       refresh_token: 'rt',
@@ -155,7 +190,7 @@ describe('Login.vue', () => {
       wizard_completed: false,
     })
 
-    const { wrapper, router } = mountLogin()
+    const { wrapper, router } = await mountLogin()
     const pushSpy = vi.spyOn(router, 'push')
     const vm = wrapper.vm as any
     vm.username = 'admin'
@@ -176,7 +211,7 @@ describe('Login.vue', () => {
       must_change_password: true,
     })
 
-    const { wrapper } = mountLogin()
+    const { wrapper } = await mountLogin()
     const vm = wrapper.vm as any
     vm.username = 'admin'
     vm.password = 'admin'
@@ -208,7 +243,7 @@ describe('Login.vue', () => {
       must_change_password: true,
     })
 
-    const { wrapper } = mountLogin()
+    const { wrapper } = await mountLogin()
     const vm = wrapper.vm as any
     vm.username = 'admin'
     vm.password = 'admin'
