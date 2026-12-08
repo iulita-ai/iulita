@@ -4,11 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"time"
 
 	"github.com/iulita-ai/iulita/internal/diagnostics"
 
-	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/skill"
 	"github.com/iulita-ai/iulita/internal/storage"
 )
@@ -61,8 +59,10 @@ func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (nativeText st
 		return "", fmt.Errorf("invalid input: %w", err)
 	}
 
-	chatID := skill.ChatIDFrom(ctx)
 	if owner := skill.UserIDFrom(ctx); owner != "" {
+		if effective, scoped := storage.ModelHistoryOwner(ctx); scoped && effective != owner {
+			return "", fmt.Errorf("account memory requires an owner")
+		}
 		if accountStore, ok := s.store.(storage.AccountDirectives); ok {
 			user, lookupErr := s.store.GetUser(ctx, owner)
 			if lookupErr != nil {
@@ -97,45 +97,5 @@ func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (nativeText st
 			}
 		}
 	}
-	if chatID == "" {
-		return "", fmt.Errorf("chat ID not available in context")
-	}
-
-	switch in.Action {
-	case "set":
-		if in.Content == "" {
-			skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
-			return "", fmt.Errorf("content is required for set")
-		}
-		d := &domain.Directive{
-			ChatID:    chatID,
-			Content:   in.Content,
-			CreatedAt: time.Now(),
-			UpdatedAt: time.Now(),
-		}
-		if err := s.store.SaveDirective(ctx, d); err != nil {
-			return "", err
-		}
-		return "Directive saved. It will be applied to all future messages in this chat.", nil
-
-	case "get":
-		d, err := s.store.GetDirective(ctx, chatID)
-		if err != nil {
-			return "", err
-		}
-		if d == nil {
-			return "No directive set for this chat.", nil
-		}
-		return fmt.Sprintf("Current directive:\n%s", d.Content), nil
-
-	case "clear":
-		if err := s.store.DeleteDirective(ctx, chatID); err != nil {
-			return "", err
-		}
-		return "Directive cleared.", nil
-
-	default:
-		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
-		return "", fmt.Errorf("unknown action %q, use set/get/clear", in.Action)
-	}
+	return "", fmt.Errorf("account directive requires an owner and valid action")
 }

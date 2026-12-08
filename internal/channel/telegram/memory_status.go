@@ -10,7 +10,9 @@ import (
 	"github.com/go-telegram/bot/models"
 	"github.com/iulita-ai/iulita/internal/channel"
 	"github.com/iulita-ai/iulita/internal/i18n"
+	"github.com/iulita-ai/iulita/internal/profile"
 	"github.com/iulita-ai/iulita/internal/skill"
+	"github.com/iulita-ai/iulita/internal/storage"
 )
 
 // RegisterStatusCommand reports account memory separately from this conversation.
@@ -69,6 +71,10 @@ func (c *Channel) memoryStatus(ctx context.Context, conversation string) string 
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	allowed, err := storage.PersonalMemoryOwner(ctx, c.store, owner)
+	if err != nil || !allowed {
+		return ""
+	}
 	locale := i18n.LocaleFrom(ctx).String()
 	count := func(value int, err error) string {
 		if err != nil {
@@ -77,7 +83,17 @@ func (c *Channel) memoryStatus(ctx context.Context, conversation string) string 
 		return strconv.Itoa(value)
 	}
 	facts := count(c.store.CountFactsByUser(ctx, owner))
-	insights := count(c.store.CountInsightsByUser(ctx, owner))
+	insights := "0"
+	if reader, ok := c.store.(profile.Repository); ok {
+		entries, listErr := reader.ProfileEntries(ctx, owner)
+		n := 0
+		for _, e := range entries {
+			if e.Kind == "observation" {
+				n++
+			}
+		}
+		insights = count(n, listErr)
+	}
 	messages := count(c.store.CountMessages(ctx, conversation))
 	reminders, err := c.store.ListReminders(ctx, conversation)
 	pending := count(len(reminders), err)

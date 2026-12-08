@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/iulita-ai/iulita/internal/domain"
+	"github.com/iulita-ai/iulita/internal/storage"
 )
 
 // --- Directives (user-scoped) ---
@@ -31,6 +32,7 @@ func (s *Store) GetDirectiveByUser(ctx context.Context, userID string) (*domain.
 		Model(d).
 		Where(legacyChatPredicate).
 		Where("user_id = ?", userID).
+		Where(storage.ConsistentMemorySourceSQL, userID, userID, userID).
 		Order("updated_at DESC").
 		Limit(1).
 		Scan(ctx)
@@ -62,6 +64,7 @@ func (s *Store) SearchFactsByUser(ctx context.Context, userID, query string, lim
 		Model(&facts).
 		Where(legacyChatPredicate).
 		Where("user_id = ?", userID).
+		Where(storage.ConsistentMemorySourceSQL, userID, userID, userID).
 		Where("id IN (SELECT rowid FROM facts_fts WHERE facts_fts MATCH ?)", match).
 		OrderExpr("access_count DESC, last_accessed_at DESC").
 		Limit(fetchLimit).
@@ -95,6 +98,7 @@ func (s *Store) GetRecentFactsByUser(ctx context.Context, userID string, limit i
 		Model(&facts).
 		Where(legacyChatPredicate).
 		Where("user_id = ?", userID).
+		Where(storage.ConsistentMemorySourceSQL, userID, userID, userID).
 		Order("last_accessed_at DESC").
 		Limit(fetchLimit).
 		Scan(ctx)
@@ -115,14 +119,15 @@ func (s *Store) GetRecentFactsByUser(ctx context.Context, userID string, limit i
 }
 
 func (s *Store) GetAllFactsByUser(ctx context.Context, userID string) ([]domain.Fact, error) {
+	if userID == "" {
+		return nil, fmt.Errorf("account memory requires an owner")
+	}
 	var facts []domain.Fact
 	q := s.db.NewSelect().
 		Model(&facts).
 		Where(legacyChatPredicate).
 		Order("created_at ASC")
-	if userID != "" {
-		q = q.Where("user_id = ?", userID)
-	}
+	q.Where("user_id = ?", userID).Where(storage.ConsistentMemorySourceSQL, userID, userID, userID)
 	err := q.Scan(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("getting all facts by user: %w", err)
@@ -137,7 +142,8 @@ func (s *Store) CountFactsByUser(ctx context.Context, userID string) (int, error
 		return 0, fmt.Errorf("fact count requires an owner")
 	}
 	count, err := s.db.NewSelect().Model((*domain.Fact)(nil)).
-		Where(legacyChatPredicate).Where("user_id = ?", userID).Count(ctx)
+		Where(legacyChatPredicate).Where("user_id = ?", userID).
+		Where(storage.ConsistentMemorySourceSQL, userID, userID, userID).Count(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("counting facts by user: %w", err)
 	}
@@ -218,13 +224,14 @@ func (s *Store) SearchInsightsByUser(ctx context.Context, userID, query string, 
 }
 
 func (s *Store) CountInsightsByUser(ctx context.Context, userID string) (int, error) {
+	if userID == "" {
+		return 0, fmt.Errorf("account memory requires an owner")
+	}
 	q := s.db.NewSelect().
 		Model((*domain.Insight)(nil)).
 		Where(legacyChatPredicate).
 		Where("expires_at IS NULL OR expires_at > ?", time.Now())
-	if userID != "" {
-		q = q.Where("user_id = ?", userID)
-	}
+	q.Where("user_id = ?", userID)
 	count, err := q.Count(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("counting insights by user: %w", err)
@@ -235,11 +242,12 @@ func (s *Store) CountInsightsByUser(ctx context.Context, userID string) (int, er
 // --- Tech Facts (user-scoped) ---
 
 func (s *Store) GetTechFactsByUser(ctx context.Context, userID string) ([]domain.TechFact, error) {
+	if userID == "" {
+		return nil, fmt.Errorf("account memory requires an owner")
+	}
 	var facts []domain.TechFact
 	q := s.db.NewSelect().Model(&facts).Where(legacyChatPredicate)
-	if userID != "" {
-		q = q.Where("user_id = ?", userID)
-	}
+	q.Where("user_id = ?", userID)
 	err := q.Order("category ASC", "key ASC").Scan(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("getting tech facts by user: %w", err)
@@ -266,10 +274,11 @@ func (s *Store) GetTechFactsByCategoryAndUser(ctx context.Context, userID, categ
 }
 
 func (s *Store) CountTechFactsByUser(ctx context.Context, userID string) (int, error) {
-	q := s.db.NewSelect().Model((*domain.TechFact)(nil)).Where(legacyChatPredicate)
-	if userID != "" {
-		q = q.Where("user_id = ?", userID)
+	if userID == "" {
+		return 0, fmt.Errorf("account memory requires an owner")
 	}
+	q := s.db.NewSelect().Model((*domain.TechFact)(nil)).Where(legacyChatPredicate)
+	q.Where("user_id = ?", userID)
 	count, err := q.Count(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("counting tech facts by user: %w", err)
@@ -363,6 +372,7 @@ func (s *Store) SearchFactsHybridByUser(ctx context.Context, userID string, quer
 	err = s.db.NewSelect().
 		Model(&facts).
 		Where(legacyChatPredicate).
+		Where("user_id = ?", userID).
 		Where("id IN (?)", ids).
 		Scan(ctx)
 	if err != nil {
@@ -405,6 +415,7 @@ func (s *Store) SearchInsightsHybridByUser(ctx context.Context, userID string, q
 		Join("JOIN insights i ON i.id = iv.insight_id").
 		Where(legacyChatFilter("i.chat_id")).
 		Where("i.user_id = ?", userID).
+		Where("i.expires_at IS NULL OR i.expires_at > ?", time.Now()).
 		ColumnExpr("iv.insight_id, iv.embedding").
 		Scan(ctx, &rows)
 	if err != nil {
@@ -464,6 +475,8 @@ func (s *Store) SearchInsightsHybridByUser(ctx context.Context, userID string, q
 	err = s.db.NewSelect().
 		Model(&insights).
 		Where(legacyChatPredicate).
+		Where("user_id = ?", userID).
+		Where("expires_at IS NULL OR expires_at > ?", time.Now()).
 		Where("id IN (?)", ids).
 		Scan(ctx)
 	if err != nil {

@@ -247,6 +247,10 @@ type commandLocationStore struct {
 	err     error
 }
 
+func (s commandLocationStore) CanUsePersonalMemory(context.Context, string) (bool, error) {
+	return true, nil
+}
+
 func (s commandLocationStore) GetHistory(context.Context, string, int) ([]domain.ChatMessage, error) {
 	return s.history, s.err
 }

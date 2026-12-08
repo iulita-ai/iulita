@@ -19,12 +19,15 @@ import (
 
 func memoryCommandFixture(t *testing.T) (*Channel, *sqlite.Store, *[]string) {
 	t.Helper()
-	s, err := sqlite.New(":memory:")
-	if err != nil {
-		t.Fatal(err)
+	s, openErr := sqlite.New(":memory:")
+	if openErr != nil {
+		t.Fatal(openErr)
 	}
 	t.Cleanup(func() { _ = s.Close() })
-	if err = s.RunMigrations(context.Background()); err != nil {
+	if migrationErr := s.RunMigrations(context.Background()); migrationErr != nil {
+		t.Fatal(migrationErr)
+	}
+	if err := s.CreateUser(context.Background(), &domain.User{ID: "canonical-owner", Username: "owner", PasswordHash: "fixture"}); err != nil {
 		t.Fatal(err)
 	}
 	var texts []string
@@ -93,7 +96,7 @@ func TestStatusCountsAccountMemoryAcrossRootAndTopics(t *testing.T) {
 			t.Fatal("real command boundary missed status")
 		}
 		got := (*texts)[len(*texts)-1]
-		for _, want := range []string{"Account memory", "Facts: 2", "Active insights: 151", "Stored messages: 1", "Pending reminders: 1"} {
+		for _, want := range []string{"Account memory", "Facts: 2", "Active insights: 0", "Stored messages: 1", "Pending reminders: 1"} {
 			if !strings.Contains(got, want) {
 				t.Fatalf("missing %q: %s", want, got)
 			}
@@ -106,7 +109,7 @@ func TestStatusCountsAccountMemoryAcrossRootAndTopics(t *testing.T) {
 	m, msg := memoryCommandMessage(t, c, 77)
 	msg.Locale = "ru"
 	c.handleRegisteredCommand(ctx, m, msg)
-	if !strings.Contains((*texts)[2], "Активные инсайты: 151") {
+	if !strings.Contains((*texts)[2], "Активные инсайты: 0") {
 		t.Fatal((*texts)[2])
 	}
 }

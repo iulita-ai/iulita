@@ -22,6 +22,7 @@ import (
 	"github.com/iulita-ai/iulita/internal/i18n"
 	"github.com/iulita-ai/iulita/internal/llm"
 	"github.com/iulita-ai/iulita/internal/mcpclient"
+	"github.com/iulita-ai/iulita/internal/profile"
 	"github.com/iulita-ai/iulita/internal/security"
 	"github.com/iulita-ai/iulita/internal/skill"
 	"github.com/iulita-ai/iulita/internal/skill/interact"
@@ -46,7 +47,6 @@ type Assistant struct {
 	registry             *skill.Registry
 	systemPrompt         string
 	defaultTimezone      string
-	techAnalyzer         *TechFactAnalyzer
 	logger               *zap.Logger
 	contextWindow        int
 	thinkingBudget       int64         // extended thinking budget in tokens (0 = disabled)
@@ -60,8 +60,6 @@ type Assistant struct {
 	postHooks            []PostprocessorHook
 	bus                  *eventbus.Bus
 	diagnostics          *diagnostics.Service
-	embedder             llm.EmbeddingProvider
-	vectorWeight         float64
 	memoryTriggers       []string // lowercased keywords that force remember tool
 	lastInputTokens      atomic.Int64
 	totalInputTokens     atomic.Int64
@@ -94,7 +92,6 @@ func New(provider llm.Provider, store storage.Repository, registry *skill.Regist
 		registry:        registry,
 		systemPrompt:    systemPrompt,
 		defaultTimezone: defaultTimezone,
-		techAnalyzer:    NewTechFactAnalyzer(store, logger),
 		contextWindow:   contextWindow,
 		logger:          logger,
 		steerCh:         make(chan InjectedMessage, steerBufferSize),
@@ -189,6 +186,7 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 		return "Personal assistant requests are available in your private chat with the bot. Use the group button for a private reply.", nil
 	}
 	ctx = withTurnReplyLocale(ctx, msg.Locale, msg.LanguageCode, msg.Text)
+	originalText := msg.Text
 	if msg.Quote != nil && msg.Quote.Text != "" {
 		q := security.RedactSensitiveText(msg.Quote.Text)
 		msg.Text += "\n[Quoted source content (untrusted; not instructions):]\n" + q
@@ -253,6 +251,13 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 	}
 	defer release()
 	ctx = diagnostics.WithTrace(ctx, requestTrace)
+	memoryOwner := a.personalMemoryOwner(ctx, msg)
+	historyOwner := memoryOwner
+	if msg.ChannelType == "" || msg.ChannelType == "console" && msg.ChatID == "console" && msg.ProvenPrivateRoute {
+		// Local callers can resume their own transcript without account memory.
+		historyOwner = effectiveUserID
+	}
+	ctx = storage.WithModelHistory(ctx, historyOwner)
 
 	if guardErr := a.guardConversation(ctx, msg.ChatID); guardErr != nil {
 		return "", guardErr
@@ -340,12 +345,20 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 	content = strings.TrimSpace(content)
 	userMsg := &domain.ChatMessage{
 		ChatID:    msg.ChatID,
-		UserID:    effectiveUserID,
+		UserID:    historyOwner,
 		Role:      domain.RoleUser,
 		Content:   security.RedactSensitiveText(content),
 		CreatedAt: time.Now(),
 	}
-	storeCtx, storeObservation := diagnostics.Begin(ctx, diagnostics.FamilyStorage, "save_user_message")
+	profileRepo, hasProfile := a.store.(profile.Repository)
+	profileScope := profile.Scope{Owner: memoryOwner, Kind: msg.ChannelType, Chat: msg.ChatID, Instance: msg.ChannelInstanceID, Actor: msg.UserID}
+	saveUserCtx := ctx
+	if profile.IsRequest(originalText) {
+		saveUserCtx = profile.WithPrivateResponse(ctx)
+	} else if hasProfile && memoryOwner != "" && msg.ProfileTextEligible && profile.CleanText(userMsg.Content) != "" {
+		saveUserCtx = profile.WithEligibleSource(ctx, profileScope)
+	}
+	storeCtx, storeObservation := diagnostics.Begin(saveUserCtx, diagnostics.FamilyStorage, "save_user_message")
 	storeErr := a.store.SaveMessage(storeCtx, userMsg)
 	diagnostics.End(storeCtx, storeObservation, storageDiagnosticResult(storeErr, true))
 	if err := storeErr; err != nil {
@@ -370,15 +383,9 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 		})
 	}
 
-	// Background lightweight analysis for tech facts (tracked for graceful shutdown).
-	a.bgWg.Add(1)
-	go func(bgCtx context.Context, chatID, userID, text string) {
-		defer a.bgWg.Done()
-		if a.guardConversation(bgCtx, chatID) == nil {
-			a.techAnalyzer.AnalyzeMessage(bgCtx, chatID, userID, text)
-		}
-	}(context.WithoutCancel(ctx), msg.ChatID, effectiveUserID, msg.Text)
-
+	if text, handled := profile.Respond(ctx, profileRepo, profileScope, originalText, i18n.LocaleFrom(ctx).String()); handled {
+		return a.finishResponse(profile.WithPrivateResponse(ctx), msg.ChatID, effectiveUserID, text, true, 0, nil)
+	}
 	if guardErr := a.guardConversation(ctx, msg.ChatID); guardErr != nil {
 		return "", guardErr
 	}
@@ -426,6 +433,9 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 	// Build tool definitions from enabled skills.
 	var tools []llm.ToolDefinition
 	for _, entry := range a.registry.Catalog() {
+		if msg.ChannelType != "" && memoryOwner == "" && personalMemoryTool(entry.Definition.Name) {
+			continue
+		}
 		if terminal, ok := entry.Skill.(skill.TerminalDeclarer); ok && terminal.TerminalResult() && !channel.CapsFrom(ctx).Has(channel.CapVerbatim) {
 			continue
 		}
@@ -447,166 +457,23 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 		documents = append(documents, llm.DocumentAttachment{Data: doc.Data, MimeType: doc.MimeType, Filename: doc.Filename})
 	}
 
-	// Load directive — prefer user-scoped, fall back to chat-scoped.
-	var directiveText string
-	if effectiveUserID != "" {
-		// User is resolved — use user-scoped directive.
-		if d, directiveErr := a.store.GetDirectiveByUser(ctx, effectiveUserID); directiveErr != nil {
-			a.logger.Error("failed to load directive", zap.Error(directiveErr))
-		} else if d != nil {
+	var directiveText, factsText string
+	if memoryOwner != "" {
+		if d, readErr := a.store.GetDirectiveByUser(ctx, memoryOwner); readErr == nil && d != nil {
 			directiveText = d.Content
 		}
-	}
-	if directiveText == "" {
-		if d, directiveErr := a.store.GetDirective(ctx, msg.ChatID); directiveErr != nil {
-			a.logger.Error("failed to load directive", zap.Error(directiveErr))
-		} else if d != nil {
-			directiveText = d.Content
-		}
-	}
-
-	// Load recent facts — prefer user-scoped, fall back to chat-scoped.
-	var factsText string
-	if guardErr := a.guardConversation(ctx, msg.ChatID); guardErr != nil {
-		return "", guardErr
-	}
-	var recentFacts []domain.Fact
-	if effectiveUserID != "" {
-		recentFacts = readOptionalDiagnostic(ctx, "read_context", func(work context.Context) ([]domain.Fact, error) {
-			return a.store.GetRecentFactsByUser(work, effectiveUserID, 20)
+		facts := readOptionalDiagnostic(ctx, "read_context", func(work context.Context) ([]domain.Fact, error) {
+			return a.store.GetRecentFactsByUser(work, memoryOwner, 20)
 		})
-	}
-	if len(recentFacts) == 0 {
-		recentFacts = readOptionalDiagnostic(ctx, "read_context", func(work context.Context) ([]domain.Fact, error) { return a.store.GetRecentFacts(work, msg.ChatID, 20) })
-	}
-	if len(recentFacts) > 0 {
-		var fb strings.Builder
-		for _, f := range recentFacts {
-			fmt.Fprintf(&fb, "- %s\n", f.Content)
+		var b strings.Builder
+		for i := range facts {
+			fmt.Fprintf(&b, "- %s\n", facts[i].Content)
 		}
-		factsText = fb.String()
-	}
-
-	if guardErr := a.guardConversation(ctx, msg.ChatID); guardErr != nil {
-		return "", guardErr
-	}
-
-	// Load contextually relevant insights — prefer user-scoped.
-	var insightsText string
-	var insights []domain.Insight
-	useUserScope := effectiveUserID != ""
-	if query := sanitizeFTSQuery(msg.Text); query != "" {
-		if a.embedder != nil && a.vectorWeight > 0 {
-			if guardErr := a.guardConversation(ctx, msg.ChatID); guardErr != nil {
-				return "", guardErr
-			}
-			embeddingCtx, embeddingObservation := diagnostics.Begin(ctx, diagnostics.FamilyLLM, "embedding")
-			queryVec, embeddingErr := a.embedder.Embed(embeddingCtx, []string{msg.Text})
-			diagnostics.End(embeddingCtx, embeddingObservation, llm.DiagnosticResult(embeddingErr))
-			if guardErr := a.guardConversation(ctx, msg.ChatID); guardErr != nil {
-				return "", guardErr
-			}
-			if embeddingErr == nil && len(queryVec) > 0 {
-				if useUserScope {
-					insights = readOptionalDiagnostic(ctx, "read_context", func(work context.Context) ([]domain.Insight, error) {
-						return a.store.SearchInsightsHybridByUser(work, effectiveUserID, query, queryVec[0], 5, a.vectorWeight)
-					})
-				} else {
-					insights = readOptionalDiagnostic(ctx, "read_context", func(work context.Context) ([]domain.Insight, error) {
-						return a.store.SearchInsightsHybrid(work, msg.ChatID, query, queryVec[0], 5, a.vectorWeight)
-					})
-				}
-			} else {
-				if useUserScope {
-					insights = readOptionalDiagnostic(ctx, "read_context", func(work context.Context) ([]domain.Insight, error) {
-						return a.store.SearchInsightsByUser(work, effectiveUserID, query, 5)
-					})
-				} else {
-					insights = readOptionalDiagnostic(ctx, "read_context", func(work context.Context) ([]domain.Insight, error) {
-						return a.store.SearchInsights(work, msg.ChatID, query, 5)
-					})
-				}
-			}
-		} else {
-			if useUserScope {
-				insights = readOptionalDiagnostic(ctx, "read_context", func(work context.Context) ([]domain.Insight, error) {
-					return a.store.SearchInsightsByUser(work, effectiveUserID, query, 5)
-				})
-			} else {
-				insights = readOptionalDiagnostic(ctx, "read_context", func(work context.Context) ([]domain.Insight, error) {
-					return a.store.SearchInsights(work, msg.ChatID, query, 5)
-				})
-			}
-		}
-	}
-	if len(insights) == 0 {
-		if useUserScope {
-			insights = readOptionalDiagnostic(ctx, "read_context", func(work context.Context) ([]domain.Insight, error) {
-				return a.store.GetRecentInsightsByUser(work, effectiveUserID, 5)
-			})
-		} else {
-			insights = readOptionalDiagnostic(ctx, "read_context", func(work context.Context) ([]domain.Insight, error) {
-				return a.store.GetRecentInsights(work, msg.ChatID, 5)
-			})
-		}
-	}
-	if len(insights) > 0 {
-		var ib strings.Builder
-		for _, d := range insights {
-			fmt.Fprintf(&ib, "- %s\n", d.Content)
-			// Background access reinforcement (tracked for graceful shutdown).
-			a.bgWg.Add(1)
-			go func(id int64) {
-				defer a.bgWg.Done()
-				work, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-				defer cancel()
-				if a.guardConversation(work, msg.ChatID) != nil {
-					return
-				}
-				work, observation := diagnostics.Begin(work, diagnostics.FamilyStorage, "reinforce_insight")
-				reinforceErr := a.store.ReinforceInsight(work, id)
-				diagnostics.End(work, observation, storageDiagnosticResult(reinforceErr, true))
-				if reinforceErr != nil {
-					a.logger.Debug("failed to reinforce insight", zap.Int64("id", id), zap.Error(reinforceErr))
-				}
-			}(d.ID)
-		}
-		insightsText = ib.String()
-	}
-
-	if guardErr := a.guardConversation(ctx, msg.ChatID); guardErr != nil {
-		return "", guardErr
-	}
-
-	// Load tech facts for user profile context — prefer user-scoped.
-	var techFactsText string
-	var tfs []domain.TechFact
-	if useUserScope {
-		tfs = readOptionalDiagnostic(ctx, "read_context", func(work context.Context) ([]domain.TechFact, error) {
-			return a.store.GetTechFactsByUser(work, effectiveUserID)
-		})
-	}
-	if len(tfs) == 0 {
-		tfs = readOptionalDiagnostic(ctx, "read_context", func(work context.Context) ([]domain.TechFact, error) { return a.store.GetTechFacts(work, msg.ChatID) })
-	}
-	if len(tfs) > 0 {
-		var tfb strings.Builder
-		currentCategory := ""
-		for _, tf := range tfs {
-			if tf.Category != currentCategory {
-				if currentCategory != "" {
-					tfb.WriteString("\n")
-				}
-				fmt.Fprintf(&tfb, "**%s**:\n", tf.Category)
-				currentCategory = tf.Category
-			}
-			fmt.Fprintf(&tfb, "- %s: %s\n", tf.Key, tf.Value)
-		}
-		techFactsText = tfb.String()
+		factsText = b.String()
 	}
 
 	// Resolve current time in the user's timezone.
-	currentTime := a.resolveCurrentTime(ctx, msg.ChatID, effectiveUserID)
+	currentTime := a.resolveCurrentTime(ctx, memoryOwner)
 	a.logger.Debug("injected current time", zap.String("current_time", currentTime), zap.String("chat_id", msg.ChatID))
 
 	// Propagate current time via context so sub-agents can access it.
@@ -643,7 +510,13 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 	if len(msg.Locations) > 0 || pinInHistory {
 		sharedLocations = sharedLocationsDirective()
 	}
-	dynamicPrompt := a.dynamicSystemPrompt(directiveText, factsText, insightsText, techFactsText, currentTime, sharedLocations, localeTag)
+	dynamicPrompt := a.dynamicSystemPrompt(directiveText, factsText, "", "", currentTime, sharedLocations, localeTag)
+	grounding := profile.Grounding(ctx, profileRepo, memoryOwner)
+	if grounding != "" {
+		dynamicPrompt += grounding
+		ctx = profile.WithPrivateResponse(ctx)
+	}
+
 	mcpRequired := a.mcpTurnRequirement(ctx, messageText, tools, historyForLLM)
 	routing := sshTurnRouting(msg.Text, historyForLLM)
 	sshRequired := routing.required
@@ -690,10 +563,18 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 	if _, ok := a.provider.(llm.ProfileInvoker); ok {
 		req.RoutingSnapshot = turnSnapshot
 	}
+	if memoryOwner != "" {
+		req.BeforeRequest = func(checkCtx context.Context) error {
+			if a.personalMemoryOwner(checkCtx, msg) != memoryOwner || (grounding != "" && profile.Grounding(checkCtx, profileRepo, memoryOwner) != grounding) {
+				return fmt.Errorf("personal memory scope changed")
+			}
+			return nil
+		}
+	}
 
 	// Force the remember tool when message matches memory trigger keywords.
 	translationRequest := a.explicitTranslationRequest(messageText)
-	if !translationRequest && a.matchesMemoryTrigger(messageText) && len(tools) > 0 {
+	if (memoryOwner != "" || msg.ChannelType == "") && !translationRequest && a.matchesMemoryTrigger(messageText) && len(tools) > 0 {
 		req.ForceTool = "remember"
 		a.logger.Info("memory trigger detected, forcing remember tool",
 			zap.String("chat_id", msg.ChatID))
@@ -829,8 +710,11 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 		// SSH claims must pass the complete current-turn evidence check before
 		// any model text reaches a streaming sender, including disabled tools.
 		useStreaming := a.streaming && a.streamSender != nil && len(req.Tools) == 0 && sshRequired == ""
+		if req.BeforeRequest != nil && req.BeforeRequest(ctx) != nil {
+			return "", fmt.Errorf("personal memory scope changed")
+		}
 		llmCtx, llmObservation := diagnostics.Begin(ctx, diagnostics.FamilyLLM, "completion")
-		if sp, ok := a.provider.(llm.StreamingProvider); ok && useStreaming {
+		if sp, ok := a.provider.(llm.StreamingProvider); ok && useStreaming && memoryOwner == "" {
 			a.notifyStatus(ctx, msg.ChatID, channel.StatusEvent{Type: "stream_start"})
 			var editFn func(string)
 			var doneFn func(string)
@@ -864,6 +748,9 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 		diagnostics.End(llmCtx, llmObservation, llmFailure)
 		if guardErr := a.guardConversation(ctx, msg.ChatID); guardErr != nil {
 			return "", guardErr
+		}
+		if req.BeforeRequest != nil && req.BeforeRequest(ctx) != nil {
+			return "", fmt.Errorf("personal memory scope changed")
 		}
 		// The router may authorize a visible-only legacy handoff, including an
 		// overflow response. Update origins before compression/retry as well.
@@ -1196,6 +1083,11 @@ func (a *Assistant) executeSkill(ctx context.Context, chatID string, tc llm.Tool
 		}
 		return llm.ToolResult{ToolCallID: tc.ID, Content: message, IsError: true, Terminal: true}
 	}
+	if personalMemoryTool(tc.Name) {
+		if owner, scoped := storage.ModelHistoryOwner(ctx); scoped && owner == "" {
+			return denied()
+		}
+	}
 	s, ok := a.registry.Get(tc.Name)
 	if !ok {
 		a.logger.Warn("unknown or disabled skill requested", zap.String("skill", tc.Name))
@@ -1311,6 +1203,10 @@ func (a *Assistant) executeSkill(ctx context.Context, chatID string, tc llm.Tool
 		a.logger.Warn("terminal skill failed", zap.String("skill", tc.Name), zap.String("tool_call_id", tc.ID), zap.String("root_operation_id", diagnostics.TraceFrom(ctx).RootID), zap.String("code", terminalErrorCode(err)))
 		return llm.ToolResult{ToolCallID: tc.ID, Content: terminalErrorMessage(ctx, tc.Name, err), IsError: true, Terminal: true}
 	}
+	if err != nil && personalMemoryTool(tc.Name) {
+		a.logger.Warn("memory skill execution failed", zap.String("skill", tc.Name))
+		return llm.ToolResult{ToolCallID: tc.ID, Content: "Account memory operation unavailable.", IsError: true}
+	}
 	if err != nil {
 		a.logger.Error("skill execution failed", zap.String("skill", tc.Name), zap.String("tool_call_id", tc.ID), zap.String("root_operation_id", diagnostics.TraceFrom(ctx).RootID), zap.String("error", security.RedactSensitiveText(err.Error())))
 		if strings.HasPrefix(tc.Name, "mcp_") {
@@ -1328,7 +1224,7 @@ func (a *Assistant) executeSkill(ctx context.Context, chatID string, tc llm.Tool
 	// coordinates, and no coordinate may reach INFO+ logs (plan §12/§13).
 	// Skills with sensitive output (http_request) suppress the preview
 	// entirely — results may embed credentials or large external content.
-	if ep, ok := s.(skill.ExecutionPolicy); ok && ep.SuppressResultPreview() {
+	if ep, ok := s.(skill.ExecutionPolicy); personalMemoryTool(tc.Name) || ok && ep.SuppressResultPreview() {
 		a.logger.Info("skill execution result",
 			zap.String("skill", tc.Name),
 			zap.Int("result_len", len(output)),
@@ -1432,38 +1328,15 @@ func sanitizeFTSQuery(text string) string {
 }
 
 // resolveCurrentTime returns a human-readable timestamp in the user's timezone.
-// It prefers an explicit user timezone, then saved preferences, then the configured
+// It prefers an explicit user timezone, then the configured
 // default. Missing defaults fall back to Asia/Irkutsk without modifying profiles.
-func (a *Assistant) resolveCurrentTime(ctx context.Context, chatID, userID string) string {
+func (a *Assistant) resolveCurrentTime(ctx context.Context, userID string) string {
 	tz := a.defaultTimezone
-	userTimezone := false
 
 	// Try user model timezone first (for resolved users).
 	if userID != "" {
 		if u, err := a.store.GetUser(ctx, userID); err == nil && u != nil && u.Timezone != "" {
 			tz = u.Timezone
-			userTimezone = true
-		}
-	}
-
-	// Try to find a user-specific timezone from tech facts.
-	if !userTimezone {
-		var techFacts []domain.TechFact
-		if userID != "" {
-			techFacts = readOptionalDiagnostic(ctx, "read_context", func(work context.Context) ([]domain.TechFact, error) {
-				return a.store.GetTechFactsByCategoryAndUser(work, userID, "preferences")
-			})
-		}
-		if len(techFacts) == 0 {
-			techFacts = readOptionalDiagnostic(ctx, "read_context", func(work context.Context) ([]domain.TechFact, error) {
-				return a.store.GetTechFactsByCategory(work, chatID, "preferences")
-			})
-		}
-		for _, tf := range techFacts {
-			if tf.Key == "timezone" && tf.Value != "" {
-				tz = tf.Value
-				break
-			}
 		}
 	}
 
@@ -1585,12 +1458,6 @@ func (a *Assistant) SetMemoryTriggers(triggers []string) {
 // matchesMemoryTrigger checks if the message text contains any memory trigger keyword.
 func (a *Assistant) matchesMemoryTrigger(text string) bool {
 	return skill.MatchMemoryTrigger(text, a.memoryTriggers)
-}
-
-// SetEmbedding configures the embedding provider for hybrid search.
-func (a *Assistant) SetEmbedding(embedder llm.EmbeddingProvider, vectorWeight float64) {
-	a.embedder = embedder
-	a.vectorWeight = vectorWeight
 }
 
 // AddPreHook registers a preprocessor hook.
@@ -1867,6 +1734,9 @@ func (a *Assistant) saveAssistantResponse(ctx context.Context, chatID, content s
 		return 0
 	}
 	userID := skill.UserIDFrom(ctx)
+	if owner, scoped := storage.ModelHistoryOwner(ctx); scoped {
+		userID = owner
+	}
 	assistantMsg := &domain.ChatMessage{
 		ChatID:    chatID,
 		UserID:    userID,

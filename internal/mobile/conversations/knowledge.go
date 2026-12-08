@@ -10,6 +10,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/iulita-ai/iulita/internal/domain"
+	"github.com/iulita-ai/iulita/internal/profile"
+	"github.com/iulita-ai/iulita/internal/storage"
 )
 
 var savedKnowledgePredicate = fmt.Sprintf("lower(substr(chat_id,1,%d)) <> '%s'", len(domain.MobileChatPrefix), domain.MobileChatPrefix)
@@ -42,6 +44,14 @@ func (r *Repository) AccountKnowledge(ctx context.Context, f Fence, operation, n
 	defer tx.Rollback() //nolint:errcheck // Preserve operation result.
 	if fenceErr := r.fence(ctx, tx, f); fenceErr != nil {
 		return "", fenceErr
+	}
+	var personalOwner bool
+	if scopeErr := tx.QueryRowContext(ctx, storage.PersonalMemoryOwnerSQL,
+		f.OwnerID, f.OwnerID).Scan(&personalOwner); scopeErr != nil {
+		return "", scopeErr
+	}
+	if !personalOwner {
+		return "", ErrInvalid
 	}
 	var mode string
 	if checkErr := tx.QueryRowContext(ctx, `SELECT memory_mode FROM mobile_turns WHERE owner_id=? AND id=?`, f.OwnerID, f.TurnID).Scan(&mode); checkErr != nil {
@@ -79,7 +89,7 @@ func (r *Repository) AccountKnowledge(ctx context.Context, f Fence, operation, n
 			}{"saved"}
 		case "get":
 			var content string
-			err = tx.QueryRowContext(ctx, `SELECT substr(content,1,16000) FROM (SELECT user_id,content,updated_at,1 priority FROM account_directives UNION ALL SELECT user_id,content,updated_at,0 priority FROM directives WHERE `+savedKnowledgePredicate+`) WHERE user_id=? ORDER BY priority DESC,updated_at DESC LIMIT 1`, f.OwnerID).Scan(&content)
+			err = tx.QueryRowContext(ctx, `SELECT substr(content,1,16000) FROM (SELECT user_id,content,updated_at,1 priority FROM account_directives UNION ALL SELECT user_id,content,updated_at,0 priority FROM directives WHERE `+savedKnowledgePredicate+` AND `+storage.ConsistentMemorySourceSQL+`) WHERE user_id=? ORDER BY priority DESC,updated_at DESC LIMIT 1`, f.OwnerID, f.OwnerID, f.OwnerID, f.OwnerID).Scan(&content)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return "", err
 			}
@@ -124,7 +134,7 @@ func (r *Repository) AccountKnowledge(ctx context.Context, f Fence, operation, n
 		if limit > 20 {
 			limit = 20
 		}
-		rows, e := tx.QueryContext(ctx, `SELECT id,substr(content,1,2048) FROM facts WHERE user_id=? AND `+savedKnowledgePredicate+` AND id IN (SELECT rowid FROM facts_fts WHERE facts_fts MATCH ?) ORDER BY last_accessed_at DESC,id DESC LIMIT ?`, f.OwnerID, match, limit)
+		rows, e := tx.QueryContext(ctx, `SELECT id,substr(content,1,2048) FROM facts WHERE user_id=? AND `+savedKnowledgePredicate+` AND `+storage.ConsistentMemorySourceSQL+` AND id IN (SELECT rowid FROM facts_fts WHERE facts_fts MATCH ?) ORDER BY last_accessed_at DESC,id DESC LIMIT ?`, f.OwnerID, f.OwnerID, f.OwnerID, f.OwnerID, match, limit)
 		if e != nil {
 			return "", e
 		}
@@ -197,7 +207,15 @@ func (r *Repository) SearchCurrentHistory(ctx context.Context, f Fence, query st
 	if fenceErr := r.fence(ctx, tx, f); fenceErr != nil {
 		return "", fenceErr
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT role,substr(text,1,240) FROM mobile_messages WHERE owner_id=? AND conversation_id=? AND generation=? AND turn_seq<(SELECT turn_seq FROM mobile_turns WHERE owner_id=? AND id=?) AND instr(lower(text),lower(?))>0 ORDER BY message_seq DESC LIMIT ?`, f.OwnerID, f.ConversationID, f.Generation, f.OwnerID, f.TurnID, query, limit)
+	rows, err := tx.QueryContext(ctx, `SELECT m.role,substr(m.text,1,240)
+		FROM mobile_messages m
+		JOIN mobile_turns source ON source.id=m.turn_id AND source.owner_id=m.owner_id AND source.conversation_id=m.conversation_id AND source.generation=m.generation
+		JOIN mobile_turns current ON current.id=? AND current.owner_id=m.owner_id AND current.conversation_id=m.conversation_id AND current.generation=m.generation
+		WHERE m.owner_id=? AND m.conversation_id=? AND m.generation=? AND m.turn_seq<current.turn_seq
+		AND source.state='completed' AND json_extract(source.policy_snapshot,'$.MemoryBoundary')=1
+        AND COALESCE(json_extract(source.policy_snapshot,'$.PrivateProfileReply'),0)=0
+		AND (current.memory_mode='account' OR source.memory_mode='isolated')
+		AND instr(lower(m.text),lower(?))>0 ORDER BY m.message_seq DESC LIMIT ?`, f.TurnID, f.OwnerID, f.ConversationID, f.Generation, query, limit)
 	if err != nil {
 		return "", err
 	}
@@ -211,6 +229,12 @@ func (r *Repository) SearchCurrentHistory(ctx context.Context, f Fence, query st
 		var h hit
 		if err = rows.Scan(&h.Role, &h.Text); err != nil {
 			break
+		}
+		if h.Role == "user" {
+			kind := profile.Extract(h.Text).Kind
+			if kind == "fact" || kind == "retraction" {
+				continue
+			}
 		}
 		hits = append(hits, h)
 	}

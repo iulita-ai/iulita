@@ -105,7 +105,7 @@ Messages:
 	var entries []techFactEntry
 	if err := json.Unmarshal([]byte(content), &entries); err != nil {
 		h.logger.Warn("tech facts: failed to parse LLM response",
-			zap.Error(err), zap.String("response", resp.Content))
+			zap.String("reason", "invalid_metadata_json"))
 		return `{"upserted":0,"reason":"parse error"}`, nil
 	}
 

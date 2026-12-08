@@ -9,7 +9,9 @@ import (
 	"github.com/iulita-ai/iulita/internal/diagnostics"
 
 	"github.com/iulita-ai/iulita/internal/domain"
+	"github.com/iulita-ai/iulita/internal/i18n"
 	"github.com/iulita-ai/iulita/internal/llm"
+	"github.com/iulita-ai/iulita/internal/profile"
 	"github.com/iulita-ai/iulita/internal/skill"
 	"github.com/iulita-ai/iulita/internal/storage"
 )
@@ -19,11 +21,17 @@ func (s *ListInsightsSkill) SynthesisRouteHint() string { return llm.RouteHintCh
 
 // ListInsightsSkill returns recent insights for the current chat.
 type ListInsightsSkill struct {
-	store storage.Repository
+	store    storage.Repository
+	personal profile.Repository
 }
 
 func NewList(store storage.Repository) *ListInsightsSkill {
 	return &ListInsightsSkill{store: store}
+}
+
+// NewPersonalList reads only evidence-backed observations for the active owner.
+func NewPersonalList(repo profile.Repository) *ListInsightsSkill {
+	return &ListInsightsSkill{personal: repo}
 }
 
 func (s *ListInsightsSkill) Name() string { return "list_insights" }
@@ -67,6 +75,19 @@ func (s *ListInsightsSkill) Execute(ctx context.Context, raw json.RawMessage) (n
 	limit := in.Limit
 	if limit <= 0 {
 		limit = 10
+	}
+
+	if s.personal != nil {
+		if owner, scoped := storage.ModelHistoryOwner(ctx); !scoped || owner == "" || owner != userID {
+			skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "access_unavailable")
+			return "", profile.ErrUnavailable
+		}
+		text, handled := profile.Respond(ctx, s.personal, profile.Scope{Owner: userID},
+			fmt.Sprintf("/insights %d", min(limit, 30)), i18n.LocaleFrom(ctx).String())
+		if !handled {
+			return "", profile.ErrUnavailable
+		}
+		return text, nil
 	}
 
 	// Prefer user-scoped insights: generated insights are stored with

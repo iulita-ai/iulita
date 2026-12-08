@@ -12,6 +12,12 @@ import (
 	"github.com/google/uuid"
 )
 
+func acceptWithSafeMemoryPolicy(r *Repository, owner, chat string, in Input) (Turn, bool, error) {
+	return r.Admit(ctx, owner, chat, in, func(Turn) ([]byte, error) {
+		return []byte(`{"MemoryBoundary":true}`), nil
+	})
+}
+
 func TestFencesContextAndUnknownEffect(t *testing.T) {
 	r, _, owner, _, _ := fixture(t)
 	c := create(t, r, owner)
@@ -22,9 +28,9 @@ func TestFencesContextAndUnknownEffect(t *testing.T) {
 	if _, err = r.AcquireRuntime(ctx); !errors.Is(err, ErrBusy) {
 		t.Fatal("second live runtime admitted", err)
 	}
-	a, _, _ := r.Accept(ctx, owner, c.ID, input("A"))
-	b, _, _ := r.Accept(ctx, owner, c.ID, input("B"))
-	_, _, _ = r.Accept(ctx, owner, c.ID, input("C"))
+	a, _, _ := acceptWithSafeMemoryPolicy(r, owner, c.ID, input("A"))
+	b, _, _ := acceptWithSafeMemoryPolicy(r, owner, c.ID, input("B"))
+	_, _, _ = acceptWithSafeMemoryPolicy(r, owner, c.ID, input("C"))
 	turn, f, err := r.Claim(ctx, rt, owner)
 	if err != nil || turn.ID != a.ID {
 		t.Fatal("claim", err)

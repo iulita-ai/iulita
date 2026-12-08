@@ -8,7 +8,6 @@ import (
 
 	"github.com/iulita-ai/iulita/internal/diagnostics"
 
-	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/llm"
 	"github.com/iulita-ai/iulita/internal/skill"
 	"github.com/iulita-ai/iulita/internal/storage"
@@ -68,11 +67,10 @@ func (s *RecallSkill) Execute(ctx context.Context, raw json.RawMessage) (nativeT
 		return "", fmt.Errorf("invalid input: %w", err)
 	}
 
-	chatID := skill.ChatIDFrom(ctx)
-	if chatID == "" {
-		return "", fmt.Errorf("chat ID not available in context")
-	}
 	userID := skill.UserIDFrom(ctx)
+	if owner, scoped := storage.ModelHistoryOwner(ctx); userID == "" || scoped && owner != userID {
+		return "", fmt.Errorf("account memory requires an owner")
+	}
 
 	if in.Query == "" {
 		skill.NativeBlocked(ctx, diagnostics.CategoryValidation, "invalid_input")
@@ -84,15 +82,7 @@ func (s *RecallSkill) Execute(ctx context.Context, raw json.RawMessage) (nativeT
 		limit = 10
 	}
 
-	// Prefer user-scoped search when user is resolved, fall back to chat-scoped.
-	var facts []domain.Fact
-	var err error
-	if userID != "" {
-		facts, err = s.store.SearchFactsByUser(ctx, userID, in.Query, limit)
-	}
-	if len(facts) == 0 {
-		facts, err = s.store.SearchFacts(ctx, chatID, in.Query, limit)
-	}
+	facts, err := s.store.SearchFactsByUser(ctx, userID, in.Query, min(limit, 20))
 	if err != nil {
 		return "", fmt.Errorf("searching facts: %w", err)
 	}

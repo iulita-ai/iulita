@@ -6,7 +6,14 @@ import (
 	"strings"
 
 	"github.com/iulita-ai/iulita/internal/domain"
+	"github.com/iulita-ai/iulita/internal/storage"
 )
+
+const excludeProfileReplies = `id NOT IN (SELECT message_id FROM profile_only_replies)
+ AND id NOT IN (SELECT CAST(i.message_id AS INTEGER) FROM profile_inputs i JOIN profile_decisions d USING(owner_id,key)
+ WHERE i.generation=0 AND i.entry_kind IN ('fact','retraction') AND i.at_ms<=d.at_ms)`
+
+const afterMemoryBoundary = "id > (SELECT history_high_water FROM personal_memory_boundary WHERE id=1 AND version=1)"
 
 // sanitizeFTS5Query turns arbitrary user input into a safe FTS5 MATCH expression.
 // Each whitespace-separated token becomes a quoted prefix term ("tok"*) joined by
@@ -52,14 +59,15 @@ func (s *Store) searchMessages(ctx context.Context, scopeClause, scopeVal, query
 		limit = 200 // defensive cap for any direct caller
 	}
 	var msgs []domain.ChatMessage
-	err := s.db.NewSelect().
-		Model(&msgs).
-		Where(legacyChatPredicate).
-		Where(scopeClause, scopeVal).
-		Where("id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)", match).
-		OrderExpr("id DESC").
-		Limit(limit).
-		Scan(ctx)
+	q := s.db.NewSelect().Model(&msgs).Where(legacyChatPredicate).Where(scopeClause, scopeVal)
+	if owner, scoped := storage.ModelHistoryOwner(ctx); scoped {
+		if owner == "" {
+			return nil, nil
+		}
+		q.Where("user_id = ?", owner).Where(storage.ConsistentMemorySourceSQL, owner, owner, owner).Where(afterMemoryBoundary).Where(excludeProfileReplies)
+	}
+	err := q.Where("id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)", match).
+		OrderExpr("id DESC").Limit(limit).Scan(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("searching messages: %w", err)
 	}

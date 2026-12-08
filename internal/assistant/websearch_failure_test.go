@@ -96,11 +96,13 @@ func TestWebSearchFailurePreservesSiblingEvidence(t *testing.T) {
 		}
 		return llm.Response{Content: "Независимая часть выполнена."}, nil
 	}}
-	a := New(provider, newSynthTestStore(t), registry, "test", "", 200000, zap.NewNop())
+	store := newSynthTestStore(t)
+	a := New(provider, store, registry, "test", "", 200000, zap.NewNop())
 	a.SetDiagnostics(explanationService(t))
 	a.SetMemoryTriggers([]string{"запомни"})
-	msg := newTestMsg("mixed", "Найди свежие новости и запомни мой часовой пояс")
-	msg.ChannelType, msg.Locale, msg.ProvenPrivateRoute = "telegram", "en", true
+	msg := topicMsg("tgconv:mixed", "Найди свежие новости и запомни мой часовой пояс")
+	msg.Locale = "en"
+	bindPrivateTopic(t, store, msg)
 	text, err := a.HandleMessage(context.Background(), msg)
 	if err != nil || !strings.Contains(text, "Независимая часть выполнена.") || !strings.Contains(text, "Веб-поиск не удался.") || modelCalls != 2 || sibling.calls != 1 || search.calls != 1 {
 		t.Fatalf("reply=%q error=%v model=%d sibling=%d search=%d", text, err, modelCalls, sibling.calls, search.calls)
@@ -180,11 +182,15 @@ func TestWebSearchFailureChoosesPhotoReplyLanguage(t *testing.T) {
 		{"no-history", "en", "", "Web search failed.", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			msg := newTestMsg("photo-"+tc.name, tc.caption)
+			msg := topicMsg("tgconv:photo-"+tc.name, tc.caption)
 			msg.Images = []channel.ImageAttachment{{MediaType: "image/jpeg", Data: []byte("fixture")}}
-			msg.ChannelType, msg.Locale, msg.LanguageCode, msg.ProvenPrivateRoute = "telegram", "en", tc.platformLanguage, true
+			msg.Locale, msg.LanguageCode = "en", tc.platformLanguage
+			bindPrivateTopic(t, store, msg)
 			for _, row := range tc.history {
 				row.ChatID = msg.ChatID
+				if row.UserID == "test-user" {
+					row.UserID = msg.ResolvedUserID
+				}
 				if err := store.SaveMessage(context.Background(), &row); err != nil {
 					t.Fatal(err)
 				}

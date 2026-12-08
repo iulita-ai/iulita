@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 
 	"github.com/iulita-ai/iulita/internal/domain"
+	"github.com/iulita-ai/iulita/internal/profile"
+	"github.com/iulita-ai/iulita/internal/storage"
 	"github.com/uptrace/bun"
 	"github.com/uptrace/bun/dialect/sqlitedialect"
 	"github.com/uptrace/bun/driver/sqliteshim"
@@ -25,6 +27,9 @@ type EmbedFunc func(ctx context.Context, texts []string) ([][]float32, error)
 // Store implements storage.Repository using SQLite via bun.
 type Store struct {
 	filePath             string
+	profileReaders       sync.Map
+	profileBatches       sync.Map
+	profileDecisionMu    sync.Mutex
 	webHistoryLocks      webHistoryLocks
 	webHistoryReader     atomic.Pointer[WorkspaceHistoryReader]
 	diagnosticHeadroomMu sync.RWMutex
@@ -552,6 +557,9 @@ func (s *Store) RunMigrations(ctx context.Context) error {
 	if err := s.migrateWorkspaceHistory(ctx); err != nil {
 		return err
 	}
+	if err := s.migratePersonalMemory(ctx); err != nil {
+		return err
+	}
 	return s.migrateDiagnostics(ctx)
 }
 
@@ -564,6 +572,15 @@ func (s *Store) SaveMessage(ctx context.Context, msg *domain.ChatMessage) error 
 		if err != nil {
 			return fmt.Errorf("inserting message: %w", err)
 		}
+		if profile.PrivateResponse(ctx) {
+			_, err := db.ExecContext(ctx, `INSERT INTO profile_only_replies(message_id) VALUES(?)`, msg.ID)
+			return err
+		}
+		if scope, ok := profile.EligibleSource(ctx); ok && msg.ID > 0 && msg.Role == domain.RoleUser && msg.ChatID == scope.Chat && msg.UserID == scope.Owner {
+			ref := profile.Source{Owner: scope.Owner, Kind: scope.Kind, Chat: scope.Chat, Instance: scope.Instance, Actor: scope.Actor,
+				ID: fmt.Sprint(msg.ID), Sequence: uint64(msg.ID), At: msg.CreatedAt}
+			return recordProfileInput(ctx, db, ref, msg.Content)
+		}
 		return nil
 	})
 }
@@ -572,19 +589,26 @@ func (s *Store) GetHistory(ctx context.Context, chatID string, limit int) ([]dom
 	if err := domain.CheckLegacyChatID(chatID); err != nil {
 		return nil, err
 	}
+	owner, modelHistory := storage.ModelHistoryOwner(ctx)
+	if modelHistory && owner == "" {
+		return nil, nil
+	}
 	if rows, handled, err := s.readWorkspaceHistory(ctx, chatID, 0, limit); handled {
+		if modelHistory {
+			// Workspace turns have their own authority and history boundary.
+			return nil, err
+		}
 		return rows, err
 	}
 	var msgs []domain.ChatMessage
 
 	// Get the last N messages ordered by creation time ascending.
 	// We use a subquery approach: select last N desc, then re-order asc.
-	err := s.db.NewSelect().
-		Model(&msgs).
-		Where("chat_id = ?", chatID).
-		Order("id DESC").
-		Limit(limit).
-		Scan(ctx)
+	query := s.db.NewSelect().Model(&msgs).Where("chat_id = ?", chatID)
+	if modelHistory {
+		query.Where("user_id = ?", owner).Where(afterMemoryBoundary).Where(excludeProfileReplies)
+	}
+	err := query.Order("id DESC").Limit(limit).Scan(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("querying history: %w", err)
 	}

@@ -13,7 +13,6 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/iulita-ai/iulita/internal/channel"
 	"github.com/iulita-ai/iulita/internal/config"
 	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/llm"
@@ -33,17 +32,11 @@ type InsightGenerateHandler struct {
 	store    storage.Repository
 	provider llm.Provider
 	cfg      config.InsightsConfig
-	sender   channel.MessageSender // optional, for delivery notifications
 	logger   *zap.Logger
 }
 
 func NewInsightGenerateHandler(store storage.Repository, provider llm.Provider, cfg config.InsightsConfig, logger *zap.Logger) *InsightGenerateHandler {
 	return &InsightGenerateHandler{store: store, provider: provider, cfg: cfg, logger: logger}
-}
-
-// SetSender configures a MessageSender for delivery notifications.
-func (h *InsightGenerateHandler) SetSender(s channel.MessageSender) {
-	h.sender = s
 }
 
 func (h *InsightGenerateHandler) Type() string { return TaskTypeInsightGenerate }
@@ -54,20 +47,12 @@ func (h *InsightGenerateHandler) Handle(ctx context.Context, payload string) (st
 		return "", fmt.Errorf("invalid payload: %w", err)
 	}
 
-	// Load facts — prefer user-scoped, fall back to chat-scoped.
-	var facts []domain.Fact
-	var err error
-	if p.UserID != "" {
-		facts, err = h.store.GetAllFactsByUser(ctx, p.UserID)
-		if err != nil {
-			return "", fmt.Errorf("loading user facts: %w", err)
-		}
+	if p.UserID == "" {
+		return `{"generated":0,"reason":"owner required"}`, nil
 	}
-	if len(facts) == 0 {
-		facts, err = h.store.GetAllFacts(ctx, p.ChatID)
-		if err != nil {
-			return "", fmt.Errorf("loading facts: %w", err)
-		}
+	facts, err := h.store.GetAllFactsByUser(ctx, p.UserID)
+	if err != nil {
+		return "", fmt.Errorf("loading user facts: %w", err)
 	}
 
 	minFacts := h.cfg.MinFacts
@@ -81,13 +66,6 @@ func (h *InsightGenerateHandler) Handle(ctx context.Context, payload string) (st
 	generated, err := h.generateForChat(ctx, p.ChatID, p.UserID, facts)
 	if err != nil {
 		return "", err
-	}
-
-	if generated > 0 && h.sender != nil {
-		summary := fmt.Sprintf("Generated %d new insight(s) from your memory.", generated)
-		if err := h.sender.SendMessage(ctx, p.ChatID, summary); err != nil {
-			h.logger.Error("failed to deliver insight summary", zap.Error(err))
-		}
 	}
 
 	result, _ := json.Marshal(map[string]int{"generated": generated})
@@ -133,12 +111,9 @@ func (h *InsightGenerateHandler) generateForChat(ctx context.Context, chatID, us
 	}
 
 	coveredPairs := make(map[string]struct{})
-	var existingInsights []domain.Insight
-	if userID != "" {
-		existingInsights, _ = h.store.GetRecentInsightsByUser(ctx, userID, 1000)
-	}
-	if len(existingInsights) == 0 {
-		existingInsights, _ = h.store.GetRecentInsights(ctx, chatID, 1000)
+	existingInsights, err := h.store.GetRecentInsightsByUser(ctx, userID, 1000)
+	if err != nil {
+		return 0, err
 	}
 	for _, ins := range existingInsights {
 		ids := strings.Split(ins.FactIDs, ",")
@@ -174,22 +149,6 @@ func (h *InsightGenerateHandler) generateForPair(ctx context.Context, chatID, us
 	prompt.WriteString("You are a creative thinking assistant. Below are two clusters of facts from a user's memory. ")
 	prompt.WriteString("Find a structural analogy, unexpected connection, or novel insight between them. ")
 	prompt.WriteString("Respond with exactly one insight, 1-2 sentences. No preamble.\n\n")
-
-	// Load user profile context — prefer user-scoped.
-	var tfs []domain.TechFact
-	if userID != "" {
-		tfs, _ = h.store.GetTechFactsByUser(ctx, userID)
-	}
-	if len(tfs) == 0 {
-		tfs, _ = h.store.GetTechFacts(ctx, chatID)
-	}
-	if len(tfs) > 0 {
-		prompt.WriteString("User profile context:\n")
-		for _, tf := range tfs {
-			fmt.Fprintf(&prompt, "- %s/%s: %s\n", tf.Category, tf.Key, tf.Value)
-		}
-		prompt.WriteString("\n")
-	}
 
 	var factIDs []string
 	prompt.WriteString("Cluster A:\n")

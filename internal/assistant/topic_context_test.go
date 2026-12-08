@@ -16,6 +16,7 @@ import (
 	"github.com/iulita-ai/iulita/internal/i18n"
 	"github.com/iulita-ai/iulita/internal/llm"
 	"github.com/iulita-ai/iulita/internal/models"
+	"github.com/iulita-ai/iulita/internal/storage/sqlite"
 	"golang.org/x/text/language"
 )
 
@@ -79,7 +80,7 @@ func (n *compressionNotifier) all() []channel.StatusEvent {
 	return append([]channel.StatusEvent(nil), n.events...)
 }
 func topicMsg(key, text string) channel.IncomingMessage {
-	return channel.IncomingMessage{ChatID: key, UserID: "42", ResolvedUserID: "owner", Text: text, ChannelType: "telegram", ProvenPrivateRoute: true}
+	return channel.IncomingMessage{ChatID: key, UserID: "42", ResolvedUserID: "owner", ChannelInstanceID: "test-bot", Text: text, ChannelType: "telegram", ProvenPrivateRoute: true}
 }
 func seedTopic(t *testing.T, a *Assistant, key string, count int, content string) {
 	t.Helper()
@@ -96,6 +97,7 @@ func TestProvenTopicLoadsAllHistoryAndIgnoresOtherChatUsage(t *testing.T) {
 	a := newTestAssistant(t, p)
 	defer a.Shutdown()
 	seedTopic(t, a, "tgconv:a", 65, "EARLY_TOPIC_A")
+	bindPrivateTopic(t, a.store.(*sqlite.Store), topicMsg("tgconv:a", ""))
 	seedTopic(t, a, "tgconv:b", 3, "PRIVATE_B")
 	a.lastInputTokens.Store(99999999)
 	if _, e := a.HandleMessage(context.Background(), topicMsg("tgconv:a", "continue")); e != nil {
@@ -122,6 +124,7 @@ func TestTopicTurnPersistsBothRolesAndReusesAssistantContext(t *testing.T) {
 	defer a.Shutdown()
 	ctx := context.Background()
 	key := "tgconv:persisted-answer"
+	bindPrivateTopic(t, a.store.(*sqlite.Store), topicMsg(key, ""))
 	if _, err := a.HandleMessage(ctx, topicMsg(key, "First topic question")); err != nil {
 		t.Fatal(err)
 	}
@@ -281,6 +284,7 @@ func TestAutomaticTopicPreflightCompactsFullHistoryAndReports(t *testing.T) {
 	n := &compressionNotifier{}
 	a.SetStatusNotifier(n)
 	seedTopic(t, a, "tgconv:auto", 60, "EARLY_DECISION "+strings.Repeat("ordinary context details ", 40))
+	bindPrivateTopic(t, a.store.(*sqlite.Store), topicMsg("tgconv:auto", ""))
 	if _, e := a.HandleMessage(context.Background(), topicMsg("tgconv:auto", "continue from earlier decisions")); e != nil {
 		t.Fatal(e)
 	}

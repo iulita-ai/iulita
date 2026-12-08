@@ -34,6 +34,7 @@ import (
 	"github.com/iulita-ai/iulita/internal/mobile/serverclock"
 	"github.com/iulita-ai/iulita/internal/mobile/sqlitedb"
 	"github.com/iulita-ai/iulita/internal/mobile/transport"
+	"github.com/iulita-ai/iulita/internal/profile"
 	"github.com/ory/fosite"
 )
 
@@ -238,6 +239,11 @@ func newWithCatalog(ctx context.Context, s Settings, features config.MobileConfi
 	}
 	if memory, ok := accounts.(engine.MemorySource); ok {
 		r.engine.AccountMemory = memory
+	}
+	if profiles, ok := accounts.(interface {
+		ConfigurePersonalProfile(string, profile.Reader, profile.BatchReader) profile.Repository
+	}); ok {
+		r.engine.PersonalProfile = profiles.ConfigurePersonalProfile("mobile", r.chats.ReadProfileSource, r.chats.ProfileHistory)
 	}
 	r.grpc, err = transport.New(transport.Config{Clock: clock, TLS: tlsConfig, OAuth: r.oauth, Accounts: accounts, Chats: r.chats, Engine: r.engine, Devices: r.devices, Features: features, Version: version, Ready: r.ready.Load})
 	if err != nil {

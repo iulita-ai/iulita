@@ -3,6 +3,8 @@ package telegram
 import (
 	"context"
 	"time"
+
+	"github.com/iulita-ai/iulita/internal/storage"
 )
 
 func (c *Channel) handleCompact(root context.Context, tgChatID int64, chatID string) {
@@ -15,6 +17,14 @@ func (c *Channel) handleCompact(root context.Context, tgChatID int64, chatID str
 		c.sendSingleMessage(tgChatID, "Сжатие контекста недоступно / Context compression unavailable", 0, target.ThreadID)
 		return
 	}
+	if c.store == nil || target.ChatID != tgChatID {
+		return
+	}
+	allowed, err := storage.PersonalMemoryOwner(root, c.store, target.OwnerID)
+	if err != nil || !allowed {
+		return
+	}
+	root = storage.WithModelHistory(root, target.OwnerID)
 	ctx, cancel := context.WithTimeout(root, 2*time.Minute)
 	defer cancel()
 	text, err := c.compactFn(ctx, chatID)

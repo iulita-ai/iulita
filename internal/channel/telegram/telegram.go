@@ -454,14 +454,17 @@ func (c *Channel) Start(ctx context.Context, handler channel.MessageHandler) err
 			ChatID:             chatID,
 			ChannelType:        "telegram",
 			ProvenPrivateRoute: update.Message.Chat.Type == models.ChatTypePrivate && userID == update.Message.Chat.ID,
-			Quote:              quote,
-			UserID:             strconv.FormatInt(userID, 10),
-			ChannelInstanceID:  c.instanceID,
-			UserName:           update.Message.From.Username,
-			Text:               text,
-			LanguageCode:       update.Message.From.LanguageCode,
-			MessageID:          update.Message.ID,
-			Caps:               channel.CapStreaming | channel.CapMarkdown | channel.CapTyping | channel.CapButtons | channel.CapLocations | channel.CapVerbatim,
+			ProfileTextEligible: update.Message.Text != "" && update.Message.RichMessage == nil &&
+				update.Message.ForwardOrigin == nil && !update.Message.IsAutomaticForward &&
+				update.Message.Quote == nil && update.Message.ReplyToMessage == nil,
+			Quote:             quote,
+			UserID:            strconv.FormatInt(userID, 10),
+			ChannelInstanceID: c.instanceID,
+			UserName:          update.Message.From.Username,
+			Text:              text,
+			LanguageCode:      update.Message.From.LanguageCode,
+			MessageID:         update.Message.ID,
+			Caps:              channel.CapStreaming | channel.CapMarkdown | channel.CapTyping | channel.CapButtons | channel.CapLocations | channel.CapVerbatim,
 		}
 
 		// Resolve iulita user from channel binding.

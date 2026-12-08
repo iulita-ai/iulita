@@ -69,6 +69,9 @@ func (s *ForgetSkill) Execute(ctx context.Context, raw json.RawMessage) (nativeT
 	// facts whose source chat is intentionally empty. Never delete by global ID
 	// or fall back to another chat after resolving an account owner.
 	if owner := skill.UserIDFrom(ctx); owner != "" {
+		if effective, scoped := storage.ModelHistoryOwner(ctx); scoped && effective != owner {
+			return "", fmt.Errorf("account memory requires an owner")
+		}
 		if accountStore, ok := s.store.(storage.AccountFacts); ok {
 			user, lookupErr := s.store.GetUser(ctx, owner)
 			if lookupErr != nil {
@@ -100,25 +103,5 @@ func (s *ForgetSkill) Execute(ctx context.Context, raw json.RawMessage) (nativeT
 			}
 		}
 	}
-
-	if in.ID > 0 {
-		if err := s.store.DeleteFact(ctx, in.ID, chatID); err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("Fact #%d deleted.", in.ID), nil
-	}
-
-	if in.Query != "" {
-		count, err := s.store.DeleteFactsByQuery(ctx, chatID, in.Query)
-		if err != nil {
-			return "", err
-		}
-		if count == 0 {
-			skill.NativeBlocked(ctx, diagnostics.CategoryLocalResource, "resource_not_found")
-			return "No matching facts found to delete.", nil
-		}
-		return fmt.Sprintf("Deleted %d matching fact(s).", count), nil
-	}
-
-	return "", fmt.Errorf("provide either id or query to identify facts to delete")
+	return "", fmt.Errorf("account memory requires an owner")
 }

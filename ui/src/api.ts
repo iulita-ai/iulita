@@ -38,7 +38,9 @@ export interface Fact {
 }
 
 export interface Insight {
-  id: number
+  id: number | string
+  revision?: string
+  count?: number
   chat_id: string
   user_id: string
   content: string

@@ -155,7 +155,7 @@ func TestSessionSearchNeverJoinsOtherChatOwnerOrFutureTurn(t *testing.T) {
 	}
 	defer r.ReleaseRuntime(ctx, rt)
 	for _, c := range []Conversation{first, second, foreign} {
-		if _, _, err = r.Accept(ctx, c.OwnerID, c.ID, input("needle "+c.ID)); err != nil {
+		if _, _, err = acceptWithSafeMemoryPolicy(r, c.OwnerID, c.ID, input("needle "+c.ID)); err != nil {
 			t.Fatal(err)
 		}
 		_, f, claimErr := r.Claim(ctx, rt, c.OwnerID)

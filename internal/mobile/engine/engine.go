@@ -20,6 +20,7 @@ import (
 	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/llm"
 	"github.com/iulita-ai/iulita/internal/mobile/conversations"
+	"github.com/iulita-ai/iulita/internal/profile"
 	"github.com/iulita-ai/iulita/internal/skill"
 )
 
@@ -91,7 +92,8 @@ type policy struct {
 	ProfileDigest         string
 	Tools                 map[string]string
 	MemoryMode            string
-	SavedMemory           string
+	ProfileEligible       bool `json:",omitempty"`
+	MemoryBoundary        bool `json:",omitempty"`
 	ExternalBinding       string
 	Authority             Authority
 	RequiredTool          string            `json:",omitempty"`
@@ -124,6 +126,7 @@ type Engine struct {
 	tools              map[string]Tool
 	Timeout            time.Duration
 	AccountMemory      MemorySource
+	PersonalProfile    profile.Repository
 	Catalog            Catalog
 	SelectRequiredTool func(string) string
 	VerifyAuthority    func(context.Context, Authority) error
@@ -206,31 +209,17 @@ func (e *Engine) Accept(ctx context.Context, owner, conversation string, in conv
 		if AuthorityFrom(ctx).PrincipalType == "service" && t.AcceptedSettings.MemoryMode != "isolated" {
 			return nil, conversations.ErrInvalid
 		}
-		frozen := policy{ExternalBinding: ExternalBinding(ctx), Version: 1, ProfileRevision: p.Revision, ProfileDigest: p.Digest, Tools: map[string]string{}, MemoryMode: t.AcceptedSettings.MemoryMode, Authority: AuthorityFrom(ctx)}
+		frozen := policy{ExternalBinding: ExternalBinding(ctx), Version: 1, MemoryBoundary: true, ProfileRevision: p.Revision, ProfileDigest: p.Digest, Tools: map[string]string{}, MemoryMode: t.AcceptedSettings.MemoryMode, Authority: AuthorityFrom(ctx)}
 		if len(in.Photos) > 0 {
 			frozen.Version = 2 // Older runtimes must fail closed instead of dropping images.
 			for _, photo := range in.Photos {
 				frozen.PhotoDigests = append(frozen.PhotoDigests, photo.Digest)
 			}
 		}
+		frozen.ProfileEligible = frozen.MemoryMode == "account" && len(in.Photos) == 0 && in.TargetDeviceID == "" &&
+			profile.CleanText(in.Text) != "" && frozen.Authority.PrincipalType != "service"
 		if frozen.Authority.OwnerID != "" && frozen.Authority.OwnerID != owner {
 			return nil, conversations.ErrInvalid
-		}
-		if frozen.MemoryMode == "account" {
-			if e.AccountMemory == nil {
-				return nil, errors.New("saved account memory unavailable")
-			}
-			if relevant, ok := e.AccountMemory.(RelevantMemorySource); ok {
-				frozen.SavedMemory, err = relevant.ReadRelevantMemory(ctx, owner, in.Text)
-			} else {
-				frozen.SavedMemory, err = e.AccountMemory.ReadSavedMemory(ctx, owner)
-			}
-			if err != nil {
-				return nil, err
-			}
-			if len(frozen.SavedMemory) > 24<<10 {
-				return nil, errors.New("saved account memory exceeds limit")
-			}
 		}
 		tools, err := e.toolsFor(ctx, owner)
 		if err != nil {
@@ -437,6 +426,9 @@ func (e *Engine) process(root context.Context, t conversations.Turn, f conversat
 	if json.Unmarshal(body, &p) != nil || (p.Version != 1 && p.Version != 2) || p.MemoryMode != t.AcceptedSettings.MemoryMode {
 		return
 	}
+	if !p.MemoryBoundary {
+		return
+	}
 	if p.Authority.FamilyID != "" || p.Authority.PrincipalType == "service" {
 		if e.VerifyAuthority == nil {
 			return
@@ -469,8 +461,8 @@ func (e *Engine) process(root context.Context, t conversations.Turn, f conversat
 	if err != nil {
 		return
 	}
-	profile, err := e.Resolve(ctx, t.OwnerID, t.AcceptedSettings.ProfileID)
-	if err != nil || profile.Revision != p.ProfileRevision || profile.Digest != p.ProfileDigest || profile.Provider == nil {
+	selectedProfile, err := e.Resolve(ctx, t.OwnerID, t.AcceptedSettings.ProfileID)
+	if err != nil || selectedProfile.Revision != p.ProfileRevision || selectedProfile.Digest != p.ProfileDigest || selectedProfile.Provider == nil {
 		return
 	}
 	history, input, err := e.Repo.ContextFor(ctx, f)
@@ -478,7 +470,7 @@ func (e *Engine) process(root context.Context, t conversations.Turn, f conversat
 		return
 	}
 	photos, err := e.Repo.TurnPhotos(ctx, f)
-	if err != nil || !matchingPhotos(p.Version, p.PhotoDigests, photos) || (len(photos) > 0 && !profile.Images) {
+	if err != nil || !matchingPhotos(p.Version, p.PhotoDigests, photos) || (len(photos) > 0 && !selectedProfile.Images) {
 		return
 	}
 	source := "mobile"
@@ -493,11 +485,33 @@ func (e *Engine) process(root context.Context, t conversations.Turn, f conversat
 	if t.TargetDeviceID != "" {
 		req.SystemPrompt += "\nSelected phone target (server-enforced): " + t.TargetDeviceID + ". Phone tool arguments must use this exact device_id."
 	}
-	if p.MemoryMode == "account" && p.SavedMemory != "" {
-		req.SystemPrompt += "\n\nAccount saved knowledge (explicit account memory mode):\n" + p.SavedMemory
+	scope := profile.Scope{}
+	if p.MemoryMode == "account" && p.Authority.PrincipalType != "service" {
+		scope = profile.Scope{Owner: t.OwnerID, Actor: t.OwnerID, Kind: source, Chat: t.ConversationID, Generation: t.Generation}
 	}
+	if answer, handled := profile.Respond(ctx, e.PersonalProfile, scope, input, ""); handled {
+		if err := e.Repo.MarkProfileReply(ctx, f); err != nil {
+			return
+		}
+		text, state = answer, "completed"
+		return
+	}
+	if e.PersonalProfile != nil && scope.Owner != "" && p.ProfileEligible {
+		ref := profile.Source{Owner: scope.Owner, Actor: scope.Actor, Kind: source, Chat: t.ConversationID,
+			ID: t.InputMessageID, Generation: t.Generation, Sequence: t.TurnSeq, At: t.CreatedAt}
+		if err := e.PersonalProfile.RecordProfileInput(ctx, ref, input); errors.Is(err, profile.ErrInvalid) {
+			return
+		}
+	}
+
 	for i := range history {
 		m := &history[i]
+		if m.Role == "user" {
+			kind := profile.Extract(m.Text).Kind
+			if kind == "fact" || kind == "retraction" {
+				continue
+			}
+		}
 		req.History = append(req.History, domain.ChatMessage{Role: domain.Role(m.Role), Content: m.Text})
 	}
 	recordTool := func(name, state string) {
@@ -572,10 +586,31 @@ func (e *Engine) process(root context.Context, t conversations.Turn, f conversat
 	directReply := "Запрос телефону не создан: действие недоступно или отклонено."
 	// Freeze host evidence for same-turn canonical dedup. A durable string-only
 	// outcome from an older execution cannot create fresh verification evidence.
+	if p.MemoryMode == "account" {
+		req.BeforeRequest = func(checkCtx context.Context) error { return e.Repo.CheckFence(checkCtx, f) }
+	}
+	grounding := profile.Grounding(ctx, e.PersonalProfile, scope.Owner)
+	if grounding != "" {
+		if err := e.Repo.MarkProfileReply(ctx, f); err != nil {
+			return
+		}
+		req.SystemPrompt += grounding
+	}
+	baseSystem := req.SystemPrompt
 	invocations := map[string]skill.Result{}
 	for round := 0; round < 10; round++ {
 		if e.Repo.CheckFence(ctx, f) != nil {
 			return
+		}
+		if p.MemoryMode == "account" {
+			saved, err := e.readAccountMemory(ctx, t.OwnerID, input)
+			if err != nil {
+				return
+			}
+			req.SystemPrompt = baseSystem
+			if saved != "" {
+				req.SystemPrompt += "\n\nAccount saved knowledge (explicit account memory mode):\n" + saved
+			}
 		}
 		current, err := e.Resolve(ctx, t.OwnerID, t.AcceptedSettings.ProfileID)
 		if err != nil || current.Revision != p.ProfileRevision || current.Digest != p.ProfileDigest {
@@ -589,8 +624,14 @@ func (e *Engine) process(root context.Context, t conversations.Turn, f conversat
 			}
 			response.ToolCalls = []llm.ToolCall{directCall}
 		} else {
+			if grounding != "" && profile.Grounding(ctx, e.PersonalProfile, scope.Owner) != grounding {
+				return
+			}
+			if req.BeforeRequest != nil && req.BeforeRequest(ctx) != nil {
+				return
+			}
 			callCtx, observation := diagnostics.Begin(ctx, diagnostics.FamilyLLM, "completion")
-			if stream, ok := profile.Provider.(llm.StreamingProvider); ok && e.Progress != nil {
+			if stream, ok := selectedProfile.Provider.(llm.StreamingProvider); ok && e.Progress != nil && grounding == "" {
 				e.Progress(f, Progress{Reset: true})
 				response, err = stream.CompleteStream(callCtx, req, func(chunk string) {
 					if callCtx.Err() == nil {
@@ -598,7 +639,7 @@ func (e *Engine) process(root context.Context, t conversations.Turn, f conversat
 					}
 				})
 			} else {
-				response, err = profile.Provider.Complete(callCtx, req)
+				response, err = selectedProfile.Provider.Complete(callCtx, req)
 			}
 			native := llm.DiagnosticResult(err)
 			diagnostics.End(callCtx, observation, native)
@@ -608,6 +649,9 @@ func (e *Engine) process(root context.Context, t conversations.Turn, f conversat
 				}
 				return
 			}
+		}
+		if grounding != "" && profile.Grounding(ctx, e.PersonalProfile, scope.Owner) != grounding {
+			return
 		}
 		if len(response.ToolCalls) == 0 {
 			if p.RequiredTool != "" && !requiredSucceeded {
@@ -798,6 +842,26 @@ func (e *Engine) process(root context.Context, t conversations.Turn, f conversat
 		req.ToolExchanges = append(req.ToolExchanges, exchange)
 	}
 	return
+}
+
+func (e *Engine) readAccountMemory(ctx context.Context, owner, text string) (string, error) {
+	if e.AccountMemory == nil {
+		return "", errors.New("saved account memory unavailable")
+	}
+	var saved string
+	var err error
+	if relevant, ok := e.AccountMemory.(RelevantMemorySource); ok {
+		saved, err = relevant.ReadRelevantMemory(ctx, owner, text)
+	} else {
+		saved, err = e.AccountMemory.ReadSavedMemory(ctx, owner)
+	}
+	if err != nil {
+		return "", err
+	}
+	if len(saved) > 24<<10 {
+		return "", errors.New("saved account memory exceeds limit")
+	}
+	return saved, nil
 }
 
 // matchingPhotos rejects missing/reordered bodies rather than silently sending text only.
