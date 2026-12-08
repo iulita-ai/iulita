@@ -972,7 +972,8 @@ onUnmounted(() => {
 .private-output-list li { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:6px 0; }
 .private-output-list button { min-height:44px; }
 .private-result pre { max-height:24dvh; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; direction:ltr; padding:10px; border:1px solid currentColor; border-radius:8px; }
-.chat-layout { display:grid; height:100%; grid-template-columns:minmax(0,1fr); min-width:0; min-height:0; }
+/* Keep the chat row within the viewport when the history has a large intrinsic height. */
+.chat-layout { display:grid; height:100%; grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(0,1fr); min-width:0; min-height:0; }
 .chat-layout.has-source { grid-template-columns:minmax(0,1fr) minmax(260px,310px); }
 .source-sidebar { border-inline-start:1px solid var(--ws-divider); }
 @media (max-width:980px) {
@@ -981,7 +982,7 @@ onUnmounted(() => {
   .source-sidebar { border:0; }
 }
 
-.conversation-workspace { display:grid; grid-template-rows:auto minmax(0,1fr) auto; height:100%; min-width:0; }
+.conversation-workspace { display:grid; grid-template-rows:auto minmax(0,1fr) auto; min-width:0; min-height:0; }
 .conversation-width { width:100%; max-width:824px; box-sizing:border-box; margin-inline:auto; padding-inline:clamp(16px,4vw,48px); }
 .conversation-top { border-block-end:1px solid var(--ws-divider); padding-block:24px 18px; }
 .chat-title-row { display:flex; justify-content:space-between; gap:12px; align-items:start; }
