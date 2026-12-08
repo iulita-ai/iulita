@@ -431,6 +431,12 @@ func New(cfg Config) *Server {
 	api.Get("/chats", s.handleChats)
 	api.Get("/facts", s.handleFacts)
 	api.Get("/insights", s.handleInsights)
+	api.Get("/personal-memory", s.handleProfile)
+	api.Get("/personal-memory/:id/sources", s.handleProfileEvidence)
+	api.Post("/personal-memory/:id/decision", s.handleProfileDecision)
+	if s.authService != nil {
+		api.Get("/personal-memory/migration", auth.AdminOnly(), s.handleProfileMigration)
+	}
 	api.Get("/reminders", s.handleReminders)
 	api.Get("/directives", s.handleDirectives)
 	api.Get("/messages", s.handleMessages)

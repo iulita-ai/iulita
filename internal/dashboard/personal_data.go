@@ -11,9 +11,18 @@ import (
 
 	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/mobile/conversations"
+	"github.com/iulita-ai/iulita/internal/profile"
+	"github.com/iulita-ai/iulita/internal/storage"
 )
 
 func (s *Server) readOwnedFacts(c *fiber.Ctx, owner, chat, query string, limit int) error {
+	allowed, checkErr := storage.PersonalMemoryOwner(c.UserContext(), s.store, owner)
+	if checkErr != nil {
+		return s.errorResponse(c, checkErr)
+	}
+	if !allowed {
+		return fiber.ErrNotFound
+	}
 	var facts []domain.Fact
 	var err error
 	limit = max(1, min(limit, 250))
@@ -67,23 +76,33 @@ func (s *Server) handleOwnedStats(c *fiber.Ctx, owner, chat string) error {
 	if err != nil {
 		return s.errorResponse(c, err)
 	}
-	insights, err := s.store.CountInsightsByUser(ctx, owner)
-	if err != nil {
-		return s.errorResponse(c, err)
-	}
-	tech, err := s.store.CountTechFactsByUser(ctx, owner)
-	if err != nil {
-		return s.errorResponse(c, err)
-	}
 	reminders, err := s.store.ListAllReminders(ctx, "")
 	if err != nil {
 		return s.errorResponse(c, err)
 	}
 	reminders = slices.DeleteFunc(reminders, func(r domain.Reminder) bool { return r.UserID != owner })
-	return c.JSON(fiber.Map{"messages": messages, "facts": facts, "insights": insights, "tech_facts": tech, "reminders": len(reminders)})
+	insights := 0
+	if reader, ok := s.store.(profile.Repository); ok {
+		entries, err := reader.ProfileEntries(ctx, owner)
+		if err == nil {
+			for _, entry := range entries {
+				if entry.Kind == "observation" {
+					insights++
+				}
+			}
+		}
+	}
+	return c.JSON(fiber.Map{"messages": messages, "facts": facts, "insights": insights, "tech_facts": 0, "reminders": len(reminders)})
 }
 
 func (s *Server) mutateOwnedFact(c *fiber.Ctx, owner string, id int64, text *string) error {
+	allowed, checkErr := storage.PersonalMemoryOwner(c.UserContext(), s.store, owner)
+	if checkErr != nil {
+		return s.errorResponse(c, checkErr)
+	}
+	if !allowed {
+		return fiber.ErrNotFound
+	}
 	store, ok := s.store.(interface {
 		MutateOwnedFact(context.Context, string, int64, *string) error
 	})

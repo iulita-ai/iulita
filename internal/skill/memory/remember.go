@@ -100,13 +100,14 @@ func (s *RememberSkill) ExecuteResult(ctx context.Context, raw json.RawMessage) 
 		words = words[:3]
 	}
 	query := strings.Join(words, " ")
-	var existing []domain.Fact
-	if userID != "" {
-		existing, _ = s.store.SearchFactsByUser(ctx, userID, query, 5)
+	if owner, scoped := storage.ModelHistoryOwner(ctx); userID == "" || scoped && owner != userID {
+		return skill.Result{}, fmt.Errorf("account memory requires an owner")
 	}
-	if len(existing) == 0 {
-		existing, _ = s.store.SearchFacts(ctx, chatID, query, 5)
+	existing, err := s.store.SearchFactsByUser(ctx, userID, query, 5)
+	if err != nil {
+		return skill.Result{}, err
 	}
+
 	for _, f := range existing {
 		if strings.EqualFold(strings.TrimSpace(f.Content), strings.TrimSpace(in.Content)) {
 			return skill.Result{Text: fmt.Sprintf("Already remembered (fact #%d): %s", f.ID, f.Content), Diagnostic: proof(false)}, nil

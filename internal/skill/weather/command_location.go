@@ -13,6 +13,7 @@ import (
 	"github.com/iulita-ai/iulita/internal/defaults"
 	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/security"
+	"github.com/iulita-ai/iulita/internal/storage"
 )
 
 // CommandLocation records how a direct weather command selected its place.
@@ -37,6 +38,13 @@ func (s *Skill) ResolveCommandLocation(ctx context.Context, owner, conversation 
 	}
 	if owner == "" || conversation == "" || s.store == nil {
 		return CommandLocation{}, fmt.Errorf("weather location scope unavailable")
+	}
+	allowed, err := storage.PersonalMemoryOwner(ctx, s.store, owner)
+	if err != nil {
+		return CommandLocation{}, err
+	}
+	if !allowed {
+		return fallback, nil
 	}
 	now := time.Now()
 	history, err := s.store.GetHistory(ctx, conversation, 30)

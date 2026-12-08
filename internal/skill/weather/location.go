@@ -20,7 +20,9 @@ func resolveLocation(ctx context.Context, store storage.Repository, registry Ski
 	// Search facts and insights for location hints.
 	var memoryLocation string
 	if userID != "" && store != nil {
-		memoryLocation = findLocationInStorage(ctx, store, userID)
+		if owner, scoped := storage.ModelHistoryOwner(ctx); !scoped || owner == userID {
+			memoryLocation = findLocationInStorage(ctx, store, userID)
+		}
 	}
 	if memoryLocation == "" {
 		return defaults.City, nil
@@ -73,12 +75,6 @@ func findLocationInStorage(ctx context.Context, store storage.Repository, userID
 				return loc
 			}
 		}
-		insights, _ := store.SearchInsightsByUser(ctx, userID, q, 5)
-		for _, ins := range insights {
-			if loc := tryExtractLocation(ins.Content); loc != "" {
-				return loc
-			}
-		}
 	}
 
 	// Strategy 2: Scan recent facts for location patterns (FTS may miss them).
@@ -86,17 +82,6 @@ func findLocationInStorage(ctx context.Context, store storage.Repository, userID
 	for _, f := range recentFacts {
 		if loc := tryExtractLocation(f.Content); loc != "" {
 			return loc
-		}
-	}
-
-	// Strategy 3: Search insights for timezone/geolocation references.
-	geoQueries := []string{"timezone", "IP", "geolocation", "Amsterdam", "часовой пояс"}
-	for _, q := range geoQueries {
-		insights, _ := store.SearchInsightsByUser(ctx, userID, q, 3)
-		for _, ins := range insights {
-			if loc := tryExtractLocation(ins.Content); loc != "" {
-				return loc
-			}
 		}
 	}
 

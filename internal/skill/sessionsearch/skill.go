@@ -10,7 +10,6 @@ import (
 
 	"github.com/iulita-ai/iulita/internal/diagnostics"
 
-	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/llm"
 	"github.com/iulita-ai/iulita/internal/skill"
 	"github.com/iulita-ai/iulita/internal/storage"
@@ -82,10 +81,9 @@ func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (nativeText st
 		return "", fmt.Errorf("query is required")
 	}
 
-	chatID := skill.ChatIDFrom(ctx)
 	userID := skill.UserIDFrom(ctx)
-	if userID == "" && chatID == "" {
-		return "", fmt.Errorf("no user or chat context available")
+	if owner, scoped := storage.ModelHistoryOwner(ctx); userID == "" || scoped && owner != userID {
+		return "", fmt.Errorf("history search requires an owner")
 	}
 
 	limit := in.Limit
@@ -96,24 +94,11 @@ func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (nativeText st
 		limit = maxLimit
 	}
 
-	// Prefer cross-session (user-scoped) search; fall back to the current chat
-	// when no user is resolved (single-user installs, older data). A real backend
-	// error is surfaced immediately rather than masked by the fallback.
-	var msgs []domain.ChatMessage
-	if userID != "" {
-		found, err := s.store.SearchMessagesByUser(ctx, userID, in.Query, limit)
-		if err != nil {
-			return "", fmt.Errorf("searching messages: %w", err)
-		}
-		msgs = found
+	msgs, err := s.store.SearchMessagesByUser(storage.WithModelHistory(ctx, userID), userID, in.Query, limit)
+	if err != nil {
+		return "", fmt.Errorf("searching messages: %w", err)
 	}
-	if len(msgs) == 0 && chatID != "" {
-		found, err := s.store.SearchMessages(ctx, chatID, in.Query, limit)
-		if err != nil {
-			return "", fmt.Errorf("searching messages: %w", err)
-		}
-		msgs = found
-	}
+
 	if len(msgs) == 0 {
 		return "No matching messages found in past conversations.", nil
 	}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/iulita-ai/iulita/internal/domain"
+	"github.com/iulita-ai/iulita/internal/storage"
 )
 
 // GetLocationFactsByUser reads a bounded set of relevant user-source assertions
@@ -20,6 +21,7 @@ func (s *Store) GetLocationFactsByUser(ctx context.Context, owner string, limit 
 	var facts []domain.Fact
 	err := s.db.NewSelect().Model(&facts).
 		Where(legacyChatPredicate).Where("user_id = ?", owner).
+		Where(storage.ConsistentMemorySourceSQL, owner, owner, owner).
 		Where("source_type = ?", "user").
 		Where("id IN (SELECT rowid FROM facts_fts WHERE facts_fts MATCH ?)", match).
 		OrderExpr("created_at DESC, id DESC").Limit(limit).Scan(ctx)

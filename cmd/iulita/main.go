@@ -245,7 +245,6 @@ func main() {
 	defer cancel()
 
 	// WaitGroup for miscellaneous background goroutines (backfill, etc.).
-	var wgBackground sync.WaitGroup
 
 	// Storage — ensure parent directory exists (for XDG or custom paths).
 	if dir := filepath.Dir(cfg.Storage.Path); dir != "." {
@@ -261,24 +260,22 @@ func main() {
 	if err := store.RunMigrations(ctx); err != nil {
 		logger.Fatal("failed to run migrations", zap.Error(err))
 	}
+	if os.Getenv("IULITA_MEMORY_RECOVERY") == "1" {
+		if recoveryErr := store.EnterMemoryRecovery(ctx); recoveryErr != nil {
+			logger.Fatal("could not establish memory recovery boundary", zap.Error(recoveryErr))
+		}
+		logger.Warn("personal memory is locked for recovery")
+	}
 
 	// Initialize i18n catalog.
 	if err := i18n.Init(); err != nil {
 		logger.Fatal("failed to initialize i18n", zap.Error(err))
 	}
 
-	// Bootstrap default admin user on first run + bind existing Telegram IDs.
-	// Must run BEFORE backfill so channel bindings exist for user_id resolution.
+	// Bootstrap the local administrator on first run.
 	var authService *auth.Service
-	if err := bootstrapAdminUser(ctx, store, cfg.Telegram.AllowedIDs, logger); err != nil {
-		logger.Fatal("failed to bootstrap admin user", zap.Error(err))
-	}
-
-	// Backfill user_id on facts/insights/tech_facts/messages from channel bindings.
-	if n, err := store.BackfillUserIDs(ctx); err != nil {
-		logger.Warn("user_id backfill failed", zap.Error(err))
-	} else {
-		logger.Info("user_id backfill completed", zap.Int64("updated", n))
+	if bootstrapErr := bootstrapAdminUser(ctx, store, logger); bootstrapErr != nil {
+		logger.Fatal("failed to bootstrap admin user", zap.Error(bootstrapErr))
 	}
 
 	// Runtime config store (DB overrides on top of TOML+env).
@@ -1020,18 +1017,11 @@ func main() {
 	registry.RegisterInGroup(memory.NewRecall(store), "memory")
 	registry.RegisterInGroup(memory.NewForget(store), "memory")
 	registry.RegisterInGroup(sessionsearch.New(store), "memory")
-
-	// Insight skills — register with manifest.
-	insightManifest, err := insightskill.LoadManifest()
-	if err != nil {
-		logger.Warn("failed to load insights manifest", zap.Error(err))
+	if insightManifest, manifestErr := insightskill.LoadManifest(); manifestErr == nil {
+		registry.RegisterWithManifest(insightskill.NewPersonalList(store), insightManifest)
+	} else {
+		logger.Warn("failed to load profile insight manifest", zap.Error(manifestErr))
 	}
-	if cfg.Skills.Insights.SystemPrompt != "" && insightManifest != nil {
-		insightManifest.SystemPrompt = cfg.Skills.Insights.SystemPrompt
-	}
-	registry.RegisterWithManifest(insightskill.NewList(store), insightManifest)
-	registry.RegisterInGroup(insightskill.NewDismiss(store), "insights")
-	registry.RegisterInGroup(insightskill.NewPromote(store), "insights")
 
 	// Web skills — always register (capability-gated).
 	webManifest, err := websearch.LoadManifest()
@@ -1578,11 +1568,6 @@ func main() {
 	// by application shutdown instead of detaching from everything.
 	asst.SetLifecycleRoot(ctx)
 
-	// Self-improvement review handler — created here (before config-reload wiring)
-	// so its runtime-toggle flags can be hot-reloaded; registered on the worker below.
-	selfImproveProvider := resolveJobProvider("", llmProvider, cfg.Ollama, httpClient, logger, "skill-review")
-	skillReviewHandler := handlers.NewSkillReviewHandler(store, selfImproveProvider, cfg.Skills.SelfImprove, logger)
-
 	// Event bus for decoupled event handling.
 	asst.SetEventBus(bus)
 
@@ -1593,7 +1578,7 @@ func main() {
 
 	// Wire config store to event bus for hot-reload.
 	cfgStore.SetPublisher(&eventbus.ConfigChangeAdapter{Bus: bus})
-	registerConfigReload(bus, cfgStore, asst, skillReviewHandler, store, registry, rawProvider, rawDeepSeek, routingProvider, providerMap, extMgr, logger)
+	registerConfigReload(bus, cfgStore, asst, store, registry, rawProvider, rawDeepSeek, routingProvider, providerMap, extMgr, logger)
 
 	// Wire credential store to event bus.
 	credStore.SetPublisher(&eventbus.CredentialChangeAdapter{Bus: bus})
@@ -1618,7 +1603,6 @@ func main() {
 
 	// Wire embedding provider to assistant for hybrid search.
 	if embedder != nil && cfg.Skills.Memory.VectorWeight > 0 {
-		asst.SetEmbedding(embedder, cfg.Skills.Memory.VectorWeight)
 		logger.Info("hybrid search enabled", zap.Float64("vector_weight", cfg.Skills.Memory.VectorWeight))
 	}
 
@@ -1626,12 +1610,6 @@ func main() {
 	if embedder != nil {
 		store.SetEmbedFunc(embedder.Embed)
 
-		// Backfill embeddings for existing facts/insights without vectors (tracked for shutdown).
-		wgBackground.Add(1)
-		go func() {
-			defer wgBackground.Done()
-			backfillEmbeddings(context.WithoutCancel(ctx), store, embedder, logger)
-		}()
 	}
 
 	// Configure link enrichment if enabled.
@@ -1648,13 +1626,6 @@ func main() {
 	if len(cfg.Skills.Memory.Triggers) > 0 {
 		asst.SetMemoryTriggers(cfg.Skills.Memory.Triggers)
 		logger.Info("memory triggers configured", zap.Strings("triggers", cfg.Skills.Memory.Triggers))
-	}
-
-	// Configure the self-improvement complexity gate.
-	asst.SetSelfImprove(cfg.Skills.SelfImprove.Enabled, cfg.Skills.SelfImprove.ComplexityThreshold)
-	if cfg.Skills.SelfImprove.Enabled {
-		logger.Info("self-improvement enabled",
-			zap.Int("complexity_threshold", cfg.Skills.SelfImprove.ComplexityThreshold))
 	}
 
 	// Configure request timeout.
@@ -2161,10 +2132,8 @@ func main() {
 	})
 
 	taskScheduler.RegisterJob(handlers.ReminderJob(store, logger))
-	taskScheduler.RegisterJob(handlers.InsightJob(store, cfg.Skills.Insights, logger))
+	taskScheduler.RegisterJob(handlers.ProfileMaintenanceJob())
 	taskScheduler.RegisterJob(handlers.InsightCleanupJob(cfg.Skills.Insights))
-	taskScheduler.RegisterJob(handlers.TechFactJob(store, cfg.TechFacts, logger))
-	taskScheduler.RegisterJob(handlers.HeartbeatJob(cfg.Heartbeat))
 	taskScheduler.RegisterJob(handlers.AgentJobsJob(store, logger))
 
 	wg.Add(1)
@@ -2232,26 +2201,16 @@ func main() {
 
 	// Register task handlers.
 	worker.Register(handlers.NewReminderFireHandler(store, mgr))
-
-	insightProvider := resolveJobProvider(cfg.Skills.Insights.Model, llmProvider, cfg.Ollama, httpClient, logger, "insight")
-	insightHandler := handlers.NewInsightGenerateHandler(store, insightProvider, cfg.Skills.Insights, logger)
-	if cfg.Skills.Insights.Delivery {
-		insightHandler.SetSender(mgr)
-	}
-	worker.Register(insightHandler)
-
+	worker.Register(handlers.ProfileMaintenance{Store: store})
 	worker.Register(handlers.NewInsightCleanupHandler(store))
 
-	// Self-improvement: review hard turns and record reusable lessons.
-	// (Handler constructed earlier so config hot-reload can toggle it.)
-	worker.Register(skillReviewHandler)
-
-	techfactProvider := resolveJobProvider(cfg.TechFacts.Model, llmProvider, cfg.Ollama, httpClient, logger, "techfact")
-	techFactHandler := handlers.NewTechFactAnalyzeHandler(store, techfactProvider, logger)
-	if cfg.TechFacts.Delivery {
-		techFactHandler.SetSender(mgr)
+	// Consume old persisted tasks without invoking their pre-isolation handlers.
+	for _, taskType := range []string{
+		handlers.TaskTypeInsightGenerate,
+		handlers.TaskTypeTechFactAnalyze, domain.TaskTypeSkillReview, handlers.TaskTypeHeartbeat, bookmark.TaskTypeRefineBookmark,
+	} {
+		worker.Register(handlers.PausedMemoryTask(taskType))
 	}
-	worker.Register(techFactHandler)
 
 	// Agent job handler — user-defined scheduled LLM tasks. Runs on a SEPARATE
 	// worker (capability "agent_job") so a long agentic job can't starve the
@@ -2298,17 +2257,6 @@ func main() {
 			logger.Error("import worker error", zap.Error(err))
 		}
 	}()
-
-	if cfg.Heartbeat.Enabled {
-		heartbeatProvider := resolveJobProvider("", llmProvider, cfg.Ollama, httpClient, logger, "heartbeat")
-		worker.Register(handlers.NewHeartbeatHandler(store, heartbeatProvider, mgr, logger))
-	}
-
-	// Bookmark refinement handler — LLM summarization of bookmarked facts.
-	{
-		refineProvider := resolveJobProvider("", llmProvider, cfg.Ollama, httpClient, logger, "bookmark_refine")
-		worker.Register(handlers.NewRefineBookmarkHandler(store, refineProvider, logger))
-	}
 
 	// Register todo sync task handler.
 	worker.Register(todoSyncHandler)
@@ -2475,7 +2423,6 @@ func main() {
 
 	// Phase 3: Wait for miscellaneous background goroutines (embedding backfill, etc.).
 	logger.Info("shutdown: waiting for background goroutines")
-	wgBackground.Wait()
 
 	// Phase 4: Close embedding provider.
 	if closer, ok := embedder.(interface{ Close() }); ok {
@@ -2642,67 +2589,6 @@ func resolveJobProvider(model string, defaultProvider llm.Provider, ollamaCfg co
 	return llm.NewTaskProvider(defaultProvider, model, jobName)
 }
 
-// backfillEmbeddings generates embeddings for facts/insights that don't have them yet.
-func backfillEmbeddings(ctx context.Context, store *sqlite.Store, embedder llm.EmbeddingProvider, logger *zap.Logger) {
-	const batchSize = 32
-
-	// Backfill facts.
-	for {
-		facts, err := store.FactsWithoutEmbeddings(ctx, batchSize)
-		if err != nil || len(facts) == 0 {
-			break
-		}
-		texts := make([]string, len(facts))
-		for i, f := range facts {
-			texts[i] = f.Content
-		}
-		vecs, err := embedder.Embed(ctx, texts)
-		if err != nil {
-			logger.Error("backfill: failed to embed facts", zap.Error(err))
-			break
-		}
-		for i, f := range facts {
-			if i < len(vecs) {
-				if err := store.SaveFactVector(ctx, f.ID, vecs[i]); err != nil {
-					logger.Debug("backfill: failed to save fact vector", zap.Int64("id", f.ID), zap.Error(err))
-				}
-			}
-		}
-		logger.Info("backfilled fact embeddings", zap.Int("count", len(facts)))
-		if len(facts) < batchSize {
-			break
-		}
-	}
-
-	// Backfill insights.
-	for {
-		insights, err := store.InsightsWithoutEmbeddings(ctx, batchSize)
-		if err != nil || len(insights) == 0 {
-			break
-		}
-		texts := make([]string, len(insights))
-		for i, ins := range insights {
-			texts[i] = ins.Content
-		}
-		vecs, err := embedder.Embed(ctx, texts)
-		if err != nil {
-			logger.Error("backfill: failed to embed insights", zap.Error(err))
-			break
-		}
-		for i, ins := range insights {
-			if i < len(vecs) {
-				if err := store.SaveInsightVector(ctx, ins.ID, vecs[i]); err != nil {
-					logger.Debug("backfill: failed to save insight vector", zap.Int64("id", ins.ID), zap.Error(err))
-				}
-			}
-		}
-		logger.Info("backfilled insight embeddings", zap.Int("count", len(insights)))
-		if len(insights) < batchSize {
-			break
-		}
-	}
-}
-
 // registerConfigReload subscribes to config.changed events and applies runtime updates.
 // Core keys have explicit handlers; skill keys are dispatched to the registry.
 // resolveLightRoute decides the provider for the "light" (cheap-task) route.
@@ -2741,7 +2627,7 @@ func pickVisionProvider(providerMap map[string]llm.Provider) (string, llm.Provid
 	return "", nil
 }
 
-func registerConfigReload(bus *eventbus.Bus, cfgStore *config.Store, asst *assistant.Assistant, skillReviewHandler *handlers.SkillReviewHandler, store *sqlite.Store, registry *skill.Registry, claudeProvider *claude.Provider, deepseekProvider *deepseekllm.Provider, routingProvider *llm.RoutingProvider, providerMap map[string]llm.Provider, extMgr *skillmgr.Manager, logger *zap.Logger) {
+func registerConfigReload(bus *eventbus.Bus, cfgStore *config.Store, asst *assistant.Assistant, store *sqlite.Store, registry *skill.Registry, claudeProvider *claude.Provider, deepseekProvider *deepseekllm.Provider, routingProvider *llm.RoutingProvider, providerMap map[string]llm.Provider, extMgr *skillmgr.Manager, logger *zap.Logger) {
 	// Bridge credential changes to skills. Credential-backed skill secrets (e.g.
 	// skills.todoist.api_token) live only in the credentials table, so the
 	// config-overrides replay never reaches them. ReplayCredentials fires
@@ -2934,34 +2820,6 @@ func registerConfigReload(bus *eventbus.Bus, cfgStore *config.Store, asst *assis
 				logger.Info("hot-reloaded skills.external.allow_wasm", zap.Bool("value", v))
 			}
 
-		case "skills.selfimprove.enabled", "skills.selfimprove.complexity_threshold":
-			base := cfgStore.Base().Skills.SelfImprove
-			enabled := base.Enabled
-			if v, ok := cfgStore.Get("skills.selfimprove.enabled"); ok {
-				enabled = strings.EqualFold(v, "true")
-			}
-			threshold := base.ComplexityThreshold
-			if v, ok := cfgStore.Get("skills.selfimprove.complexity_threshold"); ok {
-				if n, err := strconv.Atoi(v); err == nil {
-					threshold = n
-				}
-			}
-			asst.SetSelfImprove(enabled, threshold) // enqueue-side gate
-			if skillReviewHandler != nil {
-				skillReviewHandler.SetEnabled(enabled) // consume-side gate (else toggling on no-ops)
-			}
-			logger.Info("hot-reloaded selfimprove gate", zap.Bool("enabled", enabled), zap.Int("threshold", threshold))
-
-		case "skills.selfimprove.propose_skills":
-			propose := cfgStore.Base().Skills.SelfImprove.ProposeSkills
-			if v, ok := cfgStore.Get("skills.selfimprove.propose_skills"); ok {
-				propose = strings.EqualFold(v, "true")
-			}
-			if skillReviewHandler != nil {
-				skillReviewHandler.SetProposeSkills(propose)
-			}
-			logger.Info("hot-reloaded selfimprove.propose_skills", zap.Bool("enabled", propose))
-
 		default:
 			// Dispatch skill config changes to the registry.
 			if strings.HasPrefix(p.Key, "skills.") {
@@ -3071,78 +2929,37 @@ func runDoctor() {
 	}
 }
 
-// bootstrapAdminUser creates the default admin user if no users exist yet,
-// and ensures the configured Telegram allowed_ids are bound to the admin user.
-func bootstrapAdminUser(ctx context.Context, store *sqlite.Store, telegramIDs []int64, logger *zap.Logger) error {
+// bootstrapAdminUser creates the local administrator on an empty installation.
+func bootstrapAdminUser(ctx context.Context, store *sqlite.Store, logger *zap.Logger) error {
 	users, err := store.ListUsers(ctx)
 	if err != nil {
 		return fmt.Errorf("listing users: %w", err)
 	}
-
-	var adminID string
-
-	if len(users) == 0 {
-		// First run — create admin user.
-		hash, err := auth.HashPassword("admin")
-		if err != nil {
-			return fmt.Errorf("hashing default password: %w", err)
-		}
-
-		admin := &domain.User{
-			ID:             uuid.Must(uuid.NewV7()).String(),
-			Username:       "admin",
-			PasswordHash:   hash,
-			Role:           domain.RoleAdmin,
-			DisplayName:    "Admin",
-			Timezone:       "UTC",
-			MustChangePass: true,
-			CreatedAt:      time.Now(),
-			UpdatedAt:      time.Now(),
-		}
-
-		if err := store.CreateUser(ctx, admin); err != nil {
-			return fmt.Errorf("creating admin user: %w", err)
-		}
-		adminID = admin.ID
-		logger.Info("bootstrapped default admin user (username: admin, password: admin — change on first login)")
-	} else {
-		// Find first admin user for binding.
-		for _, u := range users {
-			if u.Role == domain.RoleAdmin {
-				adminID = u.ID
-				break
-			}
-		}
-	}
-
-	if adminID == "" || len(telegramIDs) == 0 {
+	if len(users) != 0 {
 		return nil
 	}
-
-	// Ensure each allowed Telegram ID is bound to admin.
-	for _, tgID := range telegramIDs {
-		tgUserID := strconv.FormatInt(tgID, 10)
-		existing, err := store.GetUserByChannel(ctx, "telegram", tgUserID)
-		if err != nil {
-			logger.Error("failed to check channel binding", zap.Int64("telegram_id", tgID), zap.Error(err))
-			continue
-		}
-		if existing != nil {
-			continue // already bound
-		}
-		ch := &domain.UserChannel{
-			UserID:        adminID,
-			ChannelType:   "telegram",
-			ChannelUserID: tgUserID,
-			Enabled:       true,
-		}
-		if err := store.BindChannel(ctx, ch); err != nil {
-			logger.Error("failed to bind telegram ID to admin", zap.Int64("telegram_id", tgID), zap.Error(err))
-		} else {
-			logger.Info("bound telegram ID to admin user", zap.Int64("telegram_id", tgID))
-		}
+	// First run — create admin user.
+	hash, err := auth.HashPassword("admin")
+	if err != nil {
+		return fmt.Errorf("hashing default password: %w", err)
 	}
 
+	admin := &domain.User{
+		ID:             uuid.Must(uuid.NewV7()).String(),
+		Username:       "admin",
+		PasswordHash:   hash,
+		Role:           domain.RoleAdmin,
+		DisplayName:    "Admin",
+		Timezone:       "UTC",
+		MustChangePass: true,
+		CreatedAt:      time.Now(),
+		UpdatedAt:      time.Now(),
+	}
+
+	if err := store.CreateUser(ctx, admin); err != nil {
+		return fmt.Errorf("creating admin user: %w", err)
+	}
+	logger.Info("bootstrapped default admin user (username: admin, password: admin — change on first login)")
 	return nil
 }
 

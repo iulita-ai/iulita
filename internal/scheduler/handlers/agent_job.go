@@ -56,7 +56,7 @@ const jobSystemPrompt = `You are running an UNATTENDED scheduled job on behalf o
 // "check my calendar and summarize" works. The Runner enforces the reviewed
 // action-level read policy independently of prompt text and diagnostic flags.
 var jobToolAllowlist = []string{
-	"datetime", "recall", "session_search", "list_insights", "pdf_read",
+	"datetime", "pdf_read",
 	"websearch", "webfetch", "weather", "openweathermap", "exchange_rate", "geolocation",
 	"google_calendar", "google_mail", "google_tasks", "google_contacts",
 	"tasks", "todoist", "craft_read", "craft_search", "craft_tasks",
@@ -217,16 +217,10 @@ func (h *AgentJobHandler) Handle(ctx context.Context, payload string) (output st
 		zap.Int64("job_id", p.JobID), zap.String("name", p.JobName),
 		zap.String("user_id", shortID(p.UserID)), zap.Bool("agentic", p.UserID != ""))
 
-	// Load the owning user's recent memory (only for user-scoped jobs).
-	memoryBlock := ""
-	if p.UserID != "" {
-		memoryBlock = h.loadUserMemory(ctx, p.UserID)
-	}
-
 	// Wake-gate: a cheap pre-check that can skip this cycle. Reasons only over the
 	// memory block (no tools), so it is best for memory-based conditions.
 	if strings.TrimSpace(p.WakeGatePrompt) != "" {
-		if skipRun := h.wakeGateSkips(ctx, p, memoryBlock); skipRun {
+		if skipRun := h.wakeGateSkips(ctx, p); skipRun {
 			h.logger.Info("agent job skipped by wake-gate", zap.Int64("job_id", p.JobID))
 			return `{"status":"skipped_by_wake_gate"}`, nil
 		}
@@ -235,7 +229,7 @@ func (h *AgentJobHandler) Handle(ctx context.Context, payload string) (output st
 	if e := validate(); e != nil {
 		return "", e
 	}
-	content, err := h.run(ctx, p, memoryBlock)
+	content, err := h.run(ctx, p)
 	if err != nil {
 		return "", err
 	}
@@ -275,7 +269,7 @@ func (h *AgentJobHandler) Handle(ctx context.Context, payload string) (output st
 
 // run executes the job prompt. User-scoped jobs use a full agentic loop with the
 // read-only tool allowlist and user context; legacy jobs use a bare completion.
-func (h *AgentJobHandler) run(ctx context.Context, p agentJobPayload, memoryBlock string) (string, error) {
+func (h *AgentJobHandler) run(ctx context.Context, p agentJobPayload) (string, error) {
 	role := "background"
 	if p.Model != "" && p.ProfileID == "" {
 		role = ""
@@ -317,9 +311,6 @@ func (h *AgentJobHandler) run(ctx context.Context, p agentJobPayload, memoryBloc
 	})
 
 	task := p.Prompt
-	if memoryBlock != "" {
-		task = memoryBlock + "\n\n## Task\n" + p.Prompt
-	}
 
 	spec := agent.AgentSpec{
 		ID:           fmt.Sprintf("job_%d", p.JobID),
@@ -346,15 +337,13 @@ func (h *AgentJobHandler) userContext(ctx context.Context, p agentJobPayload) co
 		ctx = skill.WithChatID(ctx, p.DeliveryChatID)
 	}
 	ctx = agent.WithCurrentTime(ctx, formatNow(p.Timezone))
-	return ctx
+	return storage.WithModelHistory(ctx, "")
 }
 
 // wakeGateSkips runs the cheap pre-check and reports whether the run should skip.
-func (h *AgentJobHandler) wakeGateSkips(ctx context.Context, p agentJobPayload, memoryBlock string) bool {
+func (h *AgentJobHandler) wakeGateSkips(ctx context.Context, p agentJobPayload) bool {
 	prompt := "You are a gate deciding whether a scheduled task is worth running right now.\n"
-	if memoryBlock != "" {
-		prompt += memoryBlock + "\n"
-	}
+
 	prompt += "Condition to evaluate: " + p.WakeGatePrompt +
 		"\n\nAnswer with exactly RUN if the task should run now, or SKIP if it should be skipped this time."
 
@@ -371,37 +360,6 @@ func (h *AgentJobHandler) wakeGateSkips(ctx context.Context, p agentJobPayload, 
 	}
 	answer := strings.ToUpper(strings.TrimSpace(resp.Content))
 	return strings.Contains(answer, wakeGateSkipSentinel) && !strings.Contains(answer, "RUN")
-}
-
-// loadUserMemory builds a compact context block from the user's recent facts and
-// insights, for prompt grounding (kept small; prepended to the Task, not the
-// rune-clamped system prompt).
-func (h *AgentJobHandler) loadUserMemory(ctx context.Context, userID string) string {
-	facts, err := h.store.GetRecentFactsByUser(ctx, userID, 15)
-	if err != nil {
-		facts = nil
-	}
-	insights, err := h.store.GetRecentInsightsByUser(ctx, userID, 5)
-	if err != nil {
-		insights = nil
-	}
-	if len(facts) == 0 && len(insights) == 0 {
-		return ""
-	}
-	var b strings.Builder
-	if len(facts) > 0 {
-		b.WriteString("## Known facts about the user\n")
-		for i := range facts {
-			fmt.Fprintf(&b, "- %s\n", strings.TrimSpace(facts[i].Content))
-		}
-	}
-	if len(insights) > 0 {
-		b.WriteString("## Recent insights\n")
-		for i := range insights {
-			fmt.Fprintf(&b, "- %s\n", strings.TrimSpace(insights[i].Content))
-		}
-	}
-	return strings.TrimSpace(b.String())
 }
 
 // formatNow renders the current time in the given IANA timezone (UTC fallback)

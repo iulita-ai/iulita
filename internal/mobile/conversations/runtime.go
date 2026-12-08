@@ -172,7 +172,7 @@ func (r *Repository) fence(ctx context.Context, tx *repoTx, f Fence) error {
 		return err
 	}
 	var n int
-	err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM mobile_turns t JOIN mobile_conversations c ON c.owner_id=t.owner_id AND c.id=t.conversation_id JOIN users u ON u.id=t.owner_id WHERE t.owner_id=? AND t.conversation_id=? AND t.id=? AND t.generation=? AND c.generation=t.generation AND t.processing_epoch=? AND t.state IN ('running','awaiting_prompt') AND t.cancellation_requested=0 AND u.disabled=0`, f.OwnerID, f.ConversationID, f.TurnID, f.Generation, f.ProcessingEpoch).Scan(&n)
+	err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM mobile_turns t JOIN mobile_conversations c ON c.owner_id=t.owner_id AND c.id=t.conversation_id JOIN users u ON u.id=t.owner_id WHERE t.owner_id=? AND t.conversation_id=? AND t.id=? AND t.generation=? AND c.generation=t.generation AND t.processing_epoch=? AND t.state IN ('running','awaiting_prompt') AND t.cancellation_requested=0 AND u.disabled=0 AND (t.memory_mode!='account' OR c.memory_mode='account')`, f.OwnerID, f.ConversationID, f.TurnID, f.Generation, f.ProcessingEpoch).Scan(&n)
 	if err != nil {
 		return err
 	}
@@ -354,19 +354,20 @@ func (r *Repository) ContextFor(ctx context.Context, f Fence) ([]Message, string
 		return nil, "", checkErr15
 	}
 	var seq uint64
-	var input string
-	err = tx.QueryRowContext(ctx, `SELECT t.turn_seq,m.text FROM mobile_turns t JOIN mobile_messages m ON m.id=t.input_message_id AND m.owner_id=t.owner_id AND m.conversation_id=t.conversation_id WHERE t.owner_id=? AND t.conversation_id=? AND t.id=? AND m.generation=?`, f.OwnerID, f.ConversationID, f.TurnID, f.Generation).Scan(&seq, &input)
+	var input, memoryMode string
+	err = tx.QueryRowContext(ctx, `SELECT t.turn_seq,m.text,t.memory_mode FROM mobile_turns t JOIN mobile_messages m ON m.id=t.input_message_id AND m.owner_id=t.owner_id AND m.conversation_id=t.conversation_id WHERE t.owner_id=? AND t.conversation_id=? AND t.id=? AND m.generation=?`, f.OwnerID, f.ConversationID, f.TurnID, f.Generation).Scan(&seq, &input, &memoryMode)
 	if err != nil {
 		return nil, "", err
 	}
-	join := "JOIN"
-	completed := "t.state='completed'"
-	if r.browser {
-		join = "LEFT JOIN"
-		completed = "(t.state='completed' OR EXISTS(SELECT 1 FROM web_legacy_messages legacy WHERE legacy.message_id=m.id AND legacy.owner_id=m.owner_id))"
-	}
-	query := `SELECT m.id,m.turn_id,m.turn_seq,m.message_seq,m.role,m.text,m.created_at FROM mobile_messages m ` + join + ` mobile_turns t ON t.id=m.turn_id AND t.owner_id=m.owner_id AND t.conversation_id=m.conversation_id WHERE m.owner_id=? AND m.conversation_id=? AND m.generation=? AND m.turn_seq<? AND ` + completed + ` ORDER BY m.turn_seq DESC,m.message_seq DESC LIMIT 100`
-	rows, err := tx.QueryContext(ctx, query, f.OwnerID, f.ConversationID, f.Generation, seq)
+	// Only turns admitted under the safe memory boundary are eligible for
+	// replay. Older replies and imported transcripts remain visible in the UI.
+	query := `SELECT m.id,m.turn_id,m.turn_seq,m.message_seq,m.role,m.text,m.created_at FROM mobile_messages m
+	 JOIN mobile_turns t ON t.id=m.turn_id AND t.owner_id=m.owner_id AND t.conversation_id=m.conversation_id
+	 WHERE m.owner_id=? AND m.conversation_id=? AND m.generation=? AND m.turn_seq<? AND t.state='completed'
+	 AND json_extract(t.policy_snapshot,'$.MemoryBoundary')=1 AND COALESCE(json_extract(t.policy_snapshot,'$.PrivateProfileReply'),0)=0
+	 AND (?='account' OR t.memory_mode='isolated')
+	 ORDER BY m.turn_seq DESC,m.message_seq DESC LIMIT 100`
+	rows, err := tx.QueryContext(ctx, query, f.OwnerID, f.ConversationID, f.Generation, seq, memoryMode)
 	if err != nil {
 		return nil, "", err
 	}

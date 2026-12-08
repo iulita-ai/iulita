@@ -261,6 +261,7 @@ func (c *Channel) processMessage(ctx context.Context, conn *websocket.Conn, msg 
 		return
 	}
 	msg.ChannelType = "web"
+	msg.ProfileTextEligible = true
 	msg.ProvenPrivateRoute = msg.ResolvedUserID != "" && msg.ChatID == "web:"+msg.ResolvedUserID
 	ctx, request := channel.BeginDiagnosticRequest(ctx, c.diagnostics, msg)
 	ctx, reply := channel.WithReplyIdentity(ctx)

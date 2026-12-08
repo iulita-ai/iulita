@@ -89,6 +89,19 @@ func (s *Store) DeleteUser(ctx context.Context, id string) error {
 				return e
 			}
 		}
+		for _, query := range []string{
+			`DELETE FROM profile_legacy_sources WHERE owner_id=?`,
+			`DELETE FROM profile_inputs WHERE owner_id=?`,
+			`DELETE FROM profile_backfill WHERE owner_id=?`,
+			`DELETE FROM profile_scopes WHERE owner_id=?`,
+			`DELETE FROM profile_decisions WHERE owner_id=?`,
+			`DELETE FROM workflow_lessons WHERE owner_id=?`,
+			`DELETE FROM personal_memory_blocked_owners WHERE owner_id=?`,
+		} {
+			if _, err := tx.ExecContext(ctx, query, id); err != nil {
+				return err
+			}
+		}
 		_, e = tx.NewDelete().Model((*domain.User)(nil)).Where("id = ?", id).Exec(ctx)
 		return e
 	})

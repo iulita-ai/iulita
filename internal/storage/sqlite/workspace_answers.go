@@ -9,6 +9,7 @@ import (
 	"github.com/uptrace/bun"
 
 	"github.com/iulita-ai/iulita/internal/domain"
+	"github.com/iulita-ai/iulita/internal/storage"
 )
 
 // ErrWorkspaceAnswerOwner reports that the account cannot currently save a workspace answer.
@@ -20,6 +21,13 @@ var ErrWorkspaceAnswerOwner = errors.New("workspace account is unavailable")
 func (s *Store) SaveWorkspaceAnswer(ctx context.Context, owner, conversation, message, text string, epoch uint64) (int64, error) {
 	var factID int64
 	err := s.runWriteTransaction(ctx, func(ctx context.Context, tx bun.IDB) error {
+		var allowed bool
+		if err := tx.QueryRowContext(ctx, storage.PersonalMemoryOwnerSQL, owner, owner).Scan(&allowed); err != nil {
+			return err
+		}
+		if !allowed {
+			return ErrWorkspaceAnswerOwner
+		}
 		var active bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND security_epoch=? AND disabled=0 AND must_change_pass=0)`, owner, epoch).Scan(&active); err != nil {
 			return err

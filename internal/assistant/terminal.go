@@ -12,8 +12,10 @@ import (
 	"github.com/iulita-ai/iulita/internal/eventbus"
 	"github.com/iulita-ai/iulita/internal/i18n"
 	"github.com/iulita-ai/iulita/internal/llm"
+	"github.com/iulita-ai/iulita/internal/profile"
 	"github.com/iulita-ai/iulita/internal/security"
 	"github.com/iulita-ai/iulita/internal/skill"
+	"github.com/iulita-ai/iulita/internal/storage"
 )
 
 type approvedToolKey struct{}
@@ -108,7 +110,17 @@ func (a *Assistant) finalizeResponse(ctx context.Context, chatID, userID, respon
 	if !immutable {
 		a.maybeEnqueueSkillReview(saveCtx, chatID, userID, iterations, id, summarizeToolExchanges(exchanges))
 	}
-	if hasToolCall(exchanges, "remember") {
+	if !immutable && iterations >= 3 && id > 0 {
+		owner, _ := storage.ModelHistoryOwner(ctx)
+		if writer, ok := a.store.(interface {
+			RecordWorkflowLesson(context.Context, string, string, int64) error
+		}); ok && owner != "" && hasFailedToolExchange(exchanges) {
+			if err := writer.RecordWorkflowLesson(saveCtx, owner, chatID, id); err != nil {
+				a.logger.Warn("workflow lesson unavailable")
+			}
+		}
+	}
+	if profile.PrivateResponse(ctx) || hasToolCall(exchanges, "remember") {
 		a.notifyStatus(saveCtx, chatID, channel.StatusEvent{Type: "skip_bookmark"})
 	}
 	if a.bus != nil {
@@ -187,6 +199,17 @@ func explicitTranslationText(text string) bool {
 		if strings.HasPrefix(text, prefix) {
 			rest := strings.TrimPrefix(text, prefix)
 			if rest == "" || strings.HasPrefix(rest, " ") || strings.HasPrefix(rest, ":") || prefix == "翻译" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasFailedToolExchange(exchanges []llm.ToolExchange) bool {
+	for _, exchange := range exchanges {
+		for _, result := range exchange.Results {
+			if result.IsError {
 				return true
 			}
 		}

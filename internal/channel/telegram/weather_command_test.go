@@ -249,9 +249,7 @@ func TestForwardedLocationCannotBecomeOwnerAssertion(t *testing.T) {
 			c, s, _ := memoryCommandFixture(t)
 			ctx := context.Background()
 			m, msg := memoryCommandMessage(t, c, 77)
-			if err := s.CreateUser(ctx, &domain.User{ID: msg.ResolvedUserID, Username: "owner"}); err != nil {
-				t.Fatal(err)
-			}
+
 			if err := s.SaveFact(ctx, &domain.Fact{UserID: msg.ResolvedUserID, SourceType: "user", Content: "I live in Berlin", CreatedAt: time.Now().Add(-time.Hour)}); err != nil {
 				t.Fatal(err)
 			}
@@ -405,13 +403,16 @@ func TestWeatherCommandUsesActualSharedLocationMarkers(t *testing.T) {
 	if err := i18n.Init(); err != nil {
 		t.Fatal(err)
 	}
-	s, err := sqlite.New(":memory:")
-	if err != nil {
-		t.Fatal(err)
+	s, openErr := sqlite.New(":memory:")
+	if openErr != nil {
+		t.Fatal(openErr)
 	}
 	defer s.Close()
 	ctx := context.Background()
-	if err = s.RunMigrations(ctx); err != nil {
+	if migrationErr := s.RunMigrations(ctx); migrationErr != nil {
+		t.Fatal(migrationErr)
+	}
+	if err := s.CreateUser(ctx, &domain.User{ID: "alice", Username: "alice", PasswordHash: "fixture"}); err != nil {
 		t.Fatal(err)
 	}
 	for _, tag := range i18n.SupportedLanguages {
@@ -423,7 +424,7 @@ func TestWeatherCommandUsesActualSharedLocationMarkers(t *testing.T) {
 			{Latitude: 52.5, Longitude: 13.4, Title: "Gate", Address: "Main street"},
 		} {
 			conversation := fmt.Sprintf("pin-%s-%d", tag, variant)
-			if err = s.SaveMessage(ctx, &domain.ChatMessage{ChatID: conversation, UserID: "alice", Role: domain.RoleUser, Content: formatLocationText(tag, &loc), CreatedAt: time.Now().Add(-time.Minute)}); err != nil {
+			if err := s.SaveMessage(ctx, &domain.ChatMessage{ChatID: conversation, UserID: "alice", Role: domain.RoleUser, Content: formatLocationText(tag, &loc), CreatedAt: time.Now().Add(-time.Minute)}); err != nil {
 				t.Fatal(err)
 			}
 			got, e := weatherSkill.New(s, nil, nil).ResolveCommandLocation(ctx, "alice", conversation)

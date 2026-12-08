@@ -58,7 +58,6 @@ func deletionAssistant(t *testing.T, p llm.Provider) (*Assistant, *deletionRepos
 	a := newTestAssistant(t, p)
 	s := &deletionRepository{Repository: a.store, deleted: map[string]bool{}}
 	a.store = s
-	a.techAnalyzer = NewTechFactAnalyzer(s, a.logger)
 	t.Cleanup(a.Shutdown)
 	return a, s
 }
@@ -353,37 +352,5 @@ func TestDeletionCancelsQueuedConversationBeforeHeldLaneReleases(t *testing.T) {
 	waitDeletedResult(t, first)
 	if calls.Load() != 1 {
 		t.Fatal("queued operation reached provider")
-	}
-}
-
-type deletionEmbedding struct{ started, release chan struct{} }
-
-func (*deletionEmbedding) Dimensions() int { return 1 }
-func (e *deletionEmbedding) Embed(context.Context, []string) ([][]float32, error) {
-	close(e.started)
-	<-e.release
-	return [][]float32{{1}}, nil
-}
-func TestDeletionAfterUncooperativeEmbeddingPreventsConversationModel(t *testing.T) {
-	var calls atomic.Int64
-	p := &funcProvider{fn: func(context.Context, llm.Request) (llm.Response, error) {
-		calls.Add(1)
-		return llm.Response{Content: "must not run"}, nil
-	}}
-	a, s := deletionAssistant(t, p)
-	embedding := &deletionEmbedding{started: make(chan struct{}), release: make(chan struct{})}
-	a.SetEmbedding(embedding, 0.5)
-	done := make(chan error, 1)
-	go func() {
-		_, err := a.HandleMessage(context.Background(), topicMsg("tgconv:embedding-delete", "search meaningful history"))
-		done <- err
-	}()
-	waitSignal(t, embedding.started)
-	s.remove(t, "tgconv:embedding-delete")
-	_ = a.CancelConversation(context.Background(), "tgconv:embedding-delete")
-	close(embedding.release)
-	waitDeletedResult(t, done)
-	if calls.Load() != 0 {
-		t.Fatal("late embedding admitted a model call")
 	}
 }

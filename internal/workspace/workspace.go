@@ -131,6 +131,8 @@ func Open(ctx context.Context, path string, accounts browseroauth.UserReader, mo
 		runner.BrowserInstructions = registry.BrowserInstructions
 	}
 	runner.AccountMemory = browseroauth.PasswordAccounts{Users: accounts}
+	runner.PersonalProfile = (browseroauth.PasswordAccounts{Users: accounts}).ConfigurePersonalProfile("workspace", repo.ReadProfileSource, repo.ProfileHistory)
+
 	runner.VerifyAuthority = func(ctx context.Context, authority engine.Authority) error {
 		if authority.PrincipalType != principal || authority.OwnerID == "" || authority.OwnerEpoch == 0 || authority.FamilyID == "" ||
 			time.Now().Unix() >= authority.AuthTime {

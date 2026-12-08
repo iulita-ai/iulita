@@ -180,7 +180,7 @@ func (f savedMemoryFunc) ReadSavedMemory(ctx context.Context, owner string) (str
 	return f(ctx, owner)
 }
 
-func TestSavedMemoryFrozenOnlyForExplicitAccountMode(t *testing.T) {
+func TestSavedMemoryReadAtDispatchOnlyForExplicitAccountMode(t *testing.T) {
 	const canary = "ACCOUNT_KNOWLEDGE_CANARY"
 	var reads atomic.Int32
 	p := providerFunc(func(_ context.Context, r llm.Request) (llm.Response, error) {
@@ -188,7 +188,7 @@ func TestSavedMemoryFrozenOnlyForExplicitAccountMode(t *testing.T) {
 			t.Fatal("isolated memory leak")
 		}
 		if r.Message == "account" && !strings.Contains(r.SystemPrompt, canary) {
-			t.Fatal("accepted knowledge snapshot changed")
+			t.Fatal("active account memory was missing")
 		}
 		return llm.Response{Content: "safe answer"}, nil
 	})
@@ -204,13 +204,12 @@ func TestSavedMemoryFrozenOnlyForExplicitAccountMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	accepted(t, e, owner, account.ID, "account")
-	e.AccountMemory = savedMemoryFunc(func(context.Context, string) (string, error) {
-		t.Fatal("memory reloaded after acceptance")
-		return "", nil
-	})
+	if reads.Load() != 0 {
+		t.Fatal("account memory captured at admission")
+	}
 	runOne(t, e, owner)
 	if reads.Load() != 1 {
-		t.Fatal("account knowledge not captured once")
+		t.Fatal("account knowledge not read at dispatch")
 	}
 }
 

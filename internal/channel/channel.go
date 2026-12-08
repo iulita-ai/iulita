@@ -64,24 +64,25 @@ type IncomingMessage struct {
 	SourceDiagnostics []*DiagnosticRequest `json:"-"`
 	ChannelType       string
 	// ProvenPrivateRoute is set by a trusted transport adapter after identity validation.
-	ProvenPrivateRoute bool
-	Quote              *QuoteContext
-	ChatID             string
-	UserID             string // platform-specific user ID (e.g., Telegram user_id)
-	ResolvedUserID     string // iulita user UUID (set after user resolution)
-	ChannelInstanceID  string // channel instance slug (e.g., "tg-config")
-	UserName           string
-	Text               string
-	LanguageCode       string               // IETF language tag from the channel (e.g. "ru", "en")
-	Locale             string               // channel-stored locale preference (BCP-47, e.g. "ru", "en")
-	Images             []ImageAttachment    // nil for text-only messages
-	Documents          []DocumentAttachment // nil for messages without files
-	Audio              []AudioAttachment    // nil for messages without voice/audio
-	Locations          []LocationAttachment // nil for messages without a shared location
-	ClientMessageID    string               // Optional stable request ID for private web commands.
-	MessageID          int                  // platform-specific message ID for reply threading
-	RelatedMessageIDs  []int                // source IDs retained when a transport merges a burst
-	Caps               ChannelCaps          // capabilities of the originating channel
+	ProvenPrivateRoute  bool
+	ProfileTextEligible bool // Native, authored text without forwarded or quoted content.
+	Quote               *QuoteContext
+	ChatID              string
+	UserID              string // platform-specific user ID (e.g., Telegram user_id)
+	ResolvedUserID      string // iulita user UUID (set after user resolution)
+	ChannelInstanceID   string // channel instance slug (e.g., "tg-config")
+	UserName            string
+	Text                string
+	LanguageCode        string               // IETF language tag from the channel (e.g. "ru", "en")
+	Locale              string               // channel-stored locale preference (BCP-47, e.g. "ru", "en")
+	Images              []ImageAttachment    // nil for text-only messages
+	Documents           []DocumentAttachment // nil for messages without files
+	Audio               []AudioAttachment    // nil for messages without voice/audio
+	Locations           []LocationAttachment // nil for messages without a shared location
+	ClientMessageID     string               // Optional stable request ID for private web commands.
+	MessageID           int                  // platform-specific message ID for reply threading
+	RelatedMessageIDs   []int                // source IDs retained when a transport merges a burst
+	Caps                ChannelCaps          // capabilities of the originating channel
 }
 
 // MessageHandler is a callback invoked for each incoming message.

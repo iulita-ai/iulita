@@ -14,6 +14,7 @@ import (
 
 	"github.com/iulita-ai/iulita/internal/channel"
 	"github.com/iulita-ai/iulita/internal/i18n"
+	"github.com/iulita-ai/iulita/internal/storage"
 	"github.com/iulita-ai/iulita/internal/version"
 )
 
@@ -412,7 +413,7 @@ func (m *tuiModel) sendToAssistant(text string) tea.Cmd {
 // runCompact dispatches the compact operation in a goroutine to avoid blocking the TUI.
 func (m *tuiModel) runCompact() tea.Cmd {
 	compactFn := m.compactFn
-	ctx := m.ctx
+	ctx := storage.WithModelHistory(m.ctx, m.userID)
 	chatID := m.chatID
 	return func() tea.Msg {
 		removed, err := compactFn(ctx, chatID)

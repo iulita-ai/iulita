@@ -236,7 +236,7 @@ func TestInsightGenerateHandler_RouteHintCheap(t *testing.T) {
 	}
 	handler := NewInsightGenerateHandler(store, seqProvider, cfg, zap.NewNop())
 
-	payload, _ := json.Marshal(insightPayload{ChatID: "chat1"})
+	payload, _ := json.Marshal(insightPayload{UserID: "owner"})
 	_, err := handler.Handle(context.Background(), string(payload))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
