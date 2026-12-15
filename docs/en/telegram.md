@@ -15,6 +15,12 @@ This guide describes the Telegram Bot API 10.4 integration in the current source
 
 Individual previews: [weather, light](/screenshots/telegram/weather-light-en.png), [weather, dark](/screenshots/telegram/weather-dark-en.png), [day, light](/screenshots/telegram/day-light-en.png), [day, dark](/screenshots/telegram/day-dark-en.png), [shared result, light](/screenshots/telegram/public-light-en.png), [shared result, dark](/screenshots/telegram/public-dark-en.png).
 
+## Connection recovery
+
+Iulita automatically retries the `getMe` and `getWebhookInfo` startup checks after timeouts and temporary Telegram errors. The delay increases from one second to one minute. If Telegram requests a longer wait, Iulita honors that delay. You can leave the application running.
+
+For an invalid token or an active webhook, correct the settings and re-enable the channel. Disabling a channel cancels pending retries. Retrying a startup check does not resend messages.
+
 ## Bot profile photo
 
 To apply bundled owl updates to one production bot, set `IULITA_TELEGRAM_BRANDED_AVATAR_USERNAME` to its canonical Telegram username and restart Iulita. The default is empty. Iulita checks the identity returned by Telegram, converts the dashboard PNG to JPEG, and stores the bundled image version in SQLite. A photo chosen in the dashboard takes precedence until the bundled image changes. If an upload loses its acknowledgement, check the bot profile and use the dashboard photo picker to retry. The upload reservation expires after one minute.

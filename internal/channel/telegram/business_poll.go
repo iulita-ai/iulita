@@ -11,12 +11,50 @@ import (
 	"github.com/go-telegram/bot/models"
 	"github.com/google/uuid"
 	business "github.com/iulita-ai/iulita/internal/telegrambusiness"
+	"go.uber.org/zap"
 )
 
 // SetBusinessPollRepository installs durable intake before polling starts.
 func (c *Channel) SetBusinessPollRepository(repo business.PollRepository) { c.businessPoll = repo }
 
+// Verify that polling is allowed before taking a lease. Only the read-only
+// preflight is retried here, never a business action or an ownership conflict.
+func (c *Channel) waitForWebhookCheck(ctx context.Context) error {
+	for attempt := 0; ctx.Err() == nil; attempt++ {
+		var webhook struct {
+			URL *string `json:"url"`
+		}
+		err := readBotMetadata(ctx, c.http, c.bot.Token(), c.testEnvironment, "getWebhookInfo", &webhook)
+		if err == nil {
+			if webhook.URL == nil || *webhook.URL != "" {
+				return business.ErrDenied
+			}
+			if attempt > 0 && c.logger != nil {
+				c.logger.Info("Telegram webhook check recovered", zap.Int("attempts", attempt+1))
+			}
+			return nil
+		}
+		minimum, retry := RetryableIdentityError(err)
+		if !retry || ctx.Err() != nil {
+			return err
+		}
+		delay := RetryDelay(attempt, minimum)
+		if c.logger != nil {
+			c.logger.Warn("Telegram webhook check failed, retrying", zap.Duration("delay", delay), zap.Error(err))
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+	return ctx.Err()
+}
+
 func (c *Channel) pollBusinessUpdates(ctx context.Context, dispatch func(models.Update)) error {
+	if err := c.waitForWebhookCheck(ctx); err != nil {
+		return err
+	}
 	repo := c.businessPoll
 	if c.businessWork == nil {
 		c.businessWork = &businessWorkQueue{generation: c.businessGeneration, active: make(map[business.Scope]*businessQueuedWork)}
@@ -29,15 +67,6 @@ func (c *Channel) pollBusinessUpdates(ctx context.Context, dispatch func(models.
 			c.logger.Warn("Telegram account poll lease release failed")
 		}
 	}()
-	var webhook struct {
-		URL string `json:"url"`
-	}
-	if checkErr := c.businessCall(ctx, "getWebhookInfo", nil, &webhook); checkErr != nil {
-		return checkErr
-	}
-	if webhook.URL != "" {
-		return business.ErrDenied
-	}
 	for ctx.Err() == nil {
 		owned, err := repo.AcquireTelegramBusinessPoll(ctx, c.instanceID, c.botID, lease, time.Now().UTC(), 2*time.Minute)
 		if err != nil {

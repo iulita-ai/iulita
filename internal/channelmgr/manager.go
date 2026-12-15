@@ -148,6 +148,8 @@ type Manager struct {
 	diagnostics       *diagnostics.Service
 	mu                sync.RWMutex
 	running           map[string]*ManagedChannel // instanceID → running channel
+	connecting        map[string]*ManagedChannel // Telegram identity checks, never exposed to senders
+	stopping          bool
 
 	workspaceDelivery  func(context.Context, string, string) (diagnostics.Result, error)
 	store              storage.Repository
@@ -197,6 +199,7 @@ func New(cfg Config) *Manager {
 	client, clientErr := telegram.NewHTTPClient(cfg.HTTPClient, cfg.TelegramProxyURL)
 	return &Manager{
 		running:                 make(map[string]*ManagedChannel),
+		connecting:              make(map[string]*ManagedChannel),
 		store:                   cfg.Store,
 		cfgStore:                cfg.CfgStore,
 		credentialResolver:      cfg.CredentialResolver,
@@ -224,7 +227,7 @@ func New(cfg Config) *Manager {
 // SetDiagnostics attaches per-request observation before channel instances start.
 func (m *Manager) SetDiagnostics(service *diagnostics.Service) { m.diagnostics = service }
 
-// HandleCredentialChanged restarts any running dashboard-sourced channel that has a credential binding.
+// HandleCredentialChanged restarts running or connecting dashboard channels with a credential binding.
 // Called as an eventbus handler when a credential is rotated/updated.
 func (m *Manager) HandleCredentialChanged() {
 	if m.credentialResolver == nil {
@@ -232,7 +235,7 @@ func (m *Manager) HandleCredentialChanged() {
 	}
 	m.mu.RLock()
 	var candidates []domain.ChannelInstance
-	for _, mc := range m.running {
+	for _, mc := range m.trackedLocked() {
 		if mc.Instance.Source == domain.ChannelSourceDashboard {
 			candidates = append(candidates, mc.Instance)
 		}
@@ -297,25 +300,25 @@ func (m *Manager) SetConsoleOnExit(fn func()) {
 }
 
 // UpdateConfigToken atomically updates the token used for config-sourced Telegram instances
-// and restarts all running config-sourced Telegram channels with the new token.
-// If token is empty, running config-sourced Telegram channels are stopped.
+// and restarts running or connecting config-sourced Telegram channels.
+// Removing a token also cancels an outstanding identity check.
 func (m *Manager) UpdateConfigToken(token string) {
 	m.configTokenMu.Lock()
 	m.configToken = token
 	ctx := m.startCtx
 	m.configTokenMu.Unlock()
 
-	if ctx == nil || m.handler == nil {
+	if ctx == nil || m.messageHandler() == nil {
 		return // not yet started; StartAll will pick up configToken
 	}
 	if ctx.Err() != nil {
 		return // shutting down, don't restart channels
 	}
 
-	// Find running config-sourced Telegram instances.
+	// Include pending identities so no attempt retains the previous token.
 	m.mu.RLock()
 	var toRestart []domain.ChannelInstance
-	for _, mc := range m.running {
+	for _, mc := range m.trackedLocked() {
 		if mc.Instance.Source == domain.ChannelSourceConfig &&
 			mc.Instance.Type == domain.ChannelTypeTelegram {
 			toRestart = append(toRestart, mc.Instance)
@@ -385,8 +388,8 @@ func (m *Manager) GetConsole() *consolech.Channel {
 // StartAll loads all enabled channel instances from the DB and starts each in a goroutine.
 // Returns immediately; use StopAll to wait for all channels to finish.
 func (m *Manager) StartAll(ctx context.Context, handler channel.MessageHandler) error {
-	m.handler = handler
 	m.configTokenMu.Lock()
+	m.handler = handler
 	m.startCtx = ctx
 	m.configTokenMu.Unlock()
 
@@ -395,7 +398,6 @@ func (m *Manager) StartAll(ctx context.Context, handler channel.MessageHandler) 
 		return fmt.Errorf("loading channel instances: %w", err)
 	}
 
-	started := 0
 	for _, inst := range instances {
 		if !inst.Enabled {
 			continue
@@ -409,28 +411,33 @@ func (m *Manager) StartAll(ctx context.Context, handler channel.MessageHandler) 
 			m.logger.Error("failed to start channel instance",
 				zap.String("id", inst.ID), zap.Error(err))
 			// Continue starting other instances rather than aborting.
-		} else {
-			started++
 		}
 	}
 
-	m.logger.Info("channel manager started", zap.Int("channels", started))
+	m.mu.RLock()
+	started, connecting := len(m.running), len(m.connecting)
+	m.mu.RUnlock()
+	m.logger.Info("channel manager started", zap.Int("channels", started), zap.Int("connecting", connecting))
 	return nil
 }
 
 // StopAll stops all running channel instances and waits for them to finish.
 func (m *Manager) StopAll() {
-	m.mu.RLock()
-	ids := make([]string, 0, len(m.running))
-	for id := range m.running {
-		ids = append(ids, id)
-	}
-	m.mu.RUnlock()
+	m.mu.Lock()
+	m.stopping = true
+	all := m.trackedLocked()
+	m.mu.Unlock()
 
-	for _, id := range ids {
-		m.StopInstance(id)
+	for _, mc := range all {
+		m.StopInstance(mc.Instance.ID)
 	}
 	m.wg.Wait()
+}
+
+func (m *Manager) messageHandler() channel.MessageHandler {
+	m.configTokenMu.RLock()
+	defer m.configTokenMu.RUnlock()
+	return m.handler
 }
 
 // AddInstance starts a newly created channel instance at runtime.
@@ -442,7 +449,7 @@ func (m *Manager) AddInstance(ctx context.Context, instance domain.ChannelInstan
 	if !m.isSupportedType(instance.Type) {
 		return nil
 	}
-	if m.handler == nil {
+	if m.messageHandler() == nil {
 		return fmt.Errorf("channel manager not started; call StartAll first")
 	}
 	return m.startInstance(ctx, instance)
@@ -456,21 +463,18 @@ func (m *Manager) UpdateInstance(ctx context.Context, instance domain.ChannelIns
 		return nil
 	}
 
-	m.mu.RLock()
-	_, isRunning := m.running[instance.ID]
-	m.mu.RUnlock()
-
 	if !instance.Enabled {
-		if isRunning {
-			m.StopInstance(instance.ID)
-		}
+		m.StopInstance(instance.ID)
 		return nil
 	}
 
-	if isRunning {
+	m.mu.RLock()
+	tracked := m.running[instance.ID] != nil || m.connecting[instance.ID] != nil
+	m.mu.RUnlock()
+	if tracked {
 		return m.restartInstance(ctx, instance)
 	}
-	if m.handler == nil {
+	if m.messageHandler() == nil {
 		return nil // manager not yet started; will be picked up on next StartAll
 	}
 	return m.startInstance(ctx, instance)
@@ -483,6 +487,9 @@ func (m *Manager) StopInstance(instanceID string) {
 	mc, ok := m.running[instanceID]
 	if ok {
 		delete(m.running, instanceID)
+	} else {
+		mc, ok = m.connecting[instanceID]
+		delete(m.connecting, instanceID)
 	}
 	m.mu.Unlock()
 
@@ -833,12 +840,20 @@ func (m *Manager) FiberHandler() fiber.Handler {
 
 func (m *Manager) startInstance(parentCtx context.Context, instance domain.ChannelInstance) error {
 	m.mu.RLock()
-	_, alreadyRunning := m.running[instance.ID]
+	alreadyRunning := m.running[instance.ID] != nil || m.connecting[instance.ID] != nil
 	m.mu.RUnlock()
 	if alreadyRunning {
 		return fmt.Errorf("channel instance %s is already running", instance.ID)
 	}
 
+	if instance.Type == domain.ChannelTypeTelegram {
+		// A dashboard request ends long before its channel should stop.
+		m.configTokenMu.RLock()
+		if m.startCtx != nil {
+			parentCtx = m.startCtx
+		}
+		m.configTokenMu.RUnlock()
+	}
 	instanceCtx, cancel := context.WithCancel(parentCtx)
 	done := make(chan struct{})
 	mc := &ManagedChannel{
@@ -852,33 +867,7 @@ func (m *Manager) startInstance(parentCtx context.Context, instance domain.Chann
 
 	switch instance.Type {
 	case domain.ChannelTypeTelegram:
-		tg, err := m.createTelegramChannel(instance)
-		if err != nil {
-			cancel()
-			return fmt.Errorf("creating telegram channel for %s: %w", instance.ID, err)
-		}
-		tg.SetInstanceID(instance.ID)
-		tg.SetDiagnostics(m.diagnostics)
-		tg.SetUserResolver(m.userResolver)
-		tg.SetStore(m.store)
-		tg.SetBusinessService(m.business)
-		tg.SetBusinessPollRepository(m.businessPoll)
-		tg.SetBusinessRuntimeGuard(m.BusinessGeneration)
-		if err := tg.FenceBusinessRuntime(instanceCtx); err != nil {
-			cancel()
-			return fmt.Errorf("fencing Telegram account runtime: %w", err)
-		}
-		if m.transcriber != nil {
-			tg.SetTranscriber(m.transcriber)
-		}
-		if m.commandRegistrar != nil {
-			m.commandRegistrar(tg)
-		}
-		if m.bookmarkSvc != nil {
-			tg.SetBookmarkService(m.bookmarkSvc)
-		}
-		mc.tg = tg
-		startFn = tg.Start
+		return m.startTelegram(mc)
 
 	case domain.ChannelTypeWeb:
 		web := webchat.New(m.logger)
@@ -944,7 +933,22 @@ func (m *Manager) startInstance(parentCtx context.Context, instance domain.Chann
 		return fmt.Errorf("unsupported channel type %q for instance %s", instance.Type, instance.ID)
 	}
 
+	return m.activate(mc, startFn)
+}
+
+func (m *Manager) activate(mc *ManagedChannel, startFn func(context.Context, channel.MessageHandler) error) error {
+	instance, instanceCtx, cancel, done := mc.Instance, mc.runtimeContext, mc.cancel, mc.done
 	m.mu.Lock()
+	if m.stopping || instanceCtx.Err() != nil || (mc.tg != nil && m.connecting[instance.ID] != mc) {
+		m.mu.Unlock()
+		cancel()
+		return context.Canceled
+	}
+	if m.running[instance.ID] != nil || (mc.tg == nil && m.connecting[instance.ID] != nil) {
+		m.mu.Unlock()
+		cancel()
+		return fmt.Errorf("channel instance %s is already running", instance.ID)
+	}
 	if mc.tg != nil && mc.tg.SecretaryPollingEnabled() {
 		for _, existing := range m.running {
 			if existing.tg != nil && existing.tg.SecretaryPollingEnabled() && existing.tg.BusinessBotID() == mc.tg.BusinessBotID() {
@@ -954,26 +958,32 @@ func (m *Manager) startInstance(parentCtx context.Context, instance domain.Chann
 			}
 		}
 	}
+	if mc.tg != nil {
+		mc.tg.SetTranscriber(m.transcriber)
+		delete(m.connecting, instance.ID)
+	}
 	m.running[instance.ID] = mc
+	m.wg.Add(1)
 	m.mu.Unlock()
 	m.recomputeSlackWrite() // a newly-started Slack instance may enable posting
 
 	if mc.tg != nil && m.managesAvatar(mc.tg) {
 		m.wg.Go(func() { m.syncBrandedAvatar(instanceCtx, mc.tg) })
 	}
-	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
 		defer cancel()
 		defer close(done)
 		m.logger.Info("channel instance starting",
 			zap.String("id", instance.ID), zap.String("type", instance.Type))
-		if err := startFn(instanceCtx, m.handler); err != nil && instanceCtx.Err() == nil {
+		if err := startFn(instanceCtx, m.messageHandler()); err != nil && instanceCtx.Err() == nil {
 			m.logger.Error("channel instance error",
 				zap.String("id", instance.ID), zap.Error(err))
 		}
 		m.mu.Lock()
-		delete(m.running, instance.ID)
+		if m.running[instance.ID] == mc {
+			delete(m.running, instance.ID)
+		}
 		m.mu.Unlock()
 		m.recomputeSlackWrite() // an exited instance may disable posting
 		m.logger.Info("channel instance goroutine exited", zap.String("id", instance.ID))
@@ -997,7 +1007,7 @@ func (m *Manager) restartInstance(ctx context.Context, instance domain.ChannelIn
 	return m.startInstance(ctx, instance)
 }
 
-func (m *Manager) createTelegramChannel(instance domain.ChannelInstance) (*telegram.Channel, error) {
+func (m *Manager) createTelegramChannel(ctx context.Context, instance domain.ChannelInstance) (*telegram.Channel, error) {
 	if m.httpClientErr != nil {
 		return nil, m.httpClientErr
 	}
@@ -1048,7 +1058,7 @@ func (m *Manager) createTelegramChannel(instance domain.ChannelInstance) (*teleg
 		// Try credential binding if no embedded token.
 		if token == "" && m.credentialResolver != nil {
 			if val, err := m.credentialResolver.ResolveForConsumer(
-				context.Background(), domain.CredentialConsumerChannelInstance, instance.ID,
+				ctx, domain.CredentialConsumerChannelInstance, instance.ID,
 			); err == nil {
 				token = val
 			}
@@ -1073,11 +1083,7 @@ func (m *Manager) createTelegramChannel(instance domain.ChannelInstance) (*teleg
 	}
 
 	clearFn := telegram.ClearFunc(m.clearFn)
-	factory := telegram.New
-	if testEnvironment {
-		factory = telegram.NewTest
-	}
-	tg, err := factory(token, allowedIDs, clearFn, debounce, m.httpClient, m.logger)
+	tg, err := telegram.NewWithContext(ctx, token, allowedIDs, clearFn, debounce, m.httpClient, m.logger, testEnvironment)
 	if err != nil {
 		return nil, err
 	}
@@ -1085,7 +1091,7 @@ func (m *Manager) createTelegramChannel(instance domain.ChannelInstance) (*teleg
 	// BotFather may promote a secondary username to getMe.Username. Always
 	// discover the numeric bot's complete active-name set to preserve old links
 	// and addressed commands even when no explicit alias config was added.
-	if err := tg.ConfigureAliases(context.Background(), aliases, preferredUsername); err != nil {
+	if err := tg.ConfigureAliases(ctx, aliases, preferredUsername); err != nil {
 		m.logger.Warn("Telegram alias discovery failed; retaining canonical username")
 	}
 

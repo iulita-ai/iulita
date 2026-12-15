@@ -143,14 +143,16 @@ func (c *Channel) RegisterCommand(name, description string, fn CommandFunc) {
 
 // New creates a new Telegram channel.
 func New(token string, allowedIDs []int64, clearFn ClearFunc, debounceWindow time.Duration, httpClient *http.Client, logger *zap.Logger) (*Channel, error) {
-	return newChannel(token, allowedIDs, clearFn, debounceWindow, httpClient, logger, false)
+	return NewWithContext(context.Background(), token, allowedIDs, clearFn, debounceWindow, httpClient, logger, false)
 }
 
 // NewTest uses Telegram's isolated test transport. Never reuse production bot credentials.
 func NewTest(token string, allowedIDs []int64, clearFn ClearFunc, debounceWindow time.Duration, httpClient *http.Client, logger *zap.Logger) (*Channel, error) {
-	return newChannel(token, allowedIDs, clearFn, debounceWindow, httpClient, logger, true)
+	return NewWithContext(context.Background(), token, allowedIDs, clearFn, debounceWindow, httpClient, logger, true)
 }
-func newChannel(token string, allowedIDs []int64, clearFn ClearFunc, debounceWindow time.Duration, httpClient *http.Client, logger *zap.Logger, test bool) (*Channel, error) {
+
+// NewWithContext lets the channel manager cancel an in-flight identity check.
+func NewWithContext(ctx context.Context, token string, allowedIDs []int64, clearFn ClearFunc, debounceWindow time.Duration, httpClient *http.Client, logger *zap.Logger, test bool) (*Channel, error) {
 	client := httpClient
 	if client == nil {
 		client = &http.Client{Timeout: 100 * time.Second}
@@ -196,7 +198,7 @@ func newChannel(token string, allowedIDs []int64, clearFn ClearFunc, debounceWin
 		locLimiter:      ratelimit.New(MaxLocationSendsPerHour, time.Hour),
 		logger:          logger,
 	}
-	identity, err := ReadBotIdentity(context.Background(), client, token, test)
+	identity, err := ReadBotIdentity(ctx, client, token, test)
 	if err != nil {
 		return nil, fmt.Errorf("telegram getMe: %w", err)
 	}
