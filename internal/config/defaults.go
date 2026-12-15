@@ -42,6 +42,7 @@ func DefaultConfig(paths *Paths) *Config {
 			RefreshExpiry: "168h",
 		},
 		Skills: SkillsConfig{
+			MCP: MCPConfig{Enabled: true, AllowedOrigins: []string{"*"}},
 			Web: WebConfig{ExaEnabled: true},
 			Dir: paths.SkillsDir(),
 			Memory: MemoryConfig{

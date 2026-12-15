@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/iulita-ai/iulita/internal/domain"
@@ -14,6 +15,8 @@ import (
 var (
 	// ErrDenied reports missing owner authority without disclosing a foreign record.
 	ErrDenied = errors.New("MCP access denied")
+	// ErrOriginDenied identifies a deployment restriction on an owner's own connection.
+	ErrOriginDenied = fmt.Errorf("MCP origin not allowed: %w", ErrDenied)
 	// ErrInvalid reports rejected input without reflecting private argument values.
 	ErrInvalid = errors.New("invalid MCP request")
 	// ErrUnavailable reports a closed or unavailable admission or transport dependency.
@@ -76,6 +79,7 @@ type Connection struct {
 	Domain          string            `json:"data_domain"`
 	Endpoint        string            `json:"endpoint,omitempty"`
 	Origin          string            `json:"origin,omitempty"`
+	OriginBlocked   bool              `json:"origin_blocked,omitempty"` // Computed for the owner, never used for admission.
 	CatalogIncluded bool              `json:"catalog_included"`
 	CatalogCount    int               `json:"catalog_count"`
 	AllowedCount    int               `json:"allowed_count"`
@@ -98,11 +102,12 @@ type Connection struct {
 // storedConnection explicitly includes secrets only inside the encrypted record.
 type storedConnection struct {
 	Connection
-	DiagnosticEpoch int64             `json:"diagnostic_epoch,omitempty"`
-	Owner           string            `json:"owner"`
-	Secret          string            `json:"secret,omitempty"`
-	SecretHeaders   map[string]string `json:"secret_headers,omitempty"`
-	OAuth           *OAuthBinding     `json:"oauth,omitempty"`
+	CatalogInitialized bool              `json:"catalog_initialized,omitempty"`
+	DiagnosticEpoch    int64             `json:"diagnostic_epoch,omitempty"`
+	Owner              string            `json:"owner"`
+	Secret             string            `json:"secret,omitempty"`
+	SecretHeaders      map[string]string `json:"secret_headers,omitempty"`
+	OAuth              *OAuthBinding     `json:"oauth,omitempty"`
 }
 
 // Draft contains owner-editable, non-secret connection settings.

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -59,7 +60,10 @@ func New(o Options) (*Service, error) {
 		return nil, ErrUnavailable
 	}
 	for _, origin := range o.AllowedOrigins {
-		if _, err := validateEndpoint(origin); err != nil || origin != safeOrigin(origin) {
+		if origin == "*" && len(o.AllowedOrigins) == 1 {
+			continue
+		}
+		if _, err := validateEndpoint(origin); err != nil || origin != safeOrigin(origin) || strings.Contains(origin, "*") {
 			return nil, ErrInvalid
 		}
 	}
@@ -102,6 +106,10 @@ func New(o Options) (*Service, error) {
 			c.OwnerID = c.Owner
 			c.Token = c.Secret
 			c.Headers = c.SecretHeaders
+			// A pre-upgrade catalog can already contain owner decisions.
+			if len(c.Items) > 0 || !c.CheckedAt.IsZero() && c.ErrorCode == "" {
+				c.CatalogInitialized = true
+			}
 			if c.Desired == "enabled" {
 				c.Health = "stopped"
 			}
@@ -267,12 +275,13 @@ func runtimeConnection(c *storedConnection) Connection {
 	return v
 }
 
-func safeConnection(c *storedConnection, detail bool) Connection {
+func (s *Service) safeConnectionLocked(c *storedConnection, detail bool) Connection {
 	v := c.Connection
 	v.OwnerID = ""
 	v.Token = ""
 	v.Headers = nil
 	v.Origin = safeOrigin(c.Endpoint)
+	v.OriginBlocked = c.Transport == "http" && !s.originAllowedLocked(c.Endpoint)
 	v.CatalogIncluded = detail
 	v.CatalogCount = len(c.Items)
 	v.AllowedCount = 0
@@ -305,7 +314,7 @@ func (s *Service) Snapshot(ctx context.Context, sc Scope) (Snapshot, error) {
 	out := Snapshot{StdioEnabled: s.stdioEnabled, Enabled: s.policy.Enabled && !s.broken && !s.closed, Connections: []Connection{}, Executions: []Execution{}}
 	for _, c := range s.connections {
 		if c.Owner == sc.OwnerID && c.Desired != "deleted" {
-			out.Connections = append(out.Connections, safeConnection(c, false))
+			out.Connections = append(out.Connections, s.safeConnectionLocked(c, false))
 		}
 	}
 	for _, x := range s.executions {
@@ -334,7 +343,7 @@ func (s *Service) Connection(ctx context.Context, sc Scope, id string) (Connecti
 	if e != nil {
 		return Connection{}, e
 	}
-	return safeConnection(c, sc.CallerID == "dashboard"), nil
+	return s.safeConnectionLocked(c, sc.CallerID == "dashboard"), nil
 }
 
 // Create saves an owner draft without contacting an external server.
@@ -387,7 +396,7 @@ func (s *Service) Create(ctx context.Context, sc Scope, d Draft) (Connection, er
 		return Connection{}, requestErr
 	}
 	s.connections[c.ID] = c
-	return safeConnection(c, sc.CallerID == "dashboard"), nil
+	return s.safeConnectionLocked(c, sc.CallerID == "dashboard"), nil
 }
 
 // Update is a settings-only operation. Changing destination/domain/transport
@@ -440,11 +449,14 @@ func (s *Service) Update(ctx context.Context, sc Scope, id string, revision int6
 		c.AuthMode = "none"
 		c.AuthState = "none"
 		c.Items = []Item{}
+		c.CatalogInitialized = false
+		c.CheckedAt = time.Time{}
+		c.ErrorCode = ""
 	}
 	if requestErr := s.saveLocked(sc.OwnerID, id, "connection", c, "settings_updated"); requestErr != nil {
 		return Connection{}, requestErr
 	}
-	return safeConnection(c, true), nil
+	return s.safeConnectionLocked(c, true), nil
 }
 
 // SetCredentials never accepts credentials from model-facing adapters.
@@ -574,7 +586,7 @@ func (s *Service) Action(ctx context.Context, sc Scope, id, action string, revis
 			c.Desired = "deleted"
 		}
 		e = s.saveLocked(sc.OwnerID, id, "connection", c, "connection_"+action)
-		v := safeConnection(c, true)
+		v := s.safeConnectionLocked(c, sc.CallerID == "dashboard")
 		s.mu.Unlock()
 		return v, e
 	case "connect", "reconnect", "check", "refresh_catalog":
@@ -648,33 +660,51 @@ func (s *Service) Action(ctx context.Context, sc Scope, id, action string, revis
 	} else {
 		c.Health = "ready"
 		c.ErrorCode = ""
-		for i := range items {
-			for oldIndex := range c.Items {
-				old := &c.Items[oldIndex]
-				if old.ID == items[i].ID && old.Revision == items[i].Revision {
-					items[i].Allowed = old.Allowed
-					items[i].Effect = old.Effect
-				}
-			}
-		}
-		c.Items = items
+		c.mergeCatalog(items)
 	}
 	if requestErr := s.saveLocked(sc.OwnerID, id, "connection", c, "connection_"+action); requestErr != nil {
 		return Connection{}, requestErr
 	}
-	return safeConnection(c, sc.CallerID == "dashboard"), nil
+	return s.safeConnectionLocked(c, sc.CallerID == "dashboard"), nil
 }
-func (s *Service) originAllowedLocked(endpoint string) bool {
-	origin := safeOrigin(endpoint)
-	found := func(values []string) bool {
-		for _, v := range values {
-			if v == origin {
-				return true
-			}
+
+// A server can never grant its own permissions. Only its initial supported
+// catalog gets defaults. A refresh preserves owner decisions on unchanged
+// descriptors and requires review for new or changed ones.
+func (c *storedConnection) mergeCatalog(items []Item) {
+	previous := make(map[string]*Item, len(c.Items))
+	for i := range c.Items {
+		previous[c.Items[i].ID] = &c.Items[i]
+	}
+	for i := range items {
+		it := &items[i]
+		it.Allowed = false
+		if it.ErrorCode != "" {
+			continue
 		}
+		if old := previous[it.ID]; old != nil && old.Revision == it.Revision {
+			it.Allowed, it.Effect = old.Allowed, old.Effect
+		} else if c.Transport == "http" && !c.CatalogInitialized {
+			it.Allowed = true
+		}
+	}
+	// Even an empty catalog counts. Removing and re-adding a capability
+	// must not turn a previous denial back into an implicit grant.
+	c.CatalogInitialized = true
+	c.Items = items
+}
+
+// Wildcard removes the domain restriction only. Endpoint validation and the
+// proxy's per-request public address checks apply to MCP and OAuth alike.
+func (s *Service) originAllowedLocked(endpoint string) bool {
+	if _, err := validateEndpoint(endpoint); err != nil {
 		return false
 	}
-	return found(s.deploymentOrigins) && found(s.policy.AllowedOrigins)
+	origin := safeOrigin(endpoint)
+	allows := func(origins []string) bool {
+		return len(origins) == 1 && origins[0] == "*" || slices.Contains(origins, origin)
+	}
+	return allows(s.deploymentOrigins) && allows(s.policy.AllowedOrigins)
 }
 
 // Review binds an owner access decision to an exact descriptor hash.

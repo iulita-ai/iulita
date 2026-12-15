@@ -1,7 +1,10 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -30,4 +33,31 @@ func TestMCPRejectsMalformedOriginEnvironment(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMCPDefaultsAndExplicitRestrictions(t *testing.T) {
+	paths := testPaths(t)
+	path := filepath.Join(paths.ConfigDir, "mcp.toml")
+	check := func(enabled bool, origins ...string) {
+		t.Helper()
+		cfg, _, _, err := Load(path, paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Skills.MCP.Enabled != enabled || !slices.Equal(cfg.Skills.MCP.AllowedOrigins, origins) {
+			t.Fatalf("got %+v, want enabled=%v origins=%v", cfg.Skills.MCP, enabled, origins)
+		}
+	}
+	check(true, "*")
+	if err := os.WriteFile(path, []byte("[skills.mcp]\nenabled = false\nallowed_origins = []\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	t.Setenv("IULITA_SKILLS_MCP_ENABLED", "true")
+	t.Setenv("IULITA_SKILLS_MCP_ALLOWED_ORIGINS", `["*"]`)
+	check(true, "*")
+	t.Setenv("IULITA_SKILLS_MCP_ALLOWED_ORIGINS", `[]`)
+	check(true)
+	t.Setenv("IULITA_SKILLS_MCP_ENABLED", "false")
+	check(false)
 }

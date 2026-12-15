@@ -64,7 +64,11 @@ func TestConnectionSummaryDoesNotDescribeAnOmittedCatalogAsEmpty(t *testing.T) {
 
 func TestDeploymentOriginsMustBeExactPublicHTTPSOrigins(t *testing.T) {
 	f := fixture(t)
-	for _, origin := range []string{"http://fixture.example", "https://fixture.example/", "https://fixture.example/path", "https://fixture.example?x=y", "https://FIXTURE.example", "https://localhost", "https://127.0.0.1", "https://fixture.example:8443"} {
+	_, err := New(Options{Repository: f.repo, Vault: f.vault, Protocol: f.protocol, LockPath: filepath.Join(t.TempDir(), "mixed.lock"), Enabled: true, AllowedOrigins: []string{"*", "https://fixture.example"}})
+	if !errors.Is(err, ErrInvalid) {
+		t.Fatal("mixed wildcard and exact origins should be rejected", err)
+	}
+	for _, origin := range []string{"https://*.example", "http://fixture.example", "https://fixture.example/", "https://fixture.example/path", "https://fixture.example?x=y", "https://FIXTURE.example", "https://localhost", "https://127.0.0.1", "https://fixture.example:8443"} {
 		t.Run(origin, func(t *testing.T) {
 			service, err := New(Options{Repository: f.s.repo, Vault: f.s.vault, Protocol: f.protocol, LockPath: filepath.Join(t.TempDir(), "origin.lock"), Enabled: true, AllowedOrigins: []string{origin}})
 			if service != nil {

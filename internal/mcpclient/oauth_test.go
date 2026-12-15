@@ -259,3 +259,117 @@ func TestMCPRefreshPersistsPendingBeforeTokenDispatchAndBlocksRestart(t *testing
 		t.Fatalf("pending refresh replayed sends=%d err=%v", sends, err)
 	}
 }
+
+// Simulate deployment restrictions changing without a dashboard policy edit.
+// The saved policy epoch therefore remains the same.
+func setOAuthTestOrigins(s *Service, origins ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.deploymentOrigins = origins
+	s.policy.AllowedOrigins = origins
+}
+
+func beginPublicOAuth(t *testing.T, f fixtureState, c Connection) func() error {
+	t.Helper()
+	setOAuthTestOrigins(f.s, "*")
+	const issuer = "https://auth.fixture.example"
+	target, err := f.s.BeginOAuth(context.Background(), f.sc, c.ID, OAuthStart{
+		ClientID: "public-client", Issuer: issuer, Scopes: "read", Revision: c.Revision,
+	}, "https://iulita.example/api/mcp/oauth/callback", "cookie")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(target)
+	if err != nil || safeOrigin(target) != issuer || u.Query().Get("resource") != c.Endpoint || u.Query().Get("state") == "" {
+		t.Fatal("invalid cross-origin authorization URL")
+	}
+	return func() error {
+		return f.s.FinishOAuth(context.Background(), u.Query().Get("state"), "code", issuer, "cookie")
+	}
+}
+
+func TestOAuthPublicOriginsAndNarrowedPolicy(t *testing.T) {
+	f, c, transport := oauthFixture(t)
+	finish := beginPublicOAuth(t, f, c)
+	for _, keep := range []string{"https://auth.fixture.example", "https://fixture.example"} {
+		setOAuthTestOrigins(f.s, keep)
+		if err := finish(); !errors.Is(err, ErrDenied) || transport.exchanges.Load() != 0 {
+			t.Fatalf("code exchange admitted with only %s allowed: %v", keep, err)
+		}
+	}
+	// A policy rejection before dispatch does not consume the browser state.
+	setOAuthTestOrigins(f.s, "*")
+	if err := finish(); err != nil || transport.exchanges.Load() != 1 {
+		t.Fatalf("public cross-origin OAuth failed: %v", err)
+	}
+	f.s.mu.Lock()
+	conn := f.s.connections[c.ID]
+	conn.OAuth.Expiry = time.Now().Add(-time.Minute)
+	revision := conn.Revision
+	f.s.mu.Unlock()
+	for _, keep := range []string{"https://auth.fixture.example", "https://fixture.example"} {
+		setOAuthTestOrigins(f.s, keep)
+		_, err := f.s.Action(context.Background(), f.sc, c.ID, "connect", revision)
+		if !errors.Is(err, ErrDenied) || transport.exchanges.Load() != 1 {
+			t.Fatalf("refresh admitted with only %s allowed: %v", keep, err)
+		}
+	}
+	after, err := f.s.Connection(context.Background(), f.sc, c.ID)
+	if err != nil || after.Revision != revision || after.AuthState != "valid" || after.Desired != "disabled" {
+		t.Fatalf("denied refresh mutated the connection: %v", err)
+	}
+}
+
+func TestOAuthNarrowedWhileTokenResponsePending(t *testing.T) {
+	for _, grant := range []string{"authorization_code", "refresh_token"} {
+		t.Run(grant, func(t *testing.T) {
+			f, c, transport := oauthFixture(t)
+			run := beginPublicOAuth(t, f, c)
+			if grant == "refresh_token" {
+				if err := run(); err != nil {
+					t.Fatal(err)
+				}
+				f.s.mu.Lock()
+				f.s.connections[c.ID].OAuth.Expiry = time.Now().Add(-time.Minute)
+				f.s.mu.Unlock()
+				run = func() error {
+					_, err := f.s.refreshAuth(context.Background(), f.sc, c.ID, 0, true)
+					return err
+				}
+			}
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			f.s.protocol = &SDKProtocol{Transport: authRoundTrip(func(r *http.Request) (*http.Response, error) {
+				close(entered)
+				select {
+				case <-release:
+					return transport.RoundTrip(r)
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				}
+			})}
+			done := make(chan error, 1)
+			go func() { done <- run() }()
+			select {
+			case <-entered:
+			case err := <-done:
+				t.Fatalf("token request did not start: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("timeout waiting for token request")
+			}
+			before, err := f.s.Connection(context.Background(), f.sc, c.ID)
+			setOAuthTestOrigins(f.s, "https://auth.fixture.example")
+			close(release)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = <-done; !errors.Is(err, ErrConflict) {
+				t.Fatalf("accepted stale token response: %v", err)
+			}
+			after, err := f.s.Connection(context.Background(), f.sc, c.ID)
+			if err != nil || after.Revision != before.Revision || after.AuthState != before.AuthState || after.Generation != before.Generation {
+				t.Fatalf("stale token response altered credentials: %v", err)
+			}
+		})
+	}
+}
