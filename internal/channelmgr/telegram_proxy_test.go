@@ -39,12 +39,12 @@ func TestTelegramExplicitProxyHandlesBotAndPreservesApplicationRoute(t *testing.
 	base.Transport = &http.Transport{Proxy: http.ProxyURL(appURL)}
 	m := New(Config{HTTPClient: base, TelegramProxyURL: tgProxy.URL, ConfigToken: "7:test", Logger: zap.NewNop()})
 	t.Setenv("NO_PROXY", "*")
-	_, err = m.createTelegramChannel(domain.ChannelInstance{ID: "tg-config", Source: domain.ChannelSourceConfig})
+	_, err = m.createTelegramChannel(t.Context(), domain.ChannelInstance{ID: "tg-config", Source: domain.ChannelSourceConfig})
 	if err == nil || !strings.Contains(err.Error(), "proxy CONNECT HTTP 503") || strings.Contains(err.Error(), "/bot") || strings.Contains(err.Error(), "7:test") || direct.Load() != 0 || proxied.Load() != 1 {
 		t.Fatal("bot initialization failed to stay on its explicit proxy")
 	}
 	tgProxy.Close()
-	_, err = m.createTelegramChannel(domain.ChannelInstance{ID: "tg-config", Source: domain.ChannelSourceConfig})
+	_, err = m.createTelegramChannel(t.Context(), domain.ChannelInstance{ID: "tg-config", Source: domain.ChannelSourceConfig})
 	if err == nil || direct.Load() != 0 {
 		t.Fatal("unavailable Telegram proxy fell back to the app route")
 	}
@@ -164,7 +164,7 @@ func TestTelegramProxyCarriesIdentityPollingAndAvatar(t *testing.T) {
 	}
 	base.Transport = transport
 	manager := New(Config{ConfigToken: "7:test", HTTPClient: base, TelegramProxyURL: proxy.URL, Logger: zap.NewNop()})
-	tg, err := manager.createTelegramChannel(domain.ChannelInstance{ID: "tg-config", Source: domain.ChannelSourceConfig})
+	tg, err := manager.createTelegramChannel(t.Context(), domain.ChannelInstance{ID: "tg-config", Source: domain.ChannelSourceConfig})
 	if err != nil {
 		t.Fatal(err)
 	}
