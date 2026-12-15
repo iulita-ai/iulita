@@ -378,6 +378,7 @@ func New(cfg Config) *Server {
 	if s.mcp != nil && s.authService != nil {
 		app.Get(mcpclient.OAuthClientPath, s.mcpOAuthClient)
 		api.Get("/mcp/oauth/callback", s.mcpOAuthCallback)
+		app.Get(mcpclient.FastmailCallbackPath, s.mcpOAuthCallback)
 	}
 
 	// Protected routes: require JWT when auth is enabled.

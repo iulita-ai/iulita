@@ -25,7 +25,9 @@ For an invalid token or an active webhook, correct the settings and re-enable th
 
 In a private chat or topic, ask “Give me the OAuth link for Fastmail MCP” using your connection name. Tap **Authorize MCP** and sign in to Iulita in your browser if prompted. If Iulita cannot identify a single connection, choose one from the list.
 
-Check the server address and click **Sign in**. Iulita discovers OAuth settings for compatible providers such as Fastmail. If the provider requires a preregistered client, expand the manual OAuth settings and enter the issuer URL, public client ID and scopes. Iulita reuses saved values when you sign in again.
+For [Fastmail](mcp.md#fastmail), check the address is `https://api.fastmail.com/mcp`. Enter a Fastmail API token of type **MCP** in the browser, choose **Save access**, then **Connect**. OAuth for Fastmail requires a registered client ID for your deployment.
+
+For other providers, check the server address and click **Sign in**. Iulita discovers OAuth settings for compatible providers. If the provider requires a preregistered client, expand the manual OAuth settings and enter the issuer URL, public client ID and scopes. Iulita reuses saved values when you sign in again.
 
 Review the permissions on the provider's page. After approval, return to Iulita and choose **Connect** to load the catalog. Keep tokens and authorization codes out of chat.
 

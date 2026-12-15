@@ -16,16 +16,16 @@ func oauthJSON(body string) *http.Response {
 	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}
 }
 
-func TestOAuthAutomaticFastmail(t *testing.T) {
+func TestOAuthAutomaticMetadataClient(t *testing.T) {
 	const (
-		issuer   = "https://api.fastmail.com"
+		issuer   = "https://mail.example"
 		resource = issuer + "/mcp"
-		scope    = "https://www.fastmail.com/dev/mcp"
+		scope    = "https://mail.example/dev/mcp"
 	)
 	ctx := t.Context()
 	f := fixture(t)
 	setOAuthTestOrigins(f.s, issuer)
-	c, err := f.s.Create(ctx, f.sc, Draft{Label: "Fastmail", Endpoint: resource, Domain: "personal", ResultMode: "private"})
+	c, err := f.s.Create(ctx, f.sc, Draft{Label: "Mail", Endpoint: resource, Domain: "personal", ResultMode: "private"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,12 +43,12 @@ func TestOAuthAutomaticFastmail(t *testing.T) {
 		case "POST " + resource, "GET " + resource:
 			resp := oauthJSON(`{}`)
 			resp.StatusCode = http.StatusUnauthorized
-			resp.Header.Set("WWW-Authenticate", `Bearer resource_metadata="https://api.fastmail.com/.well-known/oauth-protected-resource", scope="`+scope+`"`)
+			resp.Header.Set("WWW-Authenticate", `Bearer resource_metadata="https://mail.example/.well-known/oauth-protected-resource", scope="`+scope+`"`)
 			return resp, nil
 		case "GET " + issuer + "/.well-known/oauth-protected-resource":
 			return oauthJSON(`{"resource":"` + resource + `","authorization_servers":["` + issuer + `"],"scopes_supported":["` + scope + `","other"]}`), nil
 		case "GET " + issuer + "/.well-known/oauth-authorization-server":
-			return oauthJSON(`{"issuer":"https://api.fastmail.com","authorization_endpoint":"https://api.fastmail.com/oauth/authorize","token_endpoint":"https://api.fastmail.com/oauth/refresh","code_challenge_methods_supported":["S256"],"client_id_metadata_document_supported":true}`), nil
+			return oauthJSON(`{"issuer":"https://mail.example","authorization_endpoint":"https://mail.example/oauth/authorize","token_endpoint":"https://mail.example/oauth/refresh","code_challenge_methods_supported":["S256"],"client_id_metadata_document_supported":true}`), nil
 		case "POST " + issuer + "/oauth/refresh":
 			exchanges++
 			if parseErr := r.ParseForm(); parseErr != nil || r.Form.Get("grant_type") != "authorization_code" ||
@@ -85,6 +85,9 @@ func TestOAuthAutomaticFastmail(t *testing.T) {
 	}
 	finish := func(cookie string) (string, error) {
 		return f.s.FinishOAuthConnection(ctx, q.Get("state"), "code", "", cookie)
+	}
+	if id, finishErr := f.s.FinishOAuthAt(ctx, q.Get("state"), "code", "", "cookie", FastmailCallbackPath); !errors.Is(finishErr, ErrDenied) || id != "" || exchanges != 0 {
+		t.Fatal("a generic flow was accepted on the Fastmail callback", finishErr)
 	}
 	if id, finishErr := finish("other"); !errors.Is(finishErr, ErrDenied) || id != "" || exchanges != 0 {
 		t.Fatal("unbound callback disclosed a connection or exchanged the code", finishErr)

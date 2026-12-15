@@ -331,7 +331,7 @@ func (s *Server) mcpOAuthCallback(c *fiber.Ctx) error {
 	c.Set("Cache-Control", "no-store")
 	c.Set("Referrer-Policy", "no-referrer")
 	c.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
-	id, requestErr := s.mcp.FinishOAuthConnection(c.UserContext(), c.Query("state"), c.Query("code"), c.Query("iss"), c.Cookies("__Host-iulita-mcp-oauth"))
+	id, requestErr := s.mcp.FinishOAuthAt(c.UserContext(), c.Query("state"), c.Query("code"), c.Query("iss"), c.Cookies("__Host-iulita-mcp-oauth"), c.Path())
 	if requestErr != nil {
 		return mcpError(requestErr)
 	}
