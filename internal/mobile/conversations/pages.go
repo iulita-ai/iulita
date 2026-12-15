@@ -90,7 +90,7 @@ func (r *Repository) List(ctx context.Context, owner string, archived bool, limi
 	}
 	out := make([]Conversation, 0, len(ids))
 	for _, id := range ids {
-		v, e := getFull(ctx, tx, owner, id)
+		v, e := r.getFull(ctx, tx, owner, id)
 		if e != nil {
 			return nil, "", e
 		}

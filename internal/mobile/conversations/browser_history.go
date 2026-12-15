@@ -30,7 +30,7 @@ func (r *Repository) ImportBrowserHistory(ctx context.Context, owner, title, pro
 	var destination string
 	err = tx.QueryRowContext(ctx, `SELECT conversation_id FROM web_main_writer WHERE owner_id=?`, owner).Scan(&destination)
 	if err == nil {
-		return getFull(ctx, tx, owner, destination)
+		return r.getFull(ctx, tx, owner, destination)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return Conversation{}, err
@@ -39,7 +39,7 @@ func (r *Repository) ImportBrowserHistory(ctx context.Context, owner, title, pro
 	var chat Conversation
 	switch {
 	case err == nil:
-		chat, err = getFull(ctx, tx, owner, destination)
+		chat, err = r.getFull(ctx, tx, owner, destination)
 	case errors.Is(err, sql.ErrNoRows):
 		request := &repoRequest{repository: r, tx: tx}
 		defer func() { request.done = true }()
@@ -112,7 +112,7 @@ func (r *Repository) ImportBrowserHistory(ctx context.Context, owner, title, pro
 	if checkErr := r.event(ctx, tx, owner, chat.ID, chat.Generation, "", 0, "", "conversation.changed"); checkErr != nil {
 		return chat, checkErr
 	}
-	chat, err = getFull(ctx, tx, owner, chat.ID)
+	chat, err = r.getFull(ctx, tx, owner, chat.ID)
 	if err != nil {
 		return chat, err
 	}

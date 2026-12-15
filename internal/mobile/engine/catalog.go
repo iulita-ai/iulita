@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/iulita-ai/iulita/internal/diagnostics"
@@ -82,6 +83,9 @@ func (e *Engine) executeToolResult(ctx context.Context, f conversations.Fence, t
 		ctx = guarded
 	}
 	bridge := turnInteraction{e: e, f: f, a: AuthorityFrom(ctx)}
+	if e.Browser && (t.RequiresFullAccess || t.InternalConfirmations && interact.FullAccess(ctx, f.OwnerID)) {
+		bridge.autoDecisions = &sync.Map{}
+	}
 	ctx = interact.WithPrompter(ctx, bridge)
 	ctx = interact.WithConfirmer(ctx, bridge)
 	ctx = context.WithValue(ctx, operationKey{}, id)
@@ -231,6 +235,9 @@ func (e *Engine) Capabilities(ctx context.Context, owner string, c conversations
 	var out []Tool
 	for name := range tools {
 		t := tools[name]
+		if t.RequiresFullAccess && (!e.Browser || !c.FullAccess || !workspacePrincipal(AuthorityFrom(ctx), owner)) {
+			continue
+		}
 		if permits(AuthorityFrom(ctx), t) && (c.Settings.MemoryMode != "isolated" || t.Isolated) {
 			out = append(out, t)
 		}

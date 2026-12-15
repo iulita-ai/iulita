@@ -2025,6 +2025,7 @@ func main() {
 	mgr.SetCommandRegistrar(func(tg *telegram.Channel) {
 		tg.SetWeatherController(&telegram.WeatherController{Fetch: weatherSkill.ForecastCard, ResolveLocation: weatherSkill.ResolveCommandLocation, Enabled: dayEnabled("weather"), Widgets: cfg.Telegram.DayWidgets})
 		tg.SetCompactFunc(asst.CompactContext)
+		tg.SetFullAccessStore(store)
 		tg.SetTopicDeletionFunc(asst.CancelConversation)
 		tg.SetInlineWidgetTestMode(tg.IsTestEnvironment())
 		if cfg.Telegram.DayWidgets {
@@ -2053,7 +2054,11 @@ func main() {
 			for _, s := range registry.EnabledSkills() {
 				names = append(names, s.Name())
 			}
-			return "Available commands:\n/day — My day (use /day text for text mode)\n/topic — List topics; a root message starts a new topic\n/clear — Clear the current topic context\n/compact — Compact the current topic context and show its size\n/usage — Show token usage\n/status — Show memory stats\n/version — Show bot version\n/help — Show this message\n\nSkills: " + strings.Join(names, ", ")
+			accessHelp := ""
+			if !tg.IsTestEnvironment() {
+				accessHelp = "/fullaccess — Manage full access in private Telegram chats / Полный доступ в Telegram\n"
+			}
+			return "Available commands:\n" + accessHelp + "/day — My day (use /day text for text mode)\n/topic — List topics; a root message starts a new topic\n/clear — Clear the current topic context\n/compact — Compact the current topic context and show its size\n/usage — Show token usage\n/status — Show memory stats\n/version — Show bot version\n/help — Show this message\n\nSkills: " + strings.Join(names, ", ")
 		})
 		tg.RegisterCommand("/version", "Show bot version", func(_ context.Context, _ string) string {
 			return "iulita " + version.String()

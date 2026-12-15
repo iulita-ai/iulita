@@ -105,6 +105,9 @@ func (w workspaceAPI) authenticate(c *fiber.Ctx) error {
 	if revoked {
 		return c.Status(401).JSON(fiber.Map{"error": "workspace_login_required"})
 	}
+	if err := w.service.Repo.SyncBrowserOwner(c.UserContext(), user.ID, user.SecurityEpoch); err != nil {
+		return w.fail(c, err)
+	}
 	c.Locals(workspaceUserKey, user)
 	return c.Next()
 }
@@ -157,9 +160,6 @@ func (w workspaceAPI) capabilities(c *fiber.Ctx) error {
 
 func (w workspaceAPI) list(c *fiber.Ctx) error {
 	user := workspaceOwner(c)
-	if err := w.service.Repo.SyncBrowserOwner(c.UserContext(), user.ID, user.SecurityEpoch); err != nil {
-		return w.fail(c, err)
-	}
 	limit, err := strconv.Atoi(c.Query("limit", "50"))
 	if err != nil {
 		return w.fail(c, conversations.ErrInvalid)
@@ -193,9 +193,6 @@ func (w workspaceAPI) create(c *fiber.Ctx) error {
 	in.Title = strings.TrimSpace(security.RedactSensitiveText(in.Title))
 	if in.Memory == "" {
 		in.Memory = "isolated"
-	}
-	if err := w.service.Repo.SyncBrowserOwner(c.UserContext(), user.ID, user.SecurityEpoch); err != nil {
-		return w.fail(c, err)
 	}
 	body, encodeErr := json.Marshal(in)
 	if encodeErr != nil {
@@ -255,8 +252,18 @@ func (w workspaceAPI) update(c *fiber.Ctx) error {
 		PublishDraft bool    `json:"publish_draft"`
 		Archived     *bool   `json:"archived"`
 		Version      uint64  `json:"version"`
+		FullAccess   *bool   `json:"full_access,omitempty"`
 	}
-	if json.Unmarshal(c.Body(), &in) != nil || (in.Title == nil) == (in.Archived == nil) || (in.PublishDraft && in.Title == nil) {
+	if json.Unmarshal(c.Body(), &in) != nil || (in.PublishDraft && in.Title == nil) {
+		return w.fail(c, conversations.ErrInvalid)
+	}
+	fields := 0
+	for _, present := range []bool{in.Title != nil, in.Archived != nil, in.FullAccess != nil} {
+		if present {
+			fields++
+		}
+	}
+	if fields != 1 {
 		return w.fail(c, conversations.ErrInvalid)
 	}
 	body, encodeErr := json.Marshal(struct {
@@ -265,6 +272,16 @@ func (w workspaceAPI) update(c *fiber.Ctx) error {
 	}{id, in})
 	if encodeErr != nil {
 		return w.fail(c, encodeErr)
+	}
+	if in.FullAccess != nil {
+		claims := auth.GetClaims(c)
+		actor := conversations.ApprovalAuthority(workspace.Authority(user, claims.ExpiresAt.Time, claims.SessionID, ""))
+		raw, _, err := w.service.Repo.UpdateBrowserFullAccess(c.UserContext(), actor, id, in.Version, *in.FullAccess, c.Get("Idempotency-Key"), body)
+		if err != nil {
+			return w.fail(c, err)
+		}
+		c.Set("Content-Type", "application/json")
+		return c.Send(raw)
 	}
 	raw, _, err := w.service.Repo.Operation(c.UserContext(), user.ID, "dashboard-web", "UpdateConversation", c.Get("Idempotency-Key"), body, func(ctx context.Context) ([]byte, error) {
 		var chat conversations.Conversation
@@ -324,9 +341,6 @@ func (w workspaceAPI) send(c *fiber.Ctx) error {
 	sort.Strings(instructions)
 	instructions = slices.Compact(instructions)
 	claims := auth.GetClaims(c)
-	if err := w.service.Repo.SyncBrowserOwner(c.UserContext(), user.ID, user.SecurityEpoch); err != nil {
-		return w.fail(c, err)
-	}
 	view := c.Get("X-Iulita-View")
 	if !w.server.workspaceViews.permits(claims, view, c.Params("id"), in.Generation) {
 		view = ""
@@ -393,9 +407,6 @@ func (w workspaceAPI) sourceError(c *fiber.Ctx, err error) error {
 
 func (w workspaceAPI) logout(c *fiber.Ctx) error {
 	user := workspaceOwner(c)
-	if err := w.service.Repo.SyncBrowserOwner(c.UserContext(), user.ID, user.SecurityEpoch); err != nil {
-		return w.fail(c, err)
-	}
 	if err := w.service.Repo.RevokeBrowserSession(c.UserContext(), user.ID, auth.GetClaims(c).SessionID); err != nil {
 		return w.fail(c, err)
 	}

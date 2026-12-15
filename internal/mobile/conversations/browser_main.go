@@ -56,7 +56,7 @@ func (r *Repository) BrowserMain(ctx context.Context, owner string) (Conversatio
 	if err != nil {
 		return Conversation{}, err
 	}
-	return get(ctx, tx, owner, id)
+	return r.getFull(ctx, tx, owner, id)
 }
 
 // BrowserLegacyPage projects the active generation onto stable legacy IDs.

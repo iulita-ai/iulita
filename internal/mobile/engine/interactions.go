@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -14,9 +15,10 @@ import (
 // turnInteraction uses durable typed prompts; ordinary chat messages can never
 // approve an action. A resumed/revoked turn cannot release a pending skill.
 type turnInteraction struct {
-	e *Engine
-	f conversations.Fence
-	a Authority
+	e             *Engine
+	f             conversations.Fence
+	a             Authority
+	autoDecisions *sync.Map
 }
 
 func (i turnInteraction) wait(ctx context.Context, p conversations.Prompt) (conversations.Prompt, error) {
@@ -83,6 +85,17 @@ func (i turnInteraction) Ask(ctx context.Context, q string, options []interact.O
 func (i turnInteraction) Confirm(ctx context.Context, action interact.Confirmation, expect interact.Actor) (interact.Decision, error) {
 	if expect.UserID != i.f.OwnerID || (expect.ChannelInstance != "" && expect.ChannelInstance != "mobile:"+i.f.ConversationID) || action.Nonce == "" || action.OperationID == "" || action.Fingerprint == "" || action.MaxBytes < 0 {
 		return interact.Decision{}, conversations.ErrApproval
+	}
+	if i.autoDecisions != nil {
+		now := time.Now()
+		if !i.e.Browser || !workspacePrincipal(i.a, i.f.OwnerID) || !interact.FullAccess(ctx, i.f.OwnerID) ||
+			action.IssuedAt.IsZero() || action.IssuedAt.After(now) || !now.Before(action.ExpiresAt) || !interact.CanAutoConfirm(action.Reason) {
+			return interact.Decision{}, conversations.ErrApproval
+		}
+		if _, used := i.autoDecisions.LoadOrStore(action.Nonce, true); used {
+			return interact.Decision{}, conversations.ErrApproval
+		}
+		return interact.Decision{Approved: true, Actor: interact.Actor{UserID: i.f.OwnerID, Channel: "web", ExternalID: i.a.DeviceID}, MaxBytes: action.MaxBytes}, nil
 	}
 	// Bind the complete engine-issued tuple, never model input. The public prompt
 	// gets its own nonce; the HTTP engine's nonce stays in this server closure.

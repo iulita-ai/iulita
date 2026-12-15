@@ -54,7 +54,9 @@ arguments when approving each operation.
    the first catalog are enabled by default. You can disable individual items.
    Refreshing preserves your choices for unchanged items. New or changed items
    require your review. Unsupported items stay disabled.
-4. Prepare an exact request and approve it. Approval is one-use and bound to the
+4. By default, approve each exact request. When you enable **Full access** in
+   a [web chat](dashboard.md) or [Telegram](telegram.md), the agent can approve
+   requests automatically in that scope. Each decision remains bound to one
    request, connection and descriptor revision. Chat uses the same owner-scoped
    control plane as the dashboard. Returned metadata and content are untrusted.
 

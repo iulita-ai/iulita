@@ -12,13 +12,14 @@ export interface PrivateOutput {
 }
 export interface WorkspaceRepository { id: string; label: string }
 export interface SourceTree { name: string; commit: string; paths: string[] }
-export interface Capability extends SkillRef { description: string }
+export interface Capability extends SkillRef { description: string; requires_full_access?: boolean }
 export interface Conversation {
   ID: string
   Title: string
   Version: number
   Generation: number
   Archived: boolean
+  full_access?: boolean
   UpdatedAt: string
   Settings: { ProfileID: string; MemoryMode: string }
 }
@@ -110,7 +111,7 @@ export const workspaceAPI = {
     request<ChatState>(chatPath(id) + (before ? '?before=' + before : ''), 'GET', undefined, undefined, view),
   create: (title: string, memory_mode: string, profile_id: string, operation: string) =>
     request<Conversation>('/conversations', 'POST', { title, memory_mode, profile_id }, operation),
-  update: (chat: Conversation, change: { title: string; publish_draft?: boolean } | { archived: boolean }, key = operationID()) =>
+  update: (chat: Conversation, change: { title: string; publish_draft?: boolean } | { archived: boolean } | { full_access: boolean }, key = operationID()) =>
     request<Conversation>(chatPath(chat.ID), 'PATCH', { version: chat.Version, ...change }, key),
   send: (id: string, input: TurnInput, view?: string) => request<Turn>(chatPath(id) + '/turns', 'POST', input, undefined, view),
   findTurn: (id: string, client: string) => request<Turn>(chatPath(id) + '/turns/by-client/' + encodeURIComponent(client)),

@@ -102,6 +102,7 @@ func Open(ctx context.Context, path string, accounts browseroauth.UserReader, mo
 			return nil, nil
 		}
 		tools := publictools.Tools(registry)
+		tools = append(tools, remoteTools(registry)...)
 		if registered, enabled := registry.Get("ask_user"); enabled {
 			if ask, ok := registered.(*askuser.Skill); ok {
 				tools = append(tools, engine.Tool{
@@ -202,14 +203,16 @@ func Authority(user *domain.User, until time.Time, session, view string) engine.
 
 // Admit submits a browser turn to the durable queue.
 func (s *Service) Admit(ctx context.Context, user *domain.User, until time.Time, session, id, view string, in conversations.Input) (conversations.Turn, bool, error) {
-	return s.engine.Accept(engine.WithAuthority(ctx, Authority(user, until, session, view)), user.ID, id, in)
+	authority := Authority(user, until, session, view)
+	return s.engine.Accept(engine.WithWorkspaceTurn(engine.WithAuthority(ctx, authority)), user.ID, id, in)
 }
 
 // Capability describes a tool or instruction that a browser turn may request.
 type Capability struct {
-	Kind        string `json:"kind"`
-	ID          string `json:"id"`
-	Description string `json:"description"`
+	Kind               string `json:"kind"`
+	ID                 string `json:"id"`
+	Description        string `json:"description"`
+	RequiresFullAccess bool   `json:"requires_full_access,omitempty"`
 }
 
 // Capabilities lists the tools and instructions available to the owner.
@@ -218,7 +221,7 @@ func (s *Service) Capabilities(ctx context.Context, owner string) ([]Capability,
 	capabilities := make([]Capability, 0, len(tools))
 	for i := range tools {
 		definition := &tools[i].Definition
-		capabilities = append(capabilities, Capability{Kind: "tool", ID: definition.Name, Description: definition.Description})
+		capabilities = append(capabilities, Capability{Kind: "tool", ID: definition.Name, Description: definition.Description, RequiresFullAccess: tools[i].RequiresFullAccess})
 	}
 	if s.registry != nil {
 		for _, item := range s.registry.BrowserInstructions() {

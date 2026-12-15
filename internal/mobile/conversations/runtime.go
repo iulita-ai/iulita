@@ -133,7 +133,7 @@ func (r *Repository) RenewRuntime(ctx context.Context, rt Runtime) error {
 func (r *Repository) ReleaseRuntime(ctx context.Context, rt Runtime) error {
 	return r.execWriter(ctx, `UPDATE mobile_runtime SET expires_at=0 WHERE id=1 AND instance=? AND epoch=?`, rt.Instance, rt.Epoch)
 }
-func checkRuntime(ctx context.Context, tx *repoTx, rt Runtime) error {
+func checkRuntime(ctx context.Context, tx queryer, rt Runtime) error {
 	var n int
 	if tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM mobile_runtime WHERE id=1 AND instance=? AND epoch=? AND expires_at>?`, rt.Instance, rt.Epoch, time.Now().UnixMilli()).Scan(&n) != nil || n != 1 {
 		return ErrFenced
@@ -167,7 +167,7 @@ func (r *Repository) Claim(ctx context.Context, rt Runtime, owner string) (Turn,
 	}
 	return t, f, tx.Commit()
 }
-func (r *Repository) fence(ctx context.Context, tx *repoTx, f Fence) error {
+func (r *Repository) fence(ctx context.Context, tx queryer, f Fence) error {
 	if err := checkRuntime(ctx, tx, f.Runtime); err != nil {
 		return err
 	}

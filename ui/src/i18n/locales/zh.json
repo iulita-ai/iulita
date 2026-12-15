@@ -22,6 +22,13 @@
     "files": "文件",
     "remoteAccess": "Remote access"
   },
+  "workspace": {
+    "fullAccess": "完全访问",
+    "fullAccessTitle": "为此对话启用完全访问？",
+    "fullAccessWarning": "从此对话中的下一个请求开始，Iulita 无需再次确认即可执行 SSH 命令、调用 MCP 工具、发送消息以及修改或删除数据。系统可能会将允许共享的命令输出发送给 AI 模型。关闭此模式不会停止正在执行的操作。",
+    "fullAccessEnable": "启用完全访问",
+    "accessSkillsRemoved": "已从所选工具中移除需要完全访问权限的工具。"
+  },
   "common": {
     "save": "保存",
     "cancel": "取消",

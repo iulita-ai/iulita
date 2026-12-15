@@ -1564,6 +1564,11 @@
       "unverified": "Outcome unverified"
     },
     "skillUnavailable": "Skill {name} is unavailable. Edit or remove this selection to continue.",
+    "fullAccess": "Full access",
+    "fullAccessTitle": "Enable full access for this chat?",
+    "fullAccessWarning": "For new requests in this chat, Iulita can run SSH commands, call MCP tools, send messages, and change or delete data without asking. Allowed command output may be sent to the AI model. Turning this off will not stop actions already in progress.",
+    "fullAccessEnable": "Enable full access",
+    "accessSkillsRemoved": "Tools that need full access were removed from your selection.",
     "consentTitle": "Confirm action",
     "consentApprove": "Confirm",
     "consentReject": "Reject",

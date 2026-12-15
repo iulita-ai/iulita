@@ -63,6 +63,7 @@ type Turn struct {
 	CancellationRequestedAt                                             time.Time
 	OutcomeReason, OutputMessageID                                      string
 	TargetDeviceID                                                      string
+	BrowserFullAccess                                                   bool           `json:"-"` // Only passed to the trusted admission callback.
 	BrowserSkills                                                       []BrowserSkill `json:",omitempty"`
 }
 

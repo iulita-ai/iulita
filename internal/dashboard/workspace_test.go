@@ -289,6 +289,7 @@ func TestBrowserWorkspaceOwnerReplayAndDraft(t *testing.T) {
 		t.Fatal("empty draft was visible")
 	}
 	req("GET", "conversations/"+first.ID, b, "", nil, 404)
+	assertWorkspaceFullAccess(t, req, a, b, first.ID)
 	client := uuid.NewString()
 	send := func(chat conversations.Conversation, token, id, text string, want int) []byte {
 		return req("POST", "conversations/"+chat.ID+"/turns", token, "",
@@ -699,4 +700,36 @@ func assertWorkspaceRefresh(t *testing.T, server *Server) {
 	latest := post("refresh", map[string]string{"refresh_token": next["refresh_token"]}, 200)
 	post("refresh", map[string]string{"refresh_token": rt}, 401)
 	post("refresh", map[string]string{"refresh_token": latest["refresh_token"]}, 401)
+}
+
+func assertWorkspaceFullAccess(t *testing.T, req func(string, string, string, string, any, int) []byte, owner, other, sibling string) {
+	t.Helper()
+	var draft conversations.Conversation
+	created := req("POST", "conversations", owner, uuid.NewString(), map[string]any{"title": "Access test", "full_access": true}, 201)
+	if err := json.Unmarshal(created, &draft); err != nil || draft.FullAccess {
+		t.Fatal("creation granted access", err)
+	}
+	path, key := "conversations/"+draft.ID, uuid.NewString()
+	enable := map[string]any{"version": draft.Version, "full_access": true}
+	req("PATCH", path, other, uuid.NewString(), enable, 404)
+	req("PATCH", path, owner, "", enable, 400)
+	req("PATCH", path, owner, uuid.NewString(), map[string]any{"version": draft.Version, "full_access": true, "title": "mixed update"}, 400)
+	req("PATCH", path, owner, uuid.NewString(), map[string]any{"version": draft.Version, "full_access": "true"}, 400)
+	response := req("PATCH", path, owner, key, enable, 200)
+	if !bytes.Contains(response, []byte(`"full_access":true`)) || !bytes.Equal(response, req("PATCH", path, owner, key, enable, 200)) {
+		t.Fatal("enabled draft response changed on retry")
+	}
+	if !bytes.Contains(req("GET", path, owner, "", nil, 200), []byte(`"full_access":true`)) ||
+		bytes.Contains(req("GET", "conversations/"+sibling, owner, "", nil, 200), []byte(`"full_access":true`)) ||
+		bytes.Contains(req("GET", "conversations", owner, "", nil, 200), []byte(draft.ID)) {
+		t.Fatal("grant escaped the private draft or published it")
+	}
+	disable := map[string]any{"version": draft.Version + 1, "full_access": false}
+	req("PATCH", path, owner, key, disable, 409)
+	req("PATCH", path, owner, uuid.NewString(), enable, 409)
+	req("PATCH", path, owner, uuid.NewString(), disable, 200)
+	req("PATCH", path, owner, key, enable, 200)
+	if bytes.Contains(req("GET", path, owner, "", nil, 200), []byte(`"full_access":true`)) {
+		t.Fatal("old activation replay restored access")
+	}
 }

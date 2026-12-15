@@ -2,6 +2,20 @@
 
 The dashboard is a GoFiber REST API serving an embedded Vue 3 SPA. It provides a web interface for managing all aspects of Iulita.
 
+## Full access in a chat
+
+Turn on **Full access** beside the message box to let Iulita use your configured
+SSH routes and MCP connections and approve tool actions automatically in this
+chat. The switch starts off for every new chat. It works in both memory modes
+and does not change which saved memories are available.
+
+The agent can change or delete data and send messages without asking again.
+If a route permits model analysis, filtered SSH output can reach the model.
+Existing service permissions and administrator restrictions still apply.
+Turning the switch off stops further automatic approvals. It cannot undo work
+already sent to a server. Clearing or archiving the chat resets the switch.
+The [Telegram setting](telegram.md) is separate.
+
 ## Architecture
 
 ```

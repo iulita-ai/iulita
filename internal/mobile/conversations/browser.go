@@ -15,7 +15,20 @@ func (r *Repository) SyncBrowserOwner(ctx context.Context, owner string, epoch u
 	if !validID(owner) || epoch == 0 {
 		return ErrInvalid
 	}
-	err := r.execWriter(ctx, `INSERT INTO users (id,security_epoch) VALUES(?,?)
+	// Reads are frequent in the workspace. Avoid queuing a write unless this
+	// is a new account or its epoch has advanced.
+	var current uint64
+	err := r.authorityReads.QueryRowContext(ctx, `SELECT security_epoch FROM users WHERE id=?`, owner).Scan(&current)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if current == epoch {
+		return nil
+	}
+	if current > epoch {
+		return ErrFenced
+	}
+	err = r.execWriter(ctx, `INSERT INTO users (id,security_epoch) VALUES(?,?)
  ON CONFLICT(id) DO UPDATE SET security_epoch=excluded.security_epoch
  WHERE excluded.security_epoch>users.security_epoch`, owner, epoch)
 	return err
@@ -35,7 +48,7 @@ func (r *Repository) BrowserState(ctx context.Context, owner, id string, before 
 		return Conversation{}, nil, nil, nil, err
 	}
 	defer tx.Rollback() //nolint:errcheck // Read-only cleanup.
-	c, err := getFull(ctx, tx, owner, id)
+	c, err := r.getFull(ctx, tx, owner, id)
 	if err != nil {
 		return c, nil, nil, nil, err
 	}
@@ -136,6 +149,23 @@ func (r *Repository) EnableBrowserDrafts(ctx context.Context) error {
 		kind TEXT NOT NULL, skill_id TEXT NOT NULL, state TEXT NOT NULL,
 		PRIMARY KEY(turn_id,kind,skill_id)
 	 )`); err != nil {
+		return err
+	}
+	if err := r.execWriter(ctx, `CREATE TABLE IF NOT EXISTS web_full_access (
+		owner_id TEXT NOT NULL, conversation_id TEXT NOT NULL, generation INTEGER NOT NULL,
+		enabled_version INTEGER NOT NULL CHECK(enabled_version>0),
+		PRIMARY KEY(owner_id,conversation_id),
+		FOREIGN KEY(owner_id,conversation_id) REFERENCES mobile_conversations(owner_id,id) ON DELETE CASCADE
+	 )`); err != nil {
+		return err
+	}
+	if err := r.execWriter(ctx, `CREATE TRIGGER IF NOT EXISTS web_revoke_full_access_on_epoch
+		AFTER UPDATE OF security_epoch ON users WHEN NEW.security_epoch<>OLD.security_epoch
+		BEGIN
+			UPDATE mobile_conversations SET version=version+1 WHERE owner_id=NEW.id
+				AND id IN (SELECT conversation_id FROM web_full_access WHERE owner_id=NEW.id);
+			DELETE FROM web_full_access WHERE owner_id=NEW.id;
+		END`); err != nil {
 		return err
 	}
 	if err := r.initBrowserRefresh(ctx); err != nil {
@@ -249,6 +279,11 @@ func (r *Repository) ArchiveBrowser(ctx context.Context, owner, id string, versi
 		}
 		if archived && running {
 			return ErrConflict
+		}
+		if archived {
+			if revokeErr := revokeBrowserFullAccess(ctx, tx, owner, id); revokeErr != nil {
+				return revokeErr
+			}
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE mobile_conversations SET archived=?,version=version+1,updated_at=? WHERE owner_id=? AND id=?`, archived, time.Now().UnixMilli(), owner, id)
 		return err

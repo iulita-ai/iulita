@@ -48,7 +48,10 @@ func (r *Repository) BrowserCatalog(ctx context.Context, owner, query string, ar
 			return nil, "", securetoken.ErrCursor
 		}
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT `+columns+` FROM mobile_conversations
+	rows, err := tx.QueryContext(ctx, `SELECT `+columns+`,EXISTS(
+		SELECT 1 FROM web_full_access a WHERE a.owner_id=mobile_conversations.owner_id
+		AND a.conversation_id=mobile_conversations.id AND a.generation=mobile_conversations.generation
+	) FROM mobile_conversations
 	WHERE owner_id=? AND archived=? AND NOT EXISTS (SELECT 1 FROM web_drafts WHERE conversation_id=mobile_conversations.id)
 	AND (?='' OR (updated_at,id)<(?,?)) ORDER BY updated_at DESC,id DESC`, owner, archived, cursor.ID, cursor.Updated, cursor.ID)
 	if err != nil {
@@ -59,7 +62,7 @@ func (r *Repository) BrowserCatalog(ctx context.Context, owner, query string, ar
 	for rows.Next() {
 		var chat Conversation
 		var created, updated int64
-		if scanErr := rows.Scan(&chat.ID, &chat.OwnerID, &chat.Title, &chat.Settings.ProfileID, &chat.Settings.MemoryMode, &chat.Version, &chat.Generation, &chat.Archived, &chat.MessageSeq, &chat.ReadSeq, &created, &updated); scanErr != nil {
+		if scanErr := rows.Scan(&chat.ID, &chat.OwnerID, &chat.Title, &chat.Settings.ProfileID, &chat.Settings.MemoryMode, &chat.Version, &chat.Generation, &chat.Archived, &chat.MessageSeq, &chat.ReadSeq, &created, &updated, &chat.FullAccess); scanErr != nil {
 			return nil, "", scanErr
 		}
 		if !strings.Contains(strings.ToLower(chat.Title), query) {

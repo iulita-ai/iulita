@@ -46,6 +46,7 @@ type Channel struct {
 	verifiedAliases    []string
 	username           string
 	day                *DayController
+	fullAccess         *telegramFullAccess
 	weather            *WeatherController
 	inlineTest         bool
 	testEnvironment    bool
@@ -218,6 +219,9 @@ func (c *Channel) Start(ctx context.Context, handler channel.MessageHandler) err
 			{Command: "clear", Description: i18n.Tl(i18n.ResolveLocale("", "en"), "TelegramClearCommand")},
 			{Command: "compact", Description: "Compact topic context / Сжать контекст темы"},
 		}, c.commandOrder...)
+		if c.fullAccess != nil {
+			allCmds = append(allCmds, models.BotCommand{Command: "fullaccess", Description: "Full access in Telegram / Полный доступ в Telegram"})
+		}
 		if c.day != nil {
 			allCmds = append(allCmds, models.BotCommand{Command: "day", Description: "My day / Мой день"})
 		}
@@ -376,7 +380,7 @@ func (c *Channel) Start(ctx context.Context, handler channel.MessageHandler) err
 		if update.CallbackQuery != nil {
 			if c.isAllowed(update.CallbackQuery.From.ID) {
 				// Security confirmations take priority: one-shot, identity-bound.
-				if c.HandleConfirmCallback(update.CallbackQuery) {
+				if c.HandleConfirmCallback(update.CallbackQuery) || c.handleFullAccessCallback(ctx, update.CallbackQuery) {
 					return
 				}
 				// Bookmark button takes priority.
@@ -440,7 +444,8 @@ func (c *Channel) Start(ctx context.Context, handler channel.MessageHandler) err
 		c.RecordTurnSender(chatID, userID)
 
 		// Check if this text should be routed to a pending interactive prompt.
-		if hasText && c.prompts.HandleTextBound(update.Message.Chat.ID, update.Message.MessageThreadID, userID, update.Message.Text) {
+		fullAccessCommand := isFullAccessCommand(update.Message.Text)
+		if hasText && !fullAccessCommand && c.prompts.HandleTextBound(update.Message.Chat.ID, update.Message.MessageThreadID, userID, update.Message.Text) {
 			return
 		}
 
@@ -502,10 +507,15 @@ func (c *Channel) Start(ctx context.Context, handler channel.MessageHandler) err
 		if c.handleTopicLifecycle(ctx, update.Message, chatID, msg.ResolvedUserID) {
 			return
 		}
-		if _, routeErr := c.resolveTarget(ctx, chatID); routeErr != nil {
+		target, routeErr := c.resolveTarget(ctx, chatID)
+		if routeErr != nil {
 			// Lifecycle commands above remain usable even while the ordinary route is paused.
 			notice := fmt.Sprintf("Iulita приостановлена в этой теме или тема недоступна. Возобновить из основного чата: /topic resume %d / Iulita is paused or this topic is unavailable; use resume from the root chat.", update.Message.MessageThreadID)
 			c.sendSingleMessage(update.Message.Chat.ID, notice, update.Message.ID, update.Message.MessageThreadID)
+			return
+		}
+		if fullAccessCommand {
+			c.handleFullAccessCommand(ctx, update.Message, msg, target)
 			return
 		}
 		// Retain the native principal and original epoch across media and debounce.
@@ -559,6 +569,8 @@ func (c *Channel) Start(ctx context.Context, handler channel.MessageHandler) err
 		if c.handleRegisteredCommand(ctx, update.Message, msg) {
 			return
 		}
+
+		msg.TelegramFullAccessRevision = c.fullAccessRevision(ctx, update.Message, msg, target)
 
 		// Shared location or venue: structured attachment + localized text line
 		// (TelegramVoicePrefix precedent) so the LLM sees it and history keeps it.
