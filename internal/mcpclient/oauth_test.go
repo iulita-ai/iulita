@@ -288,6 +288,87 @@ func beginPublicOAuth(t *testing.T, f fixtureState, c Connection) func() error {
 	}
 }
 
+func TestOAuthSetupOnlyOnOwnerDashboardDetail(t *testing.T) {
+	f, c, _ := oauthFixture(t)
+	ctx := t.Context()
+	finish := beginPublicOAuth(t, f, c)
+	if pending, err := f.s.DashboardConnection(ctx, f.sc, c.ID); err != nil || pending.OAuthSetup != nil {
+		t.Fatal("pending OAuth flow exposed as a saved binding", err)
+	}
+	if err := finish(); err != nil {
+		t.Fatal(err)
+	}
+	for _, scope := range []Scope{
+		{OwnerID: "other", CallerID: "dashboard", Private: true},
+		{OwnerID: f.sc.OwnerID, CallerID: "dashboard"},
+		{OwnerID: f.sc.OwnerID, CallerID: "main", Private: true},
+		{OwnerID: f.sc.OwnerID, CallerID: "native", Private: true},
+	} {
+		if got, err := f.s.DashboardConnection(ctx, scope, c.ID); !errors.Is(err, ErrDenied) || got.OAuthSetup != nil {
+			t.Fatal("non-owner or non-dashboard access to OAuth settings", err)
+		}
+	}
+	detail, err := f.s.DashboardConnection(ctx, f.sc, c.ID)
+	if err != nil || detail.ID != c.ID || detail.Endpoint != c.Endpoint || !detail.CatalogIncluded {
+		t.Fatal("owner detail lost connection fields", err)
+	}
+	raw, err := json.Marshal(detail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response struct {
+		Setup map[string]string `json:"oauth_setup"`
+	}
+	if decodeErr := json.Unmarshal(raw, &response); decodeErr != nil || len(response.Setup) != 3 ||
+		response.Setup["issuer"] != "https://auth.fixture.example" || response.Setup["client_id"] != "public-client" ||
+		response.Setup["scopes"] != "read" {
+		t.Fatal("sign-in form must only contain the three public settings", decodeErr)
+	}
+	for _, private := range []string{"OAUTH-CANARY", "REFRESH-CANARY", "/token", "cookie_hash", "verifier"} {
+		if strings.Contains(string(raw), private) {
+			t.Fatal("OAuth detail exposed private authentication material")
+		}
+	}
+	for _, caller := range []string{"dashboard", "main", "native"} {
+		sc := f.sc
+		sc.CallerID = caller
+		snapshot, snapErr := f.s.Snapshot(ctx, sc)
+		ordinary, readErr := f.s.Connection(ctx, sc, c.ID)
+		body, encodeErr := json.Marshal([]any{snapshot, ordinary})
+		if snapErr != nil || readErr != nil || encodeErr != nil || strings.Contains(string(body), "oauth_setup") ||
+			strings.Contains(string(body), "public-client") || strings.Contains(string(body), "auth.fixture.example") {
+			t.Fatalf("OAuth setup escaped dashboard detail for %s", caller)
+		}
+	}
+}
+
+func TestOAuthSetupRequiresCurrentBinding(t *testing.T) {
+	f, c, _ := oauthFixture(t)
+	ctx := t.Context()
+	if err := beginPublicOAuth(t, f, c)(); err != nil {
+		t.Fatal(err)
+	}
+	for _, origin := range []string{"https://fixture.example", "https://auth.fixture.example"} {
+		setOAuthTestOrigins(f.s, origin)
+		if detail, err := f.s.DashboardConnection(ctx, f.sc, c.ID); err != nil || detail.OAuthSetup != nil {
+			t.Fatal("setup offered with a disallowed OAuth origin", err)
+		}
+	}
+	setOAuthTestOrigins(f.s, "*")
+	detail, err := f.s.DashboardConnection(ctx, f.sc, c.ID)
+	if err != nil || detail.OAuthSetup == nil {
+		t.Fatal("valid binding missing", err)
+	}
+	if _, updateErr := f.s.Update(ctx, f.sc, c.ID, detail.Revision, Draft{
+		Label: c.Label, Domain: c.Domain, Transport: "http", Endpoint: "https://fixture.example/other", ResultMode: "private",
+	}); updateErr != nil {
+		t.Fatal(updateErr)
+	}
+	if changed, readErr := f.s.DashboardConnection(ctx, f.sc, c.ID); readErr != nil || changed.OAuthSetup != nil {
+		t.Fatal("setup crossed resource boundary", readErr)
+	}
+}
+
 func TestOAuthPublicOriginsAndNarrowedPolicy(t *testing.T) {
 	f, c, transport := oauthFixture(t)
 	finish := beginPublicOAuth(t, f, c)

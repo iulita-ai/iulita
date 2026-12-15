@@ -21,6 +21,14 @@ Iulita automatically retries the `getMe` and `getWebhookInfo` startup checks aft
 
 For an invalid token or an active webhook, correct the settings and re-enable the channel. Disabling a channel cancels pending retries. Retrying a startup check does not resend messages.
 
+## Sign in to MCP with OAuth
+
+In a private chat or topic, ask “Give me the OAuth link for Fastmail MCP” using your connection name. Tap **Authorize MCP** and sign in to Iulita in your browser if prompted. If Iulita cannot identify a single connection, choose one from the list.
+
+Review the OAuth settings and click **Sign in**. The first sign-in may require the issuer URL, public client ID and scopes. Iulita fills in saved values when you sign in again. Enter credentials only in the browser. Keep tokens and authorization codes out of chat.
+
+The button requires a configured public HTTPS [MCP OAuth callback](mcp.md). It is unavailable in groups and for forwarded messages.
+
 ## Bot profile photo
 
 To apply bundled owl updates to one production bot, set `IULITA_TELEGRAM_BRANDED_AVATAR_USERNAME` to its canonical Telegram username and restart Iulita. The default is empty. Iulita checks the identity returned by Telegram, converts the dashboard PNG to JPEG, and stores the bundled image version in SQLite. A photo chosen in the dashboard takes precedence until the bundled image changes. If an upload loses its acknowledgement, check the bot profile and use the dashboard photo picker to retry. The upload reservation expires after one minute.

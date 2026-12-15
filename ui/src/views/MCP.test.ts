@@ -3,6 +3,7 @@ import { flushPromises, mount } from "@vue/test-utils";
 import MCP from "./MCP.vue";
 import { NSelect } from "naive-ui";
 import { mcpAPI } from "../api";
+import router from "../router";
 import type { MCPConnection } from "../mcp";
 const { warning } = vi.hoisted(() => ({ warning: vi.fn() }));
 vi.mock("naive-ui", async () => {
@@ -10,6 +11,7 @@ vi.mock("naive-ui", async () => {
   return { ...actual, useDialog: () => ({ warning }) };
 });
 vi.mock("../api", () => ({
+  ensureFreshAccessToken: vi.fn(async () => true),
   isAdmin: vi.fn(() => true),
   mcpAPI: {
     snapshot: vi.fn(),
@@ -110,6 +112,21 @@ describe("MCP owner connection controls", () => {
     await warning.mock.calls[0]![0].onPositiveClick();
     await flushPromises();
     expect(mcpAPI.action).toHaveBeenCalledWith("c", "disconnect", 4);
+    w.unmount();
+  });
+  it("keeps all access controls in the regular settings view", async () => {
+    const w = mount(MCP);
+    await flushPromises();
+    await w
+      .findAll(".n-tabs-tab")
+      .find((tab) => tab.text() === "Access")!
+      .trigger("click");
+    await flushPromises();
+    expect(button(w, "Save access")).toBeDefined();
+    expect(button(w, "Remove authorization")).toBeDefined();
+    expect(button(w, "Delete connection")).toBeDefined();
+    expect(w.get(".mcp-oauth").attributes("open")).toBeUndefined();
+    expect(w.find(".mcp-settings-link").exists()).toBe(false);
     w.unmount();
   });
   it.each(["unknown_outcome", "result_unavailable"])(
@@ -227,4 +244,223 @@ it("ignores a late connection response after selecting a newer target", async ()
   expect(w.find("h2").text()).toBe("Work tracker");
   expect(w.findAll(".mcp-row")[1]!.attributes("aria-current")).toBe("true");
   w.unmount();
+});
+
+describe("MCP OAuth links", () => {
+  const first = {
+    ...connection,
+    id: "6585d77b-ad22-41c4-b01e-7dc7bbf74996",
+  };
+  const target = {
+    ...connection,
+    id: "495e3480-933b-4dcf-aa2f-ffed91f3dbe5",
+    label: "Mail account",
+    auth_mode: "oauth",
+    revision: 12,
+  };
+  const local = {
+    ...connection,
+    id: "4135b45d-5e7a-4812-9706-0e07994e1a56",
+    transport: "stdio",
+  };
+  const setup = {
+    issuer: "https://id.fixture.example",
+    client_id: "registered-client",
+    scopes: "mail.read",
+  };
+  beforeEach(() => {
+    vi.mocked(mcpAPI.snapshot).mockResolvedValue({
+      enabled: true,
+      connections: [first, target, local],
+      executions: [],
+    });
+    vi.mocked(mcpAPI.connection).mockImplementation(async (id) =>
+      id === target.id ? { ...target, oauth_setup: setup } : first,
+    );
+  });
+
+  it("opens the right OAuth panel and waits for sign-in before starting OAuth", async () => {
+    await router.push(
+      `/mcp?authorize=${target.id}&client_id=untrusted&issuer=https://other.invalid&scopes=admin`,
+    );
+    const route = router.currentRoute.value;
+    const routeProps = route.matched[0]!.props.default;
+    if (typeof routeProps !== "function")
+      throw new Error("Missing MCP route props");
+    const props = routeProps(route);
+    expect(props).toEqual({ authorize: target.id });
+    const scroll = vi.spyOn(HTMLElement.prototype, "scrollIntoView");
+    const w = mount(MCP, { props });
+    await flushPromises();
+    expect(mcpAPI.connection).toHaveBeenCalledTimes(1);
+    expect(mcpAPI.connection).toHaveBeenCalledWith(target.id);
+    expect(w.get(".mcp-details h2").text()).toBe(target.label);
+    expect(w.get("details.mcp-oauth").attributes("open")).toBeDefined();
+    expect(scroll.mock.instances).toContain(w.get("details.mcp-oauth").element);
+    scroll.mockRestore();
+    expect(w.get(".mcp-oauth-target").text()).toContain(target.endpoint);
+    expect(w.findAll(".n-tabs-tab").map((tab) => tab.text())).toEqual([
+      "Access",
+    ]);
+    expect(w.findAll(".mcp-oauth input")[1]!.attributes("placeholder")).toBe(
+      "Client ID",
+    );
+    expect(w.get('a[href="/mcp"]').text()).toBe("All MCP settings");
+    expect(button(w, "Save access")).toBeUndefined();
+    expect(button(w, "Remove authorization")).toBeUndefined();
+    expect(button(w, "Delete connection")).toBeUndefined();
+    expect(mcpAPI.plans).not.toHaveBeenCalled();
+    expect(
+      w
+        .findAll(".mcp-oauth input")
+        .map((el) => (el.element as HTMLInputElement).value),
+    ).toEqual([setup.issuer, setup.client_id, setup.scopes]);
+    expect(mcpAPI.oauth).not.toHaveBeenCalled();
+    expect(mcpAPI.credentials).not.toHaveBeenCalled();
+    expect(mcpAPI.action).not.toHaveBeenCalled();
+    const assign = vi
+      .spyOn(window.location, "assign")
+      .mockImplementation(() => {});
+    vi.mocked(mcpAPI.oauth).mockResolvedValue({
+      url: "https://id.fixture.example/authorize",
+    });
+    await w.get(".mcp-oauth form").trigger("submit");
+    await flushPromises();
+    expect(mcpAPI.oauth).toHaveBeenCalledWith(target.id, {
+      ...setup,
+      revision: target.revision,
+    });
+    expect(assign).toHaveBeenCalledWith("https://id.fixture.example/authorize");
+    assign.mockRestore();
+    w.unmount();
+  });
+
+  it("blocks sign-in when the connection policy changes without a new revision", async () => {
+    const w = mount(MCP, { props: { authorize: target.id } });
+    await flushPromises();
+    expect(button(w, "Sign in").attributes("disabled")).toBeUndefined();
+    const blocked = { ...target, origin_blocked: true };
+    vi.mocked(mcpAPI.snapshot).mockResolvedValue({
+      enabled: true,
+      connections: [blocked],
+      executions: [],
+    });
+    vi.mocked(mcpAPI.connection).mockResolvedValue(blocked);
+    await button(w, "Refresh").trigger("click");
+    await flushPromises();
+    expect(w.text()).toContain("MCP policy blocks this server");
+    expect(
+      w
+        .findAll(".mcp-oauth input")
+        .every((el) => !(el.element as HTMLInputElement).value),
+    ).toBe(true);
+    const fields = w.findAll(".mcp-oauth input");
+    await fields[0]!.setValue(setup.issuer);
+    await fields[1]!.setValue(setup.client_id);
+    expect(button(w, "Sign in").attributes("disabled")).toBeDefined();
+    await w.get(".mcp-oauth form").trigger("submit");
+    expect(mcpAPI.oauth).not.toHaveBeenCalled();
+    w.unmount();
+  });
+
+  it.each([
+    { authorize: "select", hint: "Choose the MCP connection" },
+    { authorize: "10786ac4-a582-4449-af48-4a2dead9a9ef", hint: "unavailable" },
+    { authorize: local.id, hint: "unavailable" },
+    { authorize: ["select", first.id], hint: "unavailable" },
+    { authorize: null, hint: "unavailable" },
+    { authorize: "https://example.invalid", hint: "unavailable" },
+  ])(
+    "leaves a choice for $authorize without loading a default",
+    async ({ authorize, hint }) => {
+      const w = mount(MCP, { props: { authorize } });
+      await flushPromises();
+      expect(mcpAPI.connection).not.toHaveBeenCalled();
+      expect(w.text()).toContain(hint);
+      expect(w.get('a[href="/mcp"]').text()).toBe("All MCP settings");
+      expect(w.find(".mcp-details").exists()).toBe(false);
+      expect(w.findAll(".mcp-row")).toHaveLength(2);
+      await w.findAll(".mcp-row")[1]!.trigger("click");
+      await flushPromises();
+      expect(mcpAPI.connection).toHaveBeenCalledWith(target.id);
+      expect(w.get(".mcp-oauth").attributes("open")).toBeDefined();
+      expect(mcpAPI.oauth).not.toHaveBeenCalled();
+      w.unmount();
+    },
+  );
+
+  it("resets all OAuth values when switching and never fills in a removed link from polling", async () => {
+    const w = mount(MCP, { props: { authorize: target.id } });
+    await flushPromises();
+    await w.findAll(".mcp-row")[0]!.trigger("click");
+    await flushPromises();
+    expect(w.get(".mcp-details h2").text()).toBe(first.label);
+    expect(
+      w
+        .findAll(".mcp-oauth input")
+        .map((el) => (el.element as HTMLInputElement).value),
+    ).toEqual(["", "", ""]);
+    await w.get(".mcp-oauth form").trigger("submit");
+    expect(mcpAPI.oauth).not.toHaveBeenCalled();
+    vi.mocked(mcpAPI.snapshot).mockResolvedValue({
+      enabled: true,
+      connections: [target],
+      executions: [],
+    });
+    await button(w, "Refresh").trigger("click");
+    await flushPromises();
+    expect(w.find(".mcp-details").exists()).toBe(false);
+    expect(w.text()).toContain("unavailable");
+    expect(mcpAPI.connection).toHaveBeenCalledTimes(2);
+    w.unmount();
+  });
+
+  it("ignores a stale response if another OAuth link replaces the current one", async () => {
+    let finish!: (c: MCPConnection) => void;
+    vi.mocked(mcpAPI.connection).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const w = mount(MCP, { props: { authorize: target.id } });
+    await flushPromises();
+    await w.setProps({ authorize: first.id });
+    await flushPromises();
+    finish({ ...target, oauth_setup: setup });
+    await flushPromises();
+    expect(w.get(".mcp-details h2").text()).toBe(first.label);
+    expect(w.get(".mcp-oauth").attributes("open")).toBeDefined();
+    expect(
+      w
+        .findAll(".mcp-oauth input")
+        .every((el) => !(el.element as HTMLInputElement).value),
+    ).toBe(true);
+    expect(mcpAPI.oauth).not.toHaveBeenCalled();
+    w.unmount();
+  });
+
+  it("does not redirect a replaced connection to the previous provider", async () => {
+    let finish!: (v: { url: string }) => void;
+    vi.mocked(mcpAPI.oauth).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const assign = vi
+      .spyOn(window.location, "assign")
+      .mockImplementation(() => {});
+    const w = mount(MCP, { props: { authorize: target.id } });
+    await flushPromises();
+    await w.get(".mcp-oauth form").trigger("submit");
+    await w.setProps({ authorize: first.id });
+    await flushPromises();
+    finish({ url: "https://id.fixture.example/authorize" });
+    await flushPromises();
+    expect(assign).not.toHaveBeenCalled();
+    expect(w.get(".mcp-details h2").text()).toBe(first.label);
+    assign.mockRestore();
+    w.unmount();
+  });
 });

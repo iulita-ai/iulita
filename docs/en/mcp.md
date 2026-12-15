@@ -49,7 +49,9 @@ arguments when approving each operation.
    Saving a draft does not contact the remote server.
 2. Configure credentials in authenticated MCP settings. Never paste tokens into
    a chat tool call. OAuth requires the public callback URL above to match the
-   provider registration.
+   provider registration. In a private Telegram chat, you can also ask for the
+   [OAuth link](telegram.md#sign-in-to-mcp-with-oauth) to open the form for
+   an existing connection.
 3. Connect to load the catalog. All supported tools, resources and prompts in
    the first catalog are enabled by default. You can disable individual items.
    Refreshing preserves your choices for unchanged items. New or changed items

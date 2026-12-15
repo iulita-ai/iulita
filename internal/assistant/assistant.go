@@ -26,6 +26,7 @@ import (
 	"github.com/iulita-ai/iulita/internal/security"
 	"github.com/iulita-ai/iulita/internal/skill"
 	"github.com/iulita-ai/iulita/internal/skill/interact"
+	mcpskill "github.com/iulita-ai/iulita/internal/skill/mcp"
 	"github.com/iulita-ai/iulita/internal/storage"
 
 	"golang.org/x/text/language"
@@ -391,6 +392,14 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 	}
 	if guardErr := a.guardConversation(ctx, msg.ChatID); guardErr != nil {
 		return "", guardErr
+	}
+
+	telegramSetup := a.telegramSetupAvailable(ctx, msg)
+	if telegramSetup {
+		ctx = mcpskill.WithSetupRequest(ctx, originalText)
+		if len(msg.Documents) == 0 && len(msg.Images) == 0 && asksForMCPLogin(originalText) {
+			return a.directTelegramSetup(ctx, msg)
+		}
 	}
 
 	// Fetch conversation history.
@@ -976,6 +985,10 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 			result := a.executeSkill(ctx, msg.ChatID, tc, i)
 			if guardErr := a.guardConversation(ctx, msg.ChatID); guardErr != nil {
 				return "", guardErr
+			}
+			if telegramSetup && tc.Name == "mcp_setup_link" && len(lastResp.ToolCalls) == 1 &&
+				sshRequired == "" && requiredTool == "" && (mcpRequired == "" || mcpRequired == "mcp_setup_link" || mcpRequired == "metadata") {
+				return a.telegramSetupReply(ctx, msg, result)
 			}
 			if observeSearch(tc.Name, result) {
 				result.Content = diagnosticExplanation(ctx, searchFailure)

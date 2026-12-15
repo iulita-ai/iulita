@@ -103,6 +103,9 @@ func (a *Assistant) mcpRequirement(ctx context.Context, message string, tools []
 	if !relevant {
 		return ""
 	}
+	if available["mcp_setup_link"] && requested == "" && asksForMCPLogin(message) {
+		return "mcp_setup_link"
+	}
 	if isMCPInvocation(requested) || requested == "mcp_connection_action" {
 		return requested
 	}

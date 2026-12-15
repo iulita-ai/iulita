@@ -1124,6 +1124,12 @@
     "headers": "Custom X-headers (JSON)",
     "saveAccess": "Save access",
     "issuer": "Authorization server URL",
+    "oauthSelect": "Choose the MCP connection you want to authorize.",
+    "oauthUnavailable": "This connection is unavailable for this account. Choose an MCP connection to authorize.",
+    "oauthEmpty": "Add an HTTP connection to sign in with OAuth.",
+    "oauthHint": "Check the server and requested permissions before signing in. Use the public client ID registered with your provider.",
+    "oauthBlocked": "Sign-in is unavailable because the MCP policy blocks this server.",
+    "allSettings": "All MCP settings",
     "scopes": "Requested scopes",
     "signIn": "Sign in",
     "revoke": "Remove authorization",
@@ -1176,6 +1182,7 @@
     "auth": {
       "none": "No authentication",
       "bearer": "Access token",
+      "oauth": "OAuth",
       "headers": "Custom X-headers"
     },
     "result": {

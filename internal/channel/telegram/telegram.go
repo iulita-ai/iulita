@@ -47,6 +47,7 @@ type Channel struct {
 	username           string
 	day                *DayController
 	fullAccess         *telegramFullAccess
+	mcpOAuthRedirect   string
 	weather            *WeatherController
 	inlineTest         bool
 	testEnvironment    bool
@@ -257,6 +258,7 @@ func (c *Channel) Start(ctx context.Context, handler channel.MessageHandler) err
 
 		requestCtx, requestDiagnostic := channel.BeginDiagnosticRequest(context.WithoutCancel(ctx), c.diagnostics, msg)
 		handlerCtx, presentation := channel.WithResponsePresentation(requestCtx)
+		handlerCtx, setup := c.withMCPSetup(handlerCtx, msg, target)
 		typingCtx, stopTyping := context.WithCancel(handlerCtx)
 		go c.keepTyping(typingCtx, tgChatID)
 
@@ -315,6 +317,10 @@ func (c *Channel) Start(ctx context.Context, handler channel.MessageHandler) err
 		}
 
 		if presentation.Verbatim() && err == nil {
+			if setup != nil && setup.link.Load() != nil {
+				c.noteFailure("Telegram MCP button delivery failed", c.sendMCPSetup(ctx, handlerCtx, setup, response, msg.MessageID))
+				return
+			}
 			c.noteFailure("Telegram verbatim delivery failed", c.sendVerbatimResponse(handlerCtx, tgChatID, response, msg.MessageID, 0, target.ThreadID))
 			return
 		}
@@ -572,6 +578,7 @@ func (c *Channel) Start(ctx context.Context, handler channel.MessageHandler) err
 			return
 		}
 
+		msg.TelegramDirect = c.directOwnerMessage(update.Message, msg, target)
 		msg.TelegramFullAccessRevision = c.fullAccessRevision(ctx, update.Message, msg, target)
 
 		// Shared location or venue: structured attachment + localized text line
