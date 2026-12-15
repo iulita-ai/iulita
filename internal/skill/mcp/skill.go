@@ -36,7 +36,7 @@ func (s *Skill) Name() string { return "mcp_" + s.Action }
 func (s *Skill) Description() string {
 	switch s.Action {
 	case "setup_link":
-		return "For MCP OAuth, authorization, sign-in or a setup link, use this tool. In private Telegram it opens the owner's OAuth form via a native button. Use the exact connection_id from mcp_connections when known, or omit it to let the owner choose. Never ask for secrets or invent authorization URLs."
+		return "For MCP authorization, OAuth, token setup or a sign-in link, use this tool. In private Telegram it opens the owner's access settings via a native button. Fastmail uses an MCP API token in the browser or a preregistered OAuth client. Use the exact connection_id from mcp_connections when known, or omit it to let the owner choose. Never ask for secrets or invent authorization URLs."
 	case "connections":
 		return "List your own MCP connection summaries and safe status. origin is only the server origin, not its full endpoint. catalog_count and allowed_count describe the cached catalog; catalog_included=false means items are deliberately omitted, never that the server has no tools. Use mcp_search_tools, mcp_resources or mcp_prompts to inspect permitted capabilities. Connections are isolated by owner and personal/work data domain."
 	case "connection_draft":

@@ -102,13 +102,7 @@
           >
           <n-alert v-if="!oauthLink && selected.error_code" type="warning">
             <n-space vertical align="start">
-              {{
-                t(
-                  selected.error_code === "auth_required"
-                    ? "mcp.authRequired"
-                    : "mcp.connectionFailed",
-                )
-              }}
+              {{ connectionError }}
               <n-button
                 v-if="
                   selected.error_code === 'auth_required' ||
@@ -146,7 +140,7 @@
               >{{ t("mcp.check") }}</n-button
             >
             <n-button
-              v-if="!readyToConnect"
+              v-if="!readyToConnect && !fastmailReady"
               type="primary"
               :disabled="busy || !snapshot.enabled || originBlocked"
               @click="
@@ -243,30 +237,114 @@
                   class="mcp-oauth"
                 >
                   <h2 v-if="oauthLink">{{ selected.label }}</h2>
-                  <h3>OAuth</h3>
+                  <h3 v-if="!fastmail">OAuth</h3>
+                  <div class="mcp-oauth-target">
+                    <n-text depth="3">{{ selected.endpoint }}</n-text>
+                  </div>
+                  <n-alert v-if="originBlocked" type="warning">{{
+                    t("mcp.oauthBlocked")
+                  }}</n-alert>
+                  <n-alert v-else-if="!snapshot.enabled" type="warning">{{
+                    t("mcp.disabledHint")
+                  }}</n-alert>
+                  <form
+                    v-if="fastmail"
+                    class="mcp-form mcp-fastmail"
+                    autocomplete="off"
+                    @submit.prevent="saveFastmail"
+                  >
+                    <n-alert
+                      v-if="fastmailReady"
+                      class="mcp-fastmail-confirm"
+                      type="success"
+                      role="status"
+                    >
+                      <n-space vertical align="start">
+                        {{ t("mcp.fastmailSaved") }}
+                        <n-button
+                          attr-type="button"
+                          type="primary"
+                          :disabled="busy"
+                          @click="act('connect')"
+                          >{{ t("mcp.connect") }}</n-button
+                        >
+                      </n-space>
+                    </n-alert>
+                    <n-alert
+                      v-else-if="oauthLink && fastmailConnected"
+                      type="success"
+                      role="status"
+                      >{{ t("mcp.fastmailConnected") }}</n-alert
+                    >
+                    <n-alert
+                      v-else-if="
+                        oauthLink &&
+                        selected.auth_mode === 'bearer' &&
+                        selected.error_code
+                      "
+                      type="warning"
+                    >
+                      {{ connectionError }}
+                    </n-alert>
+                    <div class="mcp-fastmail-help">
+                      <a
+                        href="https://www.fastmail.help/hc/en-us/articles/5254602856719-API-tokens"
+                        target="_blank"
+                        rel="noreferrer noopener"
+                        >{{ t("mcp.fastmailHelp") }}</a
+                      >
+                      <span lang="en" dir="ltr"
+                        >Settings → Privacy &amp; Security → Manage API tokens →
+                        New API token → Type MCP</span
+                      >
+                    </div>
+                    <label>
+                      {{ t("mcp.fastmailToken") }}
+                      <n-input
+                        v-model:value="fastmailToken"
+                        type="password"
+                        :input-props="{
+                          autocomplete: 'off',
+                          autocapitalize: 'none',
+                          autocorrect: 'off',
+                          spellcheck: false,
+                          'aria-label': t('mcp.fastmailToken'),
+                        }"
+                        :disabled="busy || !accessAllowed"
+                        :placeholder="t('mcp.fastmailToken')"
+                      />
+                      <n-text depth="3">{{ t("mcp.fastmailHint") }}</n-text>
+                    </label>
+                    <n-alert v-if="fastmailError" type="error" role="alert">{{
+                      t(fastmailError)
+                    }}</n-alert>
+                    <n-button
+                      attr-type="submit"
+                      type="primary"
+                      :disabled="!canSaveFastmail"
+                      >{{ t("mcp.saveAccess") }}</n-button
+                    >
+                  </form>
                   <form
                     class="mcp-form"
                     autocomplete="off"
                     @submit.prevent="startOAuth"
                   >
-                    <div class="mcp-oauth-target">
-                      <n-text depth="3">{{ selected.endpoint }}</n-text>
-                    </div>
-                    <n-alert v-if="originBlocked" type="warning">{{
-                      t("mcp.oauthBlocked")
-                    }}</n-alert>
-                    <n-alert v-else-if="!snapshot.enabled" type="warning">{{
-                      t("mcp.disabledHint")
-                    }}</n-alert>
-                    <span v-else-if="!manualOAuth">{{
+                    <span v-if="accessAllowed && !manualOAuth && !fastmail">{{
                       t("mcp.oauthHint")
                     }}</span>
                     <n-alert v-if="oauthFailed" type="error" role="alert">{{
                       t("mcp.oauthFailed")
                     }}</n-alert>
                     <details :open="manualOAuth">
-                      <summary @click.prevent="manualOAuth = !manualOAuth">
-                        {{ t("mcp.oauthManual") }}
+                      <summary @click.prevent="toggleOAuth">
+                        {{
+                          t(
+                            fastmail
+                              ? "mcp.fastmailRegistered"
+                              : "mcp.oauthManual",
+                          )
+                        }}
                       </summary>
                       <div class="mcp-form">
                         <n-alert
@@ -275,7 +353,10 @@
                           role="status"
                           >{{ t("mcp.oauthManualRequired") }}</n-alert
                         >
-                        <label
+                        <span v-if="fastmail"
+                          >{{ t("mcp.issuer") }} · {{ fastmailIssuer }}</span
+                        >
+                        <label v-else
                           >{{ t("mcp.issuer")
                           }}<n-input
                             v-model:value="issuer"
@@ -285,8 +366,12 @@
                           >Client ID<n-input
                             v-model:value="clientID"
                             placeholder="Client ID"
-                            aria-label="Client ID" /></label
-                        ><label
+                            aria-label="Client ID"
+                        /></label>
+                        <span v-if="fastmail"
+                          >{{ t("mcp.scopes") }} · {{ fastmailScope }}</span
+                        >
+                        <label v-else
                           >{{ t("mcp.scopes")
                           }}<n-input
                             v-model:value="scopes"
@@ -296,6 +381,7 @@
                       </div>
                     </details>
                     <n-button
+                      v-if="!fastmail || manualOAuth"
                       attr-type="submit"
                       type="primary"
                       :disabled="!canSignIn"
@@ -303,11 +389,11 @@
                     >
                   </form>
                 </section>
-                <n-alert v-if="!oauthLink" type="info">{{
+                <n-alert v-if="!oauthLink && !fastmail" type="info">{{
                   t("mcp.secretHint")
                 }}</n-alert>
                 <form
-                  v-if="!oauthLink"
+                  v-if="!oauthLink && !fastmail"
                   @submit.prevent="saveCredential"
                   class="mcp-form"
                   autocomplete="off"
@@ -567,6 +653,25 @@ const snapshot = ref<MCPSnapshot>({
 });
 const selected = ref<MCPConnection | null>(null),
   plans = ref<MCPPlan[]>([]);
+const fastmailIssuer = "https://api.fastmail.com";
+const fastmailScope = "https://www.fastmail.com/dev/mcp";
+function isFastmail(c: MCPConnection | null) {
+  return (
+    c?.transport === "http" && c.endpoint === "https://api.fastmail.com/mcp"
+  );
+}
+const fastmail = computed(() => isFastmail(selected.value));
+const connectionError = computed(() => {
+  if (selected.value?.error_code !== "auth_required")
+    return t("mcp.connectionFailed");
+  return t(
+    fastmail.value && selected.value.auth_mode === "bearer"
+      ? "mcp.fastmailRejected"
+      : "mcp.authRequired",
+  );
+});
+const fastmailToken = ref("");
+const fastmailError = ref("");
 const connections = computed(() =>
   oauthLink.value
     ? snapshot.value.connections.filter((c) => c.transport === "http")
@@ -621,14 +726,56 @@ const readyToConnect = computed(
     !originBlocked.value &&
     snapshot.value.enabled,
 );
+const accessAllowed = computed(
+  () =>
+    snapshot.value.enabled &&
+    selected.value?.transport === "http" &&
+    !originBlocked.value,
+);
+const canSaveFastmail = computed(
+  () =>
+    fastmail.value &&
+    activeTab.value === "auth" &&
+    accessAllowed.value &&
+    !busy.value &&
+    !loading.value &&
+    /^[!-~]{1,16384}$/.test(fastmailToken.value.trim()),
+);
+const fastmailAuthenticated = computed(
+  () =>
+    fastmail.value &&
+    accessAllowed.value &&
+    selected.value?.auth_mode === "bearer" &&
+    selected.value.auth_state === "valid" &&
+    !selected.value.error_code,
+);
+const fastmailReady = computed(
+  () =>
+    fastmailAuthenticated.value &&
+    activeTab.value === "auth" &&
+    selected.value?.desired_state === "disabled" &&
+    !fastmailError.value &&
+    !fastmailToken.value,
+);
+const fastmailConnected = computed(
+  () =>
+    fastmailAuthenticated.value &&
+    selected.value?.desired_state === "enabled" &&
+    selected.value.runtime_state === "ready",
+);
 const canSignIn = computed(
   () =>
     !busy.value &&
-    snapshot.value.enabled &&
-    selected.value?.transport === "http" &&
-    !originBlocked.value &&
-    (!manualOAuth.value || (!!issuer.value.trim() && !!clientID.value.trim())),
+    accessAllowed.value &&
+    (fastmail.value
+      ? manualOAuth.value && !!clientID.value.trim()
+      : !manualOAuth.value ||
+        (!!issuer.value.trim() && !!clientID.value.trim())),
 );
+watch([activeTab, accessAllowed], () => {
+  if (activeTab.value !== "auth" || !accessAllowed.value)
+    fastmailToken.value = "";
+});
 const callConnection = ref<MCPConnection | null>(null);
 let selectionVersion = 0;
 let loadVersion = 0;
@@ -723,11 +870,13 @@ function connectionLabel(id: string) {
   return snapshot.value.connections.find((c) => c.id === id)?.label || id;
 }
 function setConnection(c: MCPConnection | null) {
+  fastmailToken.value = "";
+  fastmailError.value = "";
   token.value = "";
   headers.value = "{}";
   authMode.value = c && c.auth_mode !== "oauth" ? c.auth_mode : "none";
   // Only authenticated, owner-scoped details supply OAuth form values.
-  const setup = c?.oauth_setup;
+  const setup = isFastmail(c) ? undefined : c?.oauth_setup;
   manualOAuth.value = false;
   manualRequired.value = false;
   oauthFailed.value = false;
@@ -926,6 +1075,7 @@ function parseObject(text: string, header = false): Record<string, unknown> {
   return parsed;
 }
 async function saveCredential() {
+  if (fastmail.value) return;
   await work(async () => {
     await mcpAPI.credentials(selected.value!.id, {
       revision: selected.value!.revision,
@@ -938,19 +1088,65 @@ async function saveCredential() {
     headers.value = "{}";
   });
 }
+async function saveFastmail() {
+  const c = selected.value;
+  if (!c || !canSaveFastmail.value) return;
+  const version = selectionVersion;
+  const current = () =>
+    !disposed &&
+    selectionVersion === version &&
+    selected.value?.id === c.id &&
+    fastmail.value;
+  busy.value = true;
+  fastmailError.value = "";
+  error.value = "";
+  const value = fastmailToken.value.trim();
+  fastmailToken.value = "";
+  try {
+    await mcpAPI.credentials(c.id, {
+      revision: c.revision,
+      mode: "fastmail_mcp",
+      token: value,
+    });
+    if (!current()) return;
+    await load();
+    if (!current()) return;
+    if (
+      selected.value!.revision <= c.revision ||
+      !fastmailAuthenticated.value
+    ) {
+      fastmailError.value = "mcp.fastmailRefresh";
+    }
+  } catch {
+    // Never render a credential error body. It may echo the submitted token.
+    if (current()) fastmailError.value = "mcp.fastmailFailed";
+  } finally {
+    busy.value = false;
+  }
+}
+function toggleOAuth() {
+  fastmailToken.value = "";
+  manualOAuth.value = !manualOAuth.value;
+}
 async function startOAuth() {
   const c = selected.value;
   if (!c || !canSignIn.value) return;
   const version = selectionVersion;
   const current = () =>
     !disposed && version === selectionVersion && selected.value === c;
-  const registration = manualOAuth.value
+  const registration = fastmail.value
     ? {
-        issuer: issuer.value.trim(),
+        issuer: fastmailIssuer,
         client_id: clientID.value.trim(),
-        scopes: scopes.value.trim(),
+        scopes: fastmailScope,
       }
-    : c.oauth_setup;
+    : manualOAuth.value
+      ? {
+          issuer: issuer.value.trim(),
+          client_id: clientID.value.trim(),
+          scopes: scopes.value.trim(),
+        }
+      : c.oauth_setup;
   const request = registration
     ? {
         revision: c.revision,
@@ -970,7 +1166,13 @@ async function startOAuth() {
     window.location.assign(url.href);
   } catch (e) {
     if (!current()) return;
-    if (e && typeof e === "object" && "status" in e && e.status === 422) {
+    if (
+      !fastmail.value &&
+      e &&
+      typeof e === "object" &&
+      "status" in e &&
+      e.status === 422
+    ) {
       manualRequired.value = manualOAuth.value = true;
       await showAccess();
     } else oauthFailed.value = true;
@@ -1149,6 +1351,15 @@ onUnmounted(() => {
   display: grid;
   gap: 6px;
   overflow-wrap: anywhere;
+  margin-bottom: 16px;
+}
+.mcp-fastmail-help {
+  display: grid;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+.mcp-fastmail-help a {
+  color: var(--mcp-accent);
 }
 .mcp-oauth h3 {
   margin: 0 0 8px;

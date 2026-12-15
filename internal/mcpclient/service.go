@@ -465,11 +465,17 @@ func (s *Service) SetCredentials(ctx context.Context, sc Scope, id string, revis
 	if s.admit(ctx, sc) != nil || sc.CallerID != "dashboard" {
 		return ErrDenied
 	}
-	if mode != "none" && mode != "bearer" && mode != "headers" {
+	if mode != "none" && mode != "bearer" && mode != "headers" && mode != "fastmail_mcp" {
 		return ErrInvalid
 	}
 	if len(token) > 16384 || (mode == "bearer" && strings.TrimSpace(token) == "") || strings.ContainsAny(token, "\r\n") {
 		return ErrInvalid
+	}
+	if mode == "fastmail_mcp" {
+		token = strings.TrimSpace(token)
+		if token == "" || len(headers) != 0 || strings.IndexFunc(token, func(r rune) bool { return r < '!' || r > '~' }) >= 0 {
+			return ErrInvalid
+		}
 	}
 	if requestErr := validateHeaders(headers); requestErr != nil {
 		return requestErr
@@ -485,6 +491,14 @@ func (s *Service) SetCredentials(ctx context.Context, sc Scope, id string, revis
 	}
 	if c.Transport == "stdio" && mode == "headers" {
 		return ErrInvalid
+	}
+	// The provider form is bound to this exact destination. Check it under
+	// the same lock as the revision and the write, independent of the label.
+	if mode == "fastmail_mcp" {
+		if c.Transport != "http" || c.Endpoint != FastmailEndpoint || !s.policy.Enabled || !s.originAllowedLocked(c.Endpoint) {
+			return ErrDenied
+		}
+		mode = "bearer"
 	}
 	switch mode {
 	case "none":

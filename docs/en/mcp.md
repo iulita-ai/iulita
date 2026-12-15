@@ -43,14 +43,34 @@ Personal/work labels guide the owner and assistant; they are not automatic
 content classification or data-loss prevention. Check the selected server and
 arguments when approving each operation.
 
+## Fastmail
+
+Use the exact endpoint `https://api.fastmail.com/mcp`. Open **Access** or
+follow the **Authorize MCP** button in a private Telegram chat.
+
+1. In Fastmail, go to **Settings → Privacy & Security → Manage API tokens**.
+   Select **New API token** and choose **MCP** as the type. Select only the
+   permissions you need. See [Fastmail's API token guide](https://www.fastmail.help/hc/en-us/articles/5254602856719-API-tokens).
+2. Paste the token alone into the Fastmail token field in Iulita and select
+   **Save access**. Keep the token out of chat.
+3. Choose **Connect** to verify access and load the catalog. Saving a token
+   does not verify it with Fastmail.
+
+For OAuth with a public HTTPS callback, [Fastmail requires prior client
+registration](https://www.fastmail.com/dev/#oauth). Register the dedicated
+callback at `https://assistant.example.org/api/mcp/oauth/fastmail/callback`,
+using your own dashboard origin and any deployment path prefix. Iulita derives
+this address from the configured MCP callback. Use the assigned client ID in
+the Fastmail OAuth settings. The issuer is `https://api.fastmail.com` and the
+requested scope is `https://www.fastmail.com/dev/mcp`.
+
 ## OAuth sign-in
 
 For OAuth, open **Access** and choose **Sign in**. If the MCP server names a
 single issuer that supports OAuth Client ID Metadata Documents, Iulita can
-start sign-in without a manually registered client ID. For example, use
-[`https://api.fastmail.com/mcp`](https://www.fastmail.help/hc/en-us/articles/15869557281295-Connecting-AI-tools-via-Fastmail-s-MCP-server)
-for Fastmail. Review the permissions at the provider, then choose **Connect**
-in Iulita to load the catalog.
+start sign-in without a manually registered client ID when the provider
+accepts your public callback. Review the permissions at the provider, then
+choose **Connect** in Iulita to load the catalog.
 
 The provider must be able to fetch `/api/mcp/oauth/client.json` over public
 HTTPS at the configured callback origin. This public document identifies the

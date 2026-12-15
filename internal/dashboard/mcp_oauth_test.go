@@ -132,11 +132,23 @@ func TestMCPDashboardOAuthRoutes(t *testing.T) {
 	}
 	callback := "/api/mcp/oauth/callback?code=ok&state=" + url.QueryEscape(u.Query().Get("state"))
 	request(callback, "", false, nil, 404)
+	request(mcpclient.FastmailCallbackPath+"?code=ok&state="+url.QueryEscape(u.Query().Get("state")), "", false, cookies[0], 404)
 	h, _ = request(callback, "", false, cookies[0], 303)
 	if h.Get("Location") != "/mcp?authorized="+c.ID || h.Get("Cache-Control") != "no-store" {
 		t.Fatal("callback lost the selected connection")
 	}
 	request(callback, "", false, cookies[0], 404)
+	fm, err := svc.Create(ctx, scope, mcpclient.Draft{Label: "Mail", Domain: "personal", Endpoint: mcpclient.FastmailEndpoint})
+	must(err)
+	fmPath := "/api/mcp/connections/" + fm.ID
+	fmInput := fmt.Sprintf(`{"revision":%d,"mode":"fastmail_mcp","token":"MCP-FIXTURE"}`, fm.Revision)
+	request(fmPath+"/credentials", fmInput, false, nil, 401)
+	request(fmPath+"/credentials", fmInput, true, nil, 204)
+	request(fmPath+"/credentials", fmInput, true, nil, 409)
+	_, detail := request(fmPath, "", true, nil, 200)
+	if !strings.Contains(string(detail), `"auth_mode":"bearer"`) || strings.Contains(string(detail), "MCP-FIXTURE") {
+		t.Fatal("expected saved bearer credential without token disclosure")
+	}
 	server.mcpOAuthRedirect = "http://localhost/api/mcp/oauth/callback"
 	request(mcpclient.OAuthClientPath, "", false, nil, 404)
 }

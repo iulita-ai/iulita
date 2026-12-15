@@ -330,6 +330,13 @@ func (s *Service) authHTTP(ctx context.Context, method, endpoint string, form ur
 	return nil
 }
 
+// Fastmail requires a registered client for a public HTTPS callback, even when
+// its authorization metadata advertises URL-based clients for native apps.
+func fastmailRegistration(issuer, clientID string) bool {
+	return issuer == fastmailIssuer && clientID != "" && strings.TrimSpace(clientID) == clientID &&
+		!strings.ContainsAny(clientID, "\r\n") && !strings.Contains(clientID, "://")
+}
+
 // BeginOAuth never registers a client dynamically. Automatic selection requires a
 // single trusted issuer that explicitly accepts client ID metadata documents.
 func (s *Service) BeginOAuth(ctx context.Context, sc Scope, id string, in OAuthStart, redirect, cookie string) (string, error) {
@@ -387,6 +394,15 @@ func (s *Service) BeginOAuth(ctx context.Context, sc Scope, id string, in OAuthS
 	policyRevision := s.policy.Revision
 	resource := c.Endpoint
 	s.mu.Unlock()
+	if resource == FastmailEndpoint {
+		if in.Automatic || !fastmailRegistration(in.Issuer, in.ClientID) {
+			return "", ErrOAuthManualRequired
+		}
+		redirect, e = FastmailRedirect(redirect)
+		if e != nil {
+			return "", e
+		}
+	}
 	var protected struct {
 		Resource string   `json:"resource"`
 		Servers  []string `json:"authorization_servers"`
@@ -557,6 +573,23 @@ func (s *Service) FinishOAuth(ctx context.Context, state, code, issuer, cookie s
 // FinishOAuthConnection returns the bound connection ID only after the new
 // credentials have been saved and the browser state consumed.
 func (s *Service) FinishOAuthConnection(ctx context.Context, state, code, issuer, cookie string) (string, error) {
+	return s.FinishOAuthAt(ctx, state, code, issuer, cookie, oauthCallbackPath)
+}
+
+// A Fastmail code must arrive on its dedicated route, including when a legacy
+// flow for the shared callback was still pending at upgrade time.
+func (flow *OAuthFlow) acceptsCallback(callbackPath string) bool {
+	dedicated := strings.HasSuffix(flow.Redirect, FastmailCallbackPath)
+	if flow.Binding.Resource == FastmailEndpoint {
+		return callbackPath == FastmailCallbackPath && dedicated &&
+			fastmailRegistration(flow.Binding.Issuer, flow.Binding.ClientID)
+	}
+	return callbackPath == oauthCallbackPath && !dedicated
+}
+
+// FinishOAuthAt checks the dashboard route against the owner-bound flow before
+// consuming state or sending the authorization code to the token endpoint.
+func (s *Service) FinishOAuthAt(ctx context.Context, state, code, issuer, cookie, callbackPath string) (string, error) {
 	if len(state) > 128 || len(code) > 8192 || state == "" || code == "" || cookie == "" {
 		return "", ErrDenied
 	}
@@ -566,7 +599,7 @@ func (s *Service) FinishOAuthConnection(ctx context.Context, state, code, issuer
 	}
 	p, err := s.vault.OpenPrivate(row.Payload)
 	var flow OAuthFlow
-	if err != nil || json.Unmarshal([]byte(p), &flow) != nil || row.OwnerID != flow.Owner {
+	if err != nil || json.Unmarshal([]byte(p), &flow) != nil || row.OwnerID != flow.Owner || !flow.acceptsCallback(callbackPath) {
 		return "", ErrDenied
 	}
 	flowRevision := row.Revision
