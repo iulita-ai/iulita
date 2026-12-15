@@ -13,6 +13,7 @@ import (
 	"github.com/iulita-ai/iulita/internal/channel"
 	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/mobile/conversations"
+	"github.com/iulita-ai/iulita/internal/mobile/engine"
 	"github.com/iulita-ai/iulita/internal/security"
 	"github.com/iulita-ai/iulita/internal/storage/sqlite"
 )
@@ -165,7 +166,10 @@ func (s *Service) LegacyTurn(ctx context.Context, store LegacyStore, msg channel
 	if subscribed {
 		defer stop()
 	}
-	turn, _, err := s.Admit(ctx, user, claims.ExpiresAt.Time, claims.SessionID, chat.ID, "", conversations.Input{ClientMessageID: client, Generation: chat.Generation, Text: security.RedactSensitiveText(msg.Text)})
+	// Legacy sockets have no per-chat access control. They never inherit the
+	// workspace's automatic approvals, even when sharing the main transcript.
+	authority := Authority(user, claims.ExpiresAt.Time, claims.SessionID, "")
+	turn, _, err := s.engine.Accept(engine.WithAuthority(ctx, authority), user.ID, chat.ID, conversations.Input{ClientMessageID: client, Generation: chat.Generation, Text: security.RedactSensitiveText(msg.Text)})
 	if err != nil {
 		return "", err
 	}

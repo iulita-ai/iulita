@@ -370,6 +370,10 @@ func (s *Store) RunMigrations(ctx context.Context) error {
 	// Add locale column for i18n support (tolerates "duplicate column" error).
 	s.db.ExecContext(ctx, `ALTER TABLE user_channels ADD COLUMN locale TEXT NOT NULL DEFAULT 'en'`)
 
+	if accessErr := s.migrateTelegramFullAccess(ctx); accessErr != nil {
+		return fmt.Errorf("creating Telegram approval preferences: %w", accessErr)
+	}
+
 	// Add rich metadata columns to installed_skills (tolerates "duplicate column" errors).
 	skillMetaCols := []string{
 		`ALTER TABLE installed_skills ADD COLUMN capabilities TEXT DEFAULT ''`,

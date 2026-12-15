@@ -92,19 +92,64 @@ func (cs *confirmState) abandon(pc *pendingConfirm) {
 
 // telegramConfirmer implements interact.ConfirmationAsker with callback
 // buttons whose answers are bound to the nonce, the prompt message, the
-// chat, and the requesting Telegram user (plan §8.3). Free-text approval is
-// deliberately not accepted — only verified callback clicks decide.
+// chat and requesting Telegram user. A verified full-access turn can instead
+// approve an exact operation. Free-text approvals are never accepted.
 type telegramConfirmer struct {
-	channel    *Channel
-	chatID     int64
-	threadID   int
-	fromTg     int64 // requesting Telegram user captured for this turn
-	approvalMu sync.Mutex
-	approved   map[string]string // execution nonce to verified domain owner
+	channel      *Channel
+	chatID       int64
+	threadID     int
+	fromTg       int64  // requesting Telegram user captured for this turn
+	conversation string // only actor-bound assistant turns may use full access
+	actor        interact.Actor
+	approvalMu   sync.Mutex
+	used         map[string]bool   // automatic one-shot decisions for this tool invocation
+	approved     map[string]string // execution nonce to verified domain owner
 }
 
-// Confirm sends the inline-keyboard question and waits for the bound click.
+// approveFromSetting applies only to immutable, authenticated agent turns.
+// The setting replaces the click, not the operation binding or output check.
+func (tc *telegramConfirmer) approveFromSetting(ctx context.Context, action interact.Confirmation, expect interact.Actor) (interact.Decision, error) {
+	actor, ok := interact.TurnActorFrom(ctx)
+	if !ok || actor != tc.actor || actor.UserID != expect.UserID ||
+		(expect.Channel != "" && expect.Channel != actor.Channel) ||
+		(expect.ChannelInstance != "" && expect.ChannelInstance != actor.ChannelInstance) ||
+		(expect.ExternalID != "" && expect.ExternalID != actor.ExternalID) {
+		return interact.Decision{}, interact.ErrConfirmRejected
+	}
+	target, uid, valid := tc.channel.actorTarget(ctx, tc.conversation, actor)
+	now := time.Now()
+	if !valid || uid != tc.fromTg || target.ChatID != tc.chatID || target.ThreadID != tc.threadID || ctx.Err() != nil ||
+		action.Nonce == "" || action.OperationID == "" || action.Fingerprint == "" || action.Reason == "" ||
+		action.IssuedAt.IsZero() || action.IssuedAt.After(now) || !now.Before(action.ExpiresAt) || action.MaxBytes < 0 {
+		return interact.Decision{}, interact.ErrConfirmRejected
+	}
+	tc.approvalMu.Lock()
+	defer tc.approvalMu.Unlock()
+	if tc.used[action.Nonce] {
+		return interact.Decision{}, interact.ErrConfirmRejected
+	}
+	if tc.used == nil {
+		tc.used = make(map[string]bool)
+	}
+	tc.used[action.Nonce] = true
+	if action.Reason == interact.ConfirmSSHCommand {
+		tc.recordApprovalLocked(action.OperationID, actor.UserID)
+	}
+	return interact.Decision{Approved: true, Actor: actor, MaxBytes: action.MaxBytes}, nil
+}
+
+func (tc *telegramConfirmer) recordApprovalLocked(id, owner string) {
+	if tc.approved == nil {
+		tc.approved = make(map[string]string)
+	}
+	tc.approved[id] = owner
+}
+
+// Confirm checks the current owner's preference or waits for a bound click.
 func (tc *telegramConfirmer) Confirm(ctx context.Context, action interact.Confirmation, expect interact.Actor) (interact.Decision, error) {
+	if tc.conversation != "" && interact.CanAutoConfirm(action.Reason) && interact.FullAccess(ctx, expect.UserID) {
+		return tc.approveFromSetting(ctx, action, expect)
+	}
 	nonce := action.Nonce
 	denyData := confirmPrefix + nonce + ":0"
 
@@ -177,10 +222,7 @@ func (tc *telegramConfirmer) Confirm(ctx context.Context, action interact.Confir
 		case "1", "O", "G":
 			status = "✅ Approved. Executing this operation."
 			tc.approvalMu.Lock()
-			if tc.approved == nil {
-				tc.approved = make(map[string]string)
-			}
-			tc.approved[action.OperationID] = expect.UserID
+			tc.recordApprovalLocked(action.OperationID, expect.UserID)
 			tc.approvalMu.Unlock()
 			decision := interact.Decision{Approved: true, Actor: expect, MaxBytes: action.MaxBytes}
 			if verdict == "O" {

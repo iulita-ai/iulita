@@ -21,6 +21,13 @@
     "files": "Fichiers",
     "remoteAccess": "Remote access"
   },
+  "workspace": {
+    "fullAccess": "Accès complet",
+    "fullAccessTitle": "Activer l’accès complet pour cette discussion ?",
+    "fullAccessWarning": "Dès votre prochaine demande dans cette discussion, Iulita pourra exécuter des commandes SSH, appeler des outils MCP, envoyer des messages et modifier ou supprimer des données sans vous demander de confirmation. Les résultats autorisés des commandes pourront être transmis au modèle d’IA. La désactivation de ce mode ne mettra pas fin aux actions en cours.",
+    "fullAccessEnable": "Activer l’accès complet",
+    "accessSkillsRemoved": "Les outils qui nécessitent un accès complet ont été retirés de la sélection."
+  },
   "common": {
     "save": "Enregistrer",
     "cancel": "Annuler",

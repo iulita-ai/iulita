@@ -116,6 +116,11 @@ func (r *Repository) execWriter(ctx context.Context, query string, args ...any) 
 // payload must be a canonical semantic encoding, without transport credentials.
 // Callbacks are synchronous and must not perform external effects or retain ctx.
 func (r *Repository) Operation(ctx context.Context, owner, client, method, id string, payload []byte, fn func(context.Context) ([]byte, error), scope ...string) (responseBody []byte, wasReplayed bool, returnErr error) {
+	safety := method == "ClearHistory" || method == "CancelTurn"
+	return r.operation(ctx, owner, client, method, id, payload, fn, safety, scope...)
+}
+
+func (r *Repository) operation(ctx context.Context, owner, client, method, id string, payload []byte, fn func(context.Context) ([]byte, error), safety bool, scope ...string) (responseBody []byte, wasReplayed bool, returnErr error) {
 	if !validID(owner) || !validID(id) || client == "" || method == "" || len(payload) > 2<<20 {
 		return nil, false, ErrInvalid
 	}
@@ -153,7 +158,6 @@ func (r *Repository) Operation(ctx context.Context, owner, client, method, id st
 	if checkErr2 := tx.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(length(response)),0) FROM mobile_operations WHERE owner_id=? AND redacted=0`, owner).Scan(&count, &cachedBytes); checkErr2 != nil {
 		return nil, false, checkErr2
 	}
-	safety := method == "ClearHistory" || method == "CancelTurn"
 	full := count >= 10000 || cachedBytes >= 16<<20
 	if full && !safety {
 		return nil, false, ErrQueueFull

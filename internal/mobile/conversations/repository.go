@@ -38,6 +38,7 @@ type Conversation struct {
 	Settings                         Settings
 	Version, Generation              uint64
 	Archived                         bool
+	FullAccess                       bool `json:"full_access,omitempty"` // Browser-only projection.
 	MessageSeq, ReadSeq, UnreadCount uint64
 	CreatedAt, UpdatedAt             time.Time
 }
@@ -114,10 +115,13 @@ func get(ctx context.Context, q queryer, owner, id string) (Conversation, error)
 	c.UpdatedAt = time.UnixMilli(updated).UTC()
 	return c, err
 }
-func getFull(ctx context.Context, q queryer, owner, id string) (Conversation, error) {
+func (r *Repository) getFull(ctx context.Context, q queryer, owner, id string) (Conversation, error) {
 	c, err := get(ctx, q, owner, id)
 	if err == nil {
 		err = q.QueryRowContext(ctx, `SELECT COUNT(*) FROM mobile_messages WHERE owner_id=? AND conversation_id=? AND generation=? AND message_seq>? AND role='assistant'`, owner, id, c.Generation, c.ReadSeq).Scan(&c.UnreadCount)
+	}
+	if err == nil && r.browser {
+		c.FullAccess, err = browserGrant(ctx, q, owner, id, c.Generation)
 	}
 	return c, err
 }
@@ -129,7 +133,7 @@ func (r *Repository) Get(ctx context.Context, owner, id string) (Conversation, e
 		return Conversation{}, err
 	}
 	defer tx.Rollback() //nolint:errcheck // Cleanup only; preserve the operation result.
-	c, err := getFull(ctx, tx, owner, id)
+	c, err := r.getFull(ctx, tx, owner, id)
 	if err != nil {
 		return c, err
 	}
@@ -170,7 +174,7 @@ func (r *Repository) Create(ctx context.Context, owner, title string, settings S
 	if n != 1 {
 		return Conversation{}, ErrNotFound
 	}
-	c, err := getFull(ctx, tx, owner, id)
+	c, err := r.getFull(ctx, tx, owner, id)
 	if err != nil {
 		return c, err
 	}
@@ -204,7 +208,7 @@ func (r *Repository) mutate(ctx context.Context, owner, id string, version, gene
 		return Conversation{}, checkErr5
 	}
 	oldGeneration := c.Generation
-	c, err = getFull(ctx, tx, owner, id)
+	c, err = r.getFull(ctx, tx, owner, id)
 	if err != nil {
 		return c, err
 	}

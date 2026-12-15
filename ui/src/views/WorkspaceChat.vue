@@ -58,7 +58,12 @@ const loadingOlder = ref(false)
 const older = ref(false)
 const newMessages = ref(false)
 const refreshInFlight = new Set<string>()
-const capabilities = ref<Capability[]>([])
+const catalog = ref<Capability[]>([])
+const savingAccess = ref(false)
+const fullAccess = computed(() => current.value?.full_access === true)
+const accessDisabled = computed(() => savingAccess.value || (sending.value && !fullAccess.value) ||
+  !!current.value?.Archived || (!current.value && (!!routeID.value || !profile.value)))
+const capabilities = computed(() => catalog.value.filter(skill => fullAccess.value || !skill.requires_full_access))
 const profiles = ref<{ label: string; value: string }[]>([])
 const profile = ref('')
 const memory = ref('isolated')
@@ -343,6 +348,8 @@ async function showChat(id: string) {
     const proof = viewProof.value
     const view = await workspaceAPI.read(id, undefined, proof)
     if (stopped || revision !== routeRevision || routeID.value !== id) return
+    // A read already in flight must not roll back a newer access decision.
+    if (current.value && view.conversation.Version < current.value.Version) return
     const final = view.messages ?? []
     const before = messages.value
     const incoming = final[final.length - 1]?.ID !== before[before.length - 1]?.ID || live.value?.text !== view.live?.text
@@ -519,6 +526,68 @@ function provisionFromSkillPicker() {
     if (!stopped && value === state) showError(reason)
   })
 }
+// Only a server-issued conversation can carry full access. Move an unnamed
+// draft to its own route first, so /chat/new never inherits the grant.
+async function reserveChat() {
+  const value = state
+  const key = draftKey.value
+  const name = Array.from(value.text.trim().replace(/\s+/gu, ' ')).slice(0, 76).join('') || t('workspace.newChat')
+  const chat = await ensureDraft(name, value, key)
+  if (stopped || value !== state) return
+  const saved = { text:value.text, skills:value.skills, pending:value.pending }
+  persist(draftPrefix + chat.ID, saved)
+  await router.replace({ name:'conversation', params:{ conversationId:chat.ID } })
+  if (stopped || routeID.value !== chat.ID) return
+  persist(key, { text:'', skills:[] })
+  // Preserve the draft in private browsing even when storage is disabled.
+  if (!draft.value) draft.value = saved.text
+  if (!selected.value.length) selected.value = saved.skills
+  return chat
+}
+
+function toggleFullAccess() {
+  if (accessDisabled.value) return
+  const requested = !fullAccess.value
+  const chat = current.value
+  const revision = routeRevision
+  const save = async () => {
+    if (stopped || revision !== routeRevision || accessDisabled.value) return
+    let targetRevision = revision
+    savingAccess.value = true
+    error.value = ''
+    try {
+      const target = chat ?? await reserveChat()
+      if (!target || target.ID !== routeID.value) return
+      targetRevision = routeRevision
+      const updated = await workspaceAPI.update(target, { full_access:requested })
+      if (stopped || targetRevision !== routeRevision || updated.ID !== routeID.value) return
+      if (!current.value || updated.Version >= current.value.Version) current.value = updated
+    } catch (reason) {
+      if (stopped || targetRevision !== routeRevision) return
+      showError(reason)
+      // A timeout may happen after the server committed the change.
+      if (routeID.value) await showChat(routeID.value)
+    } finally { savingAccess.value = false }
+  }
+  if (!requested) { void save(); return }
+  dialog.warning({
+    title: t('workspace.fullAccessTitle'),
+    content: t('workspace.fullAccessWarning'),
+    positiveText: t('workspace.fullAccessEnable'),
+    negativeText: t('common.cancel'),
+    onPositiveClick: save,
+  })
+}
+
+watch([current, catalog], ([chat, tools]) => {
+  if (!chat || chat.full_access || !selected.value.length) return
+  const kept = selected.value.filter(item => !tools.some(tool =>
+    tool.requires_full_access && tool.kind === item.kind && tool.id === item.id))
+  if (kept.length === selected.value.length) return
+  selected.value = kept
+  error.value = t('workspace.accessSkillsRemoved')
+})
+
 function nameNewChat() {
   if (!profile.value) return
   const name = ref('')
@@ -545,7 +614,7 @@ function nameNewChat() {
   })
 }
 async function send() {
-  if (sending.value || activeTurn.value || current.value?.Archived) return
+  if (sending.value || savingAccess.value || activeTurn.value || current.value?.Archived) return
   if (!draft.value.trim() && !state.pending) return
   sending.value = true
   error.value = ''
@@ -722,7 +791,7 @@ onMounted(async () => {
     await list()
     const result = await workspaceAPI.capabilities()
     if (stopped) return
-    capabilities.value = result.skills
+    catalog.value = result.skills
     repositories.value = result.repositories ?? []
     privateAvailable.value = result.private_output_available === true
     profiles.value = result.profiles.map(p => ({ label:p.ID,value:p.ID }))
@@ -830,7 +899,7 @@ onUnmounted(() => {
             <NButton v-if="enabled && messages.length" :loading="importingLegacy" @click="confirmLegacyImport">{{ t('workspace.legacyImport') }}</NButton>
             <router-link class="sidebar-link legacy-continue" :to="{ name:'chat-legacy' }">{{ t('workspace.legacyContinue') }}</router-link>
           </div>
-          <NButton v-else-if="!routeID && profile" text @click="nameNewChat">{{ t('workspace.nameNewChat') }}</NButton>
+          <NButton v-else-if="!routeID && profile" text :disabled="savingAccess" @click="nameNewChat">{{ t('workspace.nameNewChat') }}</NButton>
           <NDropdown v-else-if="current" :options="chatActions" trigger="click" placement="bottom-end" @select="selectChatAction">
             <button type="button" class="icon-action chat-actions" :aria-label="t('workspace.chatActions')" aria-haspopup="menu"><EllipsisHorizontal aria-hidden="true" /></button>
           </NDropdown>
@@ -920,8 +989,12 @@ onUnmounted(() => {
             placement="top-start" :bordered="false" :filter="filterMention" @update:show="mentionMenu = $event; if ($event) provisionFromSkillPicker()"
             :placeholder="t('chat.placeholder')" :input-props="{ 'aria-label':t('workspace.message'),dir:'auto',rows:2 }" @select="mention" />
           <div class="composer-toolbar">
-            <button type="button" class="subtle-action" :aria-expanded="skillPanel" @click="openSkills"><AtOutline aria-hidden="true" />{{ t('workspace.skillPicker') }}</button>
+            <button type="button" class="subtle-action skill-picker" :aria-label="t('workspace.skillPicker')" :aria-expanded="skillPanel" @click="openSkills"><AtOutline aria-hidden="true" /><span>{{ t('workspace.skillPicker') }}</span></button>
             <button v-if="sourceAvailable" ref="sourceTrigger" type="button" class="subtle-action" :aria-expanded="sourceOpen" @click="sourceOpen ? closeSource() : sourceOpen = true">{{ t('workspace.code') }}</button>
+            <button type="button" class="access-switch" role="switch" :aria-checked="fullAccess"
+              :aria-busy="savingAccess" :disabled="accessDisabled" @click="toggleFullAccess">
+              <span class="access-track" aria-hidden="true"></span>{{ t('workspace.fullAccess') }}
+            </button>
             <template v-if="!routeID && !state.creation">
               <select v-model="memory" :aria-label="t('workspace.memory')">
                 <option value="isolated">{{ t('workspace.isolated') }}</option><option value="account">{{ t('workspace.accountMemory') }}</option>
@@ -929,7 +1002,7 @@ onUnmounted(() => {
               <NSelect v-if="profiles.length > 1" v-model:value="profile" :options="profiles" size="small" :aria-label="t('nav.models')" class="model-choice" />
             </template>
             <button v-if="activeTurn" type="button" class="subtle-action stop-turn" :disabled="activeTurn.CancellationRequested" @click="stop">{{ t('workspace.stop') }}</button>
-            <button v-else type="submit" class="send-icon" :aria-label="t('chat.send')" :disabled="sending || !(draft.trim() || state.pending) || !profile && !current">
+            <button v-else type="submit" class="send-icon" :aria-label="t('chat.send')" :disabled="sending || savingAccess || !(draft.trim() || state.pending) || !profile && !current">
               <ArrowUpOutline aria-hidden="true" />
             </button>
           </div>
@@ -1033,6 +1106,18 @@ onUnmounted(() => {
 .model-choice { max-width:156px; }
 .subtle-action { color:var(--ws-accent-text); background:transparent; min-height:44px; padding:0 6px; border:0; font:inherit; cursor:pointer; display:inline-flex; gap:6px; align-items:center; }
 .subtle-action svg { width:17px; height:17px; }
+.access-switch { display:inline-flex; align-items:center; gap:7px; min-height:44px; padding:0 6px; border:0; border-radius:8px; background:transparent; color:var(--ws-secondary); cursor:pointer; font:inherit; }
+.access-switch:hover { background:var(--ws-panel); }
+@media (max-width:400px) {
+  .composer-toolbar { gap:4px; font-size:13px; }
+  .skill-picker { min-width:44px; justify-content:center; }
+  .skill-picker span { display:none; }
+}
+.access-switch:disabled { opacity:.65; cursor:default; }
+.access-switch[aria-checked="true"] { background:var(--ws-diff-remove); color:var(--ws-error-text); font-weight:600; }
+.access-track { display:flex; flex:none; width:30px; border-radius:10px; padding:3px; background:currentColor; box-sizing:border-box; }
+.access-track::before { content:''; width:12px; height:12px; border-radius:50%; background:var(--ws-bg); }
+.access-switch[aria-checked="true"] .access-track { justify-content:flex-end; }
 .send-icon,.stop-turn { margin-inline-start:auto; }
 .send-icon { padding:0; width:44px; height:44px; border:0; border-radius:9px; background:var(--ws-primary); color:var(--ws-on-primary); cursor:pointer; display:grid; place-items:center; }
 .send-icon svg { width:20px; height:20px; }

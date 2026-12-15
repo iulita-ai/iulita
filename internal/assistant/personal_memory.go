@@ -12,6 +12,17 @@ import (
 // personalMemoryOwner checks transport identity separately from the account ID
 // used for message bookkeeping and ordinary tools.
 func (a *Assistant) personalMemoryOwner(ctx context.Context, msg channel.IncomingMessage) string {
+	owner := a.verifiedPrivateOwner(ctx, msg)
+	if owner == "" {
+		return ""
+	}
+	if allowed, err := storage.PersonalMemoryOwner(ctx, a.store, owner); err != nil || !allowed {
+		return ""
+	}
+	return owner
+}
+
+func (a *Assistant) verifiedPrivateOwner(ctx context.Context, msg channel.IncomingMessage) string {
 	owner := msg.ResolvedUserID
 	if !msg.ProvenPrivateRoute || owner == "" {
 		return ""
@@ -48,9 +59,6 @@ func (a *Assistant) personalMemoryOwner(ctx context.Context, msg channel.Incomin
 			return ""
 		}
 	default:
-		return ""
-	}
-	if allowed, err := storage.PersonalMemoryOwner(ctx, a.store, owner); err != nil || !allowed {
 		return ""
 	}
 	return owner

@@ -146,7 +146,7 @@ func (r *Repository) Snapshot(ctx context.Context, owner string, ids []string, l
 			return out, ErrInvalid
 		}
 		for _, id := range found {
-			c, stepErr3 := getFull(ctx, tx, owner, id)
+			c, stepErr3 := r.getFull(ctx, tx, owner, id)
 			if stepErr3 != nil {
 				return out, stepErr3
 			}

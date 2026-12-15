@@ -10,13 +10,26 @@ import (
 	"github.com/google/uuid"
 	"github.com/iulita-ai/iulita/internal/mobile/conversations"
 	"github.com/iulita-ai/iulita/internal/skill"
+	"github.com/iulita-ai/iulita/internal/skill/interact"
 )
 
 // confirmTool runs BEFORE StartTool. Denial/timeout never marks a mutation as
-// dispatched. Only the typed RPC with a verified OAuth actor can approve it.
+// dispatched. A web chat can authorize the action through its live preference.
 func (e *Engine) confirmTool(ctx context.Context, f conversations.Fence, t Tool, a skill.ActionPolicy, payload []byte) (func(context.Context) error, error) {
 	authority := AuthorityFrom(ctx)
 	if authority.PrincipalType == "service" || authority.OwnerID != f.OwnerID || authority.DeviceID == "" || authority.FamilyID == "" {
+		return nil, conversations.ErrApproval
+	}
+	if e.Browser && interact.FullAccess(ctx, f.OwnerID) {
+		// StartTool runs this verifier again inside its write transaction.
+		return func(call context.Context) error {
+			if !interact.FullAccess(call, f.OwnerID) {
+				return conversations.ErrApproval
+			}
+			return nil
+		}, nil
+	}
+	if t.RequiresFullAccess {
 		return nil, conversations.ErrApproval
 	}
 	preview := string(payload)

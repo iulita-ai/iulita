@@ -266,6 +266,7 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 	// Per-turn taint holder so one skill (e.g. slack_search reading untrusted
 	// content) can force later skills (e.g. slack_post) through approval.
 	ctx = skill.WithTurnTaint(ctx)
+	ctx = interact.WithFullAccess(ctx, nil)
 
 	// Enrich context with caller identity for skills.
 	ctx = skill.WithChatID(ctx, msg.ChatID)
@@ -316,6 +317,8 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 		}
 		// Not an approval reply — discard pending and proceed normally.
 	}
+
+	ctx = a.withTelegramFullAccess(ctx, msg)
 
 	// Inject document attachments into context so skills can access uploaded files.
 	if len(msg.Documents) > 0 {
@@ -511,6 +514,9 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 		sharedLocations = sharedLocationsDirective()
 	}
 	dynamicPrompt := a.dynamicSystemPrompt(directiveText, factsText, "", "", currentTime, sharedLocations, localeTag)
+	if interact.FullAccess(ctx, effectiveUserID) {
+		dynamicPrompt += "\n\n" + interact.FullAccessInstruction
+	}
 	grounding := profile.Grounding(ctx, profileRepo, memoryOwner)
 	if grounding != "" {
 		dynamicPrompt += grounding
@@ -1122,7 +1128,7 @@ func (a *Assistant) executeSkill(ctx context.Context, chatID string, tc llm.Tool
 	level := a.registry.ApprovalLevelFor(tc.Name)
 	if level != skill.ApprovalAuto {
 		userRole := skill.UserRoleFrom(ctx)
-		needsApproval := level == skill.ApprovalPrompt ||
+		needsApproval := level == skill.ApprovalPrompt && !interact.FullAccess(ctx, skill.UserIDFrom(ctx)) ||
 			(level == skill.ApprovalManual && userRole != string(domain.RoleAdmin))
 		if needsApproval && ctx.Value(approvedToolKey{}) != tc.ID {
 			a.approvals.set(chatID, tc, level)

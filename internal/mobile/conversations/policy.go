@@ -21,6 +21,12 @@ func (r *Repository) Admit(ctx context.Context, owner, conversation string, in I
 		return t, false, err
 	}
 	if !replayed {
+		if r.browser {
+			t.BrowserFullAccess, err = browserGrant(ctx, tx, owner, conversation, t.Generation)
+			if err != nil {
+				return t, false, err
+			}
+		}
 		body, e := policy(t)
 		if e != nil {
 			return t, false, e

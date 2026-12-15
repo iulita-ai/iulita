@@ -384,7 +384,7 @@ func (s *Skill) Execute(ctx context.Context, input json.RawMessage) (string, err
 		if e != nil {
 			return "", e
 		}
-		if len(p.Call.Arguments) > 4096 {
+		if len(p.Call.Arguments) > 4096 && !interact.FullAccess(ctx, sc.OwnerID) {
 			return encode(map[string]any{"state": "approval_pending", "plan_id": p.ID, "message": "Review complete arguments and approve in MCP settings."})
 		}
 		if requestErr := confirm(ctx, sc, p.ID, p.Hash, p.Preview+"\nArguments:\n"+string(p.Call.Arguments)); requestErr != nil {

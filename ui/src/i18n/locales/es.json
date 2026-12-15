@@ -21,6 +21,13 @@
     "files": "Archivos",
     "remoteAccess": "Remote access"
   },
+  "workspace": {
+    "fullAccess": "Acceso completo",
+    "fullAccessTitle": "¿Activar el acceso completo en este chat?",
+    "fullAccessWarning": "A partir de la próxima solicitud en este chat, Iulita podrá ejecutar comandos SSH, usar herramientas MCP, enviar mensajes y modificar o eliminar datos sin pedir confirmación. El modelo de IA podrá recibir la salida de los comandos si está permitido. Desactivar el acceso no detendrá las acciones en curso.",
+    "fullAccessEnable": "Activar el acceso completo",
+    "accessSkillsRemoved": "Se quitaron de la selección las herramientas que requieren acceso completo."
+  },
   "common": {
     "save": "Guardar",
     "cancel": "Cancelar",

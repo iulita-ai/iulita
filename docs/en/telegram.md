@@ -21,6 +21,15 @@ To apply bundled owl updates to one production bot, set `IULITA_TELEGRAM_BRANDED
 
 ## Commands
 
+Send `/fullaccess` in a private chat and tap **Enable full access** to let
+the agent perform actions without asking for confirmation in all your private
+chats and topics with Iulita on this Telegram account. This includes SSH,
+MCP, sending messages and deleting data within your existing permissions.
+Filtered SSH output may reach the model if allowed on the route. The setting
+starts off and does not apply to groups, forwarded requests or the web.
+Send `/fullaccess off` to stop future automatic approvals. Commands already
+dispatched may still finish.
+
 | Command | Result |
 | --- | --- |
 | `/topic` or `/topic list` | List topics already known to this Iulita instance and owner. |

@@ -83,6 +83,10 @@ type IncomingMessage struct {
 	MessageID           int                  // platform-specific message ID for reply threading
 	RelatedMessageIDs   []int                // source IDs retained when a transport merges a burst
 	Caps                ChannelCaps          // capabilities of the originating channel
+
+	// TelegramFullAccessRevision is captured only on authenticated native ingress.
+	// Zero (including after deserialization) always requires normal confirmations.
+	TelegramFullAccessRevision int64 `json:"-"`
 }
 
 // MessageHandler is a callback invoked for each incoming message.

@@ -35,5 +35,5 @@ func (c *Channel) ConfirmerForActor(ctx context.Context, conversation string, ac
 	if !ok {
 		return nil
 	}
-	return &telegramConfirmer{channel: c, chatID: target.ChatID, threadID: target.ThreadID, fromTg: uid}
+	return &telegramConfirmer{channel: c, chatID: target.ChatID, threadID: target.ThreadID, fromTg: uid, conversation: conversation, actor: actor}
 }
