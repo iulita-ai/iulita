@@ -23,7 +23,7 @@ func (s *Skill) RequiredDiagnosticProof(json.RawMessage) diagnostics.Verificatio
 }
 
 // DiagnosticResult projects reviewed native control evidence without retaining private output.
-func (s *Skill) DiagnosticResult(_ context.Context, _ json.RawMessage, text string, err error) *diagnostics.Result {
+func (s *Skill) DiagnosticResult(_ context.Context, input json.RawMessage, text string, err error) *diagnostics.Result {
 	r := diagnostics.DefaultResult(err)
 	if err != nil {
 		var category diagnostics.Category
@@ -57,6 +57,9 @@ func (s *Skill) DiagnosticResult(_ context.Context, _ json.RawMessage, text stri
 	switch s.Action {
 	case "connections", "setup_link", "search_tools", "describe_tool", "resources", "prompts", "execution_status":
 		r = diagnostics.Result{Outcome: diagnostics.OutcomeSucceeded, DispatchState: diagnostics.NotDispatched, EffectKind: diagnostics.EffectNone, EffectState: diagnostics.EffectStateNone, Verification: diagnostics.VerificationVerified, VerificationScope: diagnostics.VerifyResourceReadback, VerifierRef: "mcp-control-read-v1", CheckedAt: time.Now().UTC()}
+		return &r
+	case "connection_draft", "connection_action":
+		r = connectionResult(s.Action, input, text)
 		return &r
 	case "call_tool", "read_resource", "get_prompt":
 		var x mcpclient.Execution
@@ -120,4 +123,61 @@ func (s *Skill) DiagnosticResult(_ context.Context, _ json.RawMessage, text stri
 		}
 	}
 	return &r
+}
+
+// Create and Action return the locally committed connection. Its state can
+// prove a settings change, never the effects of a remote tool invocation.
+func connectionResult(tool string, input json.RawMessage, text string) diagnostics.Result {
+	unknown := diagnostics.DefaultResult(nil)
+	var c mcpclient.Connection
+	if json.Unmarshal([]byte(text), &c) != nil || c.ID == "" || c.Revision < 1 {
+		return unknown
+	}
+	saved := diagnostics.Success(diagnostics.VerifyAcceptancePredicate, "mcp-connection-state-v1", time.Now())
+	saved.EffectKind, saved.EffectState = diagnostics.EffectLocalWrite, diagnostics.EffectConfirmed
+	if tool == "connection_draft" {
+		if c.Desired != "draft" || c.Health != "stopped" || c.ErrorCode != "" || !c.CheckedAt.IsZero() {
+			return unknown
+		}
+		return saved
+	}
+	var in struct {
+		ID     string `json:"connection_id"`
+		Action string `json:"action"`
+	}
+	if json.Unmarshal(input, &in) != nil || in.ID != c.ID {
+		return unknown
+	}
+	switch in.Action {
+	case "disconnect":
+		// A previous discovery error can remain after a successful stop.
+		if c.Desired == "disabled" && c.Health == "stopped" {
+			return saved
+		}
+		return unknown
+	case "connect", "reconnect":
+		if c.Desired != "enabled" {
+			return unknown
+		}
+	case "check", "refresh_catalog":
+		// A probe does not change the desired state.
+	default:
+		return unknown
+	}
+	if c.CheckedAt.IsZero() {
+		return unknown
+	}
+	if c.Health == "ready" && c.ErrorCode == "" {
+		return saved
+	}
+	if c.Health == "degraded" && c.ErrorCode == "discovery_failed" {
+		// Action persisted the failure even though it returned no Go error.
+		return diagnostics.Result{
+			Outcome: diagnostics.OutcomeFailed, DispatchState: diagnostics.Dispatched,
+			EffectKind: diagnostics.EffectLocalWrite, EffectState: diagnostics.EffectConfirmed,
+			Verification: diagnostics.VerificationFailed,
+			Cause:        &diagnostics.Cause{Category: diagnostics.CategoryProtocol, Code: "native_failure", Stage: "discovery"},
+		}
+	}
+	return unknown
 }

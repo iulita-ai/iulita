@@ -6,21 +6,26 @@ are not enabled by the application.
 
 ## Deployment configuration
 
-MCP execution is disabled by default. Enable it and provide an exact allowlist:
+MCP is enabled by default for public HTTPS servers on port 443. Owners can
+add a new server without a deployment change. The following example sets the
+default policy and an OAuth callback.
 
 ```toml
 [skills.mcp]
 enabled = true
-allowed_origins = ["https://mcp.example.org"]
+allowed_origins = ["*"]
 oauth_redirect = "https://assistant.example.org/api/mcp/oauth/callback"
 ```
 
-Origins must be lowercase HTTPS origins without a path, query or trailing slash.
-Only port 443 is supported. An empty allowlist denies remote connections.
-`IULITA_SKILLS_MCP_ALLOWED_ORIGINS` accepts a JSON array of strings, for example
-`["https://mcp.example.org"]`; it does not accept a comma-separated list.
-`IULITA_SKILLS_MCP_ENABLED` and `IULITA_SKILLS_MCP_OAUTH_REDIRECT` override the
-other settings.
+To restrict a deployment, replace `["*"]` with exact lowercase HTTPS origins
+such as `["https://mcp.example.org", "https://auth.example.org"]`. Include
+the OAuth provider when it uses a different origin. Omit paths, queries and
+trailing slashes. The wildcard must be the only entry. An explicit `[]` denies
+all servers. Existing restrictions and administrator opt-outs remain in effect.
+
+`IULITA_SKILLS_MCP_ALLOWED_ORIGINS` accepts a JSON array, including `["*"]`.
+`IULITA_SKILLS_MCP_ENABLED` and `IULITA_SKILLS_MCP_OAUTH_REDIRECT` override
+the other settings.
 
 Encrypted credential storage and the deployment-owned `[proxy].url` are required.
 MCP traffic, including OAuth network requests, uses that proxy with no direct
@@ -45,9 +50,10 @@ arguments when approving each operation.
 2. Configure credentials in authenticated MCP settings. Never paste tokens into
    a chat tool call. OAuth requires the public callback URL above to match the
    provider registration.
-3. Connect and review the discovered tools, resources and prompts. Discovery does
-   not grant permission to execute them. Review updated descriptors again when
-   their revision changes.
+3. Connect to load the catalog. All supported tools, resources and prompts in
+   the first catalog are enabled by default. You can disable individual items.
+   Refreshing preserves your choices for unchanged items. New or changed items
+   require your review. Unsupported items stay disabled.
 4. Prepare an exact request and approve it. Approval is one-use and bound to the
    request, connection and descriptor revision. Chat uses the same owner-scoped
    control plane as the dashboard. Returned metadata and content are untrusted.

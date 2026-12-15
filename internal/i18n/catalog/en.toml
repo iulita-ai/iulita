@@ -392,6 +392,18 @@ other = "A translation was already attempted in this turn. Send a new request to
 [TranslationChannelUnavailable]
 other = "Translation is available in Web Chat, Telegram and Slack."
 
+[MCPDraftOriginBlocked]
+other = "MCP draft saved. Iulita does not allow this server address. No request was sent to the server. Once the address is allowed, open this draft in MCP settings."
+
+[MCPOriginBlocked]
+other = "No request was sent. This MCP server address is outside the list of allowed origins."
+
+[MCPDraftSaved]
+other = "MCP draft saved. The server is not connected yet. Open MCP settings, configure access and select Connect."
+
+[MCPDiscoveryFailed]
+other = "Could not retrieve the MCP catalog. Check the server address and authentication in MCP settings. No automatic retry was made."
+
 [MCPConfirmationExpired]
 other = "The MCP confirmation expired. The operation was not executed; connection permissions are unchanged. Would you like a new confirmation?"
 

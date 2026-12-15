@@ -33,7 +33,7 @@ func validateEndpoint(raw string) (*url.URL, error) {
 		return nil, ErrInvalid
 	}
 	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") {
+	if host == "" || strings.Contains(host, "*") || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") {
 		return nil, ErrDenied
 	}
 	if ip := net.ParseIP(host); ip != nil && !publicIP(ip) {

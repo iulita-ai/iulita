@@ -313,8 +313,8 @@ type RemoteAccessConfig struct {
 	WorkerKeyFile string `koanf:"worker_key_file"`
 }
 
-// MCPConfig controls owner-managed MCP connections. Network destinations are
-// deployment-owned; the dashboard cannot broaden this allowlist.
+// MCPConfig controls owner-managed MCP connections. The deployment default
+// ["*"] permits public HTTPS. An explicit empty list denies all origins.
 type MCPConfig struct {
 	Enabled        bool     `koanf:"enabled"`
 	AllowedOrigins []string `koanf:"allowed_origins"`
@@ -590,7 +590,7 @@ func Load(path string, paths *Paths) (*Config, *koanf.Koanf, bool, error) {
 	if raw, ok := os.LookupEnv("IULITA_SKILLS_MCP_ALLOWED_ORIGINS"); ok {
 		var origins []string
 		if len(raw) > 16384 || json.Unmarshal([]byte(raw), &origins) != nil || origins == nil || len(origins) > 32 {
-			return nil, nil, false, fmt.Errorf("IULITA_SKILLS_MCP_ALLOWED_ORIGINS must be a JSON array of at most 32 HTTPS origins")
+			return nil, nil, false, fmt.Errorf("IULITA_SKILLS_MCP_ALLOWED_ORIGINS must be a JSON array of up to 32 HTTPS origins or [\"*\"]")
 		}
 		if err := k.Load(confmap.Provider(map[string]interface{}{"skills.mcp.allowed_origins": origins}, "."), nil); err != nil {
 			return nil, nil, false, fmt.Errorf("loading MCP origin configuration: %w", err)
@@ -706,6 +706,8 @@ func structToMap(cfg *Config) map[string]interface{} {
 	m["mobile.runtime_file"] = cfg.Mobile.RuntimeFile
 
 	// Skills
+	m["skills.mcp.enabled"] = cfg.Skills.MCP.Enabled
+	m["skills.mcp.allowed_origins"] = cfg.Skills.MCP.AllowedOrigins
 	m["skills.web.exa_enabled"] = cfg.Skills.Web.ExaEnabled
 	m["skills.translate.enabled"] = cfg.Skills.Translate.Enabled
 	m["skills.craft.native_owner_id"] = cfg.Skills.Craft.NativeOwnerID

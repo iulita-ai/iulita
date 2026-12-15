@@ -609,6 +609,10 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 	req.RequireToolOutcome = requiredTool != "" || mcpRequired != "" || sshRequired != ""
 
 	mcpReplan := false
+	var mcp mcpTurn
+	finishMCPDraft := func(exchanges []llm.ToolExchange) (string, error) {
+		return a.finishResponse(ctx, msg.ChatID, effectiveUserID, i18n.T(ctx, "MCPDraftSaved"), true, 0, exchanges)
+	}
 	sshReplan := false
 	finishSSHEvidence := func() (string, error) {
 		if sshReplanAllowed(req.ToolExchanges) {
@@ -840,6 +844,11 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 				return finishSSHEvidence()
 			}
 			if mcpRequired != "" && !mcpRequirementMet(mcpRequired, req.ToolExchanges) {
+				// Do not replan a successful draft into a duplicate when the
+				// user still needs to finish setup in the private dashboard.
+				if mcp.pendingID != "" {
+					return finishMCPDraft(req.ToolExchanges)
+				}
 				if !mcpReplan && i+1 < maxIterations {
 					mcpReplan = true
 					continue
@@ -894,6 +903,11 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 			if docsOnly && sshTool(tc.Name) {
 				exchange.Results = append(exchange.Results, llm.ToolResult{ToolCallID: tc.ID, IsError: true, Content: "SSH is unavailable for this public documentation request. Use websearch."})
 				continue
+			}
+			// Do not replay a draft or ask for approval on a different
+			// connection while completing this turn's setup.
+			if mcp.conflicts(tc) {
+				return finishMCPDraft(append(req.ToolExchanges, exchange))
 			}
 			// Check for duplicate tool calls via ledger. Skills with an
 			// execution policy may opt out entirely: identical HTTP calls are
@@ -978,11 +992,13 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 				exchange.Results = append(exchange.Results, result)
 				return a.finishResponse(ctx, msg.ChatID, effectiveUserID, synthesisFailureExplanation(ctx, append(req.ToolExchanges, exchange), *native), true, 0, append(req.ToolExchanges, exchange))
 			}
-			if a.explainDiagnostics() && !result.PendingApproval && diagnosticFailure(result.Diagnostic) {
+			// MCP connection actions have specific confirmation and discovery
+			// outcomes below, including a failed probe with a persisted state.
+			if tc.Name != "mcp_connection_action" && a.explainDiagnostics() && !result.PendingApproval && diagnosticFailure(result.Diagnostic) {
 				exchange.Results = append(exchange.Results, result)
 				return a.finishResponse(ctx, msg.ChatID, effectiveUserID, synthesisFailureExplanation(ctx, append(req.ToolExchanges, exchange), *result.Diagnostic), true, 0, append(req.ToolExchanges, exchange))
 			}
-			if response := mcpOutcomeBoundary(ctx, tc.Name, result); response != "" {
+			if response := mcp.outcomeBoundary(ctx, mcpRequired, tc.Name, result); response != "" {
 				exchange.Results = append(exchange.Results, result)
 				return a.finishResponse(ctx, msg.ChatID, effectiveUserID, response, true, 0, append(req.ToolExchanges, exchange))
 			}
@@ -1031,6 +1047,9 @@ func (a *Assistant) HandleMessage(ctx context.Context, msg channel.IncomingMessa
 	// Exhausted iterations — save any partial text so history stays consistent.
 	if sshRequired != "" && !sshRequirementMet(ctx, sshRequired, req.ToolExchanges) {
 		return finishSSHEvidence()
+	}
+	if mcp.pendingID != "" {
+		return finishMCPDraft(req.ToolExchanges)
 	}
 	if mcpRequired != "" && !mcpRequirementMet(mcpRequired, req.ToolExchanges) {
 		return a.finishResponse(ctx, msg.ChatID, effectiveUserID, i18n.T(ctx, "MCPNoVerifiedOperation"), true, 0, req.ToolExchanges)

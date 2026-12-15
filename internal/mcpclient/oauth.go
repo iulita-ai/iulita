@@ -61,6 +61,15 @@ type OAuthFlow struct {
 	Used           bool         `json:"used"`
 }
 
+// An encrypted flow or refresh token may outlive a deployment policy change.
+// Check the resource as well as the separate authorization server before
+// sending credentials and before accepting its response.
+func (s *Service) oauthBindingAllowedLocked(c *storedConnection, b *OAuthBinding) bool {
+	return c.Transport == "http" && c.Endpoint == b.Resource &&
+		s.originAllowedLocked(b.Resource) && s.originAllowedLocked(b.Issuer) &&
+		s.originAllowedLocked(b.TokenEndpoint)
+}
+
 // RefreshAuth serializes token rotation per connection. A refresh never enables
 // a disconnected connection, widens scopes or replays a tool invocation.
 func (s *Service) RefreshAuth(ctx context.Context, sc Scope, id string) error {
@@ -104,6 +113,10 @@ func (s *Service) refreshAuth(ctx context.Context, sc Scope, id string, revision
 			currentRevision := c.Revision
 			s.mu.Unlock()
 			return currentRevision, nil
+		}
+		if !s.oauthBindingAllowedLocked(c, c.OAuth) {
+			s.mu.Unlock()
+			return 0, ErrOriginDenied
 		}
 		if pending := s.refreshing[id]; pending != nil {
 			s.mu.Unlock()
@@ -159,7 +172,7 @@ func (s *Service) refreshAuth(ctx context.Context, sc Scope, id string, revision
 		delete(s.refreshing, id)
 		close(wait)
 		c, e = s.getLocked(sc, id)
-		if e != nil || c.Generation != gen || !s.policy.Enabled || s.policy.Revision != policyRevision {
+		if e != nil || c.Generation != gen || !s.policy.Enabled || s.policy.Revision != policyRevision || !s.oauthBindingAllowedLocked(c, &binding) {
 			s.mu.Unlock()
 			return 0, ErrConflict
 		}
@@ -308,6 +321,10 @@ func (s *Service) BeginOAuth(ctx context.Context, sc Scope, id string, in OAuthS
 		s.mu.Unlock()
 		return "", ErrInvalid
 	}
+	if !s.originAllowedLocked(c.Endpoint) || !s.originAllowedLocked(in.Issuer) {
+		s.mu.Unlock()
+		return "", ErrOriginDenied
+	}
 	gen := c.Generation
 	policyRevision := s.policy.Revision
 	resource := c.Endpoint
@@ -412,12 +429,6 @@ func (s *Service) BeginOAuth(ctx context.Context, sc Scope, id string, in OAuthS
 		if _, e = validateEndpoint(endpoint); e != nil {
 			return "", ErrDenied
 		}
-		s.mu.Lock()
-		ok := s.originAllowedLocked(endpoint)
-		s.mu.Unlock()
-		if !ok {
-			return "", ErrDenied
-		}
 	}
 	flow := OAuthFlow{State: nonce(), Owner: sc.OwnerID, ConnectionID: id, Generation: gen, PolicyRevision: policyRevision, Verifier: nonce(), CookieHash: digest(cookie), Redirect: redirect, Binding: OAuthBinding{RequireIssuer: metadata.RequireIssuer, Issuer: in.Issuer, ClientID: in.ClientID, Resource: resource, TokenEndpoint: metadata.TokenEndpoint, Scopes: in.Scopes}, ExpiresAt: time.Now().Add(10 * time.Minute)}
 	s.mu.Lock()
@@ -425,6 +436,10 @@ func (s *Service) BeginOAuth(ctx context.Context, sc Scope, id string, in OAuthS
 	if e != nil || current.Generation != gen || s.policy.Revision != policyRevision {
 		s.mu.Unlock()
 		return "", ErrConflict
+	}
+	if !s.oauthBindingAllowedLocked(current, &flow.Binding) || !s.originAllowedLocked(metadata.AuthorizationEndpoint) {
+		s.mu.Unlock()
+		return "", ErrOriginDenied
 	}
 	pending := 0
 	for _, flow := range s.oauthExpiry {
@@ -491,6 +506,10 @@ func (s *Service) FinishOAuth(ctx context.Context, state, code, issuer, cookie s
 		s.mu.Unlock()
 		return ErrConflict
 	}
+	if !s.oauthBindingAllowedLocked(c, &flow.Binding) {
+		s.mu.Unlock()
+		return ErrOriginDenied
+	}
 	flow.Used = true
 	if requestErr := s.saveLocked(flow.Owner, "oauth-"+digest(state), "oauth", flow, "oauth_state"); requestErr != nil {
 		s.mu.Unlock()
@@ -513,7 +532,7 @@ func (s *Service) FinishOAuth(ctx context.Context, state, code, issuer, cookie s
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c, e = s.getLocked(sc, flow.ConnectionID)
-	if e != nil || c.Generation != flow.Generation || !s.policy.Enabled || s.policy.Revision != flow.PolicyRevision {
+	if e != nil || c.Generation != flow.Generation || !s.policy.Enabled || s.policy.Revision != flow.PolicyRevision || !s.oauthBindingAllowedLocked(c, &flow.Binding) {
 		return ErrConflict
 	}
 	s.stopLocked(c.ID)

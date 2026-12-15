@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/i18n"
 	"github.com/iulita-ai/iulita/internal/llm"
@@ -77,7 +78,9 @@ func (a *Assistant) mcpRequirement(ctx context.Context, message string, tools []
 			break
 		}
 	}
-	operational := requested != "" && (trimmed == requested || strings.HasPrefix(trimmed, requested+":")) || has("вызови", "вызвать", "выполни", "выполнить", "запусти", "проверь", "найди", "покажи", "получи", "подключи", "отключи", "переподключи", "обнови", "call", "invoke", "execute", "run", "check", "find", "search", "show", "get", "connect", "disconnect", "reconnect", "refresh")
+	connect := has("подключи", "переподключи", "connect", "reconnect") ||
+		has("можешь", "можете") && has("подключить", "переподключить")
+	operational := connect || requested != "" && (trimmed == requested || strings.HasPrefix(trimmed, requested+":")) || has("вызови", "вызвать", "выполни", "выполнить", "запусти", "проверь", "найди", "покажи", "получи", "отключи", "обнови", "call", "invoke", "execute", "run", "check", "find", "search", "show", "get", "disconnect", "refresh")
 	if !operational {
 		return ""
 	}
@@ -118,13 +121,37 @@ func (a *Assistant) mcpRequirement(ctx context.Context, message string, tools []
 	if requested != "" {
 		return requested
 	}
-	if has("подключи", "отключи", "переподключи", "обнови", "connect", "disconnect", "reconnect", "refresh") {
+	if connect {
+		return "connect"
+	}
+	if has("отключи", "обнови", "disconnect", "refresh") {
 		return "mcp_connection_action"
 	}
 	if has("каталог", "инструмент", "инструменты", "подключения", "catalog", "tools", "connections") || has("проверь", "check") {
 		return "metadata"
 	}
 	return "invocation"
+}
+
+// A pending draft identifies the only connection eligible to finish this
+// setup. Keep the guard independent of the model's mutable tool history.
+type mcpTurn struct {
+	pendingID string
+}
+
+func (s mcpTurn) conflicts(call llm.ToolCall) bool {
+	return s.pendingID != "" && (call.Name == "mcp_connection_draft" ||
+		call.Name == "mcp_connection_action" && !mcpConnects(call, s.pendingID))
+}
+
+// A successful probe or catalog refresh does not enable a connection.
+func mcpConnects(call llm.ToolCall, draftID string) bool {
+	var in struct {
+		ID     string `json:"connection_id"`
+		Action string `json:"action"`
+	}
+	return call.Name == "mcp_connection_action" && json.Unmarshal(call.Input, &in) == nil &&
+		(in.Action == "connect" || in.Action == "reconnect") && in.ID != "" && (draftID == "" || draftID == in.ID)
 }
 
 // Only results from this request count. Old conversation text and claimed tool
@@ -134,6 +161,17 @@ func mcpRequirementMet(required string, exchanges []llm.ToolExchange) bool {
 		for _, call := range exchange.ToolCalls {
 			for _, result := range exchange.Results {
 				if result.ToolCallID != call.ID || result.IsError || result.PendingApproval {
+					continue
+				}
+				if call.Name == "mcp_connection_draft" || call.Name == "mcp_connection_action" {
+					if result.Diagnostic == nil || !result.Diagnostic.Confirmed(diagnostics.VerifyAcceptancePredicate) {
+						continue
+					}
+				}
+				if required == "connect" {
+					if mcpConnects(call, "") {
+						return true
+					}
 					continue
 				}
 				if required == "metadata" && strings.HasPrefix(call.Name, "mcp_") || call.Name == required {
@@ -160,6 +198,7 @@ func mcpErrorCode(err error) string {
 		{mcpclient.ErrConfirmationRejected, "confirmation_rejected"},
 		{mcpclient.ErrConfirmationCancelled, "confirmation_cancelled"},
 		{mcpclient.ErrConfirmationUnavailable, "confirmation_unavailable"},
+		{mcpclient.ErrOriginDenied, "origin_denied"},
 		{mcpclient.ErrDenied, "access_denied"},
 		{mcpclient.ErrInvalid, "invalid_request"},
 		{mcpclient.ErrConflict, "request_changed"},
@@ -191,7 +230,20 @@ func mcpErrorResult(err error) string {
 // Stop before another model call on failed/unconfirmed or private invocations.
 // This also prevents an automatic retry and protects private artifacts from
 // being replaced by invented contents. Successful projected text may be synthesized.
-func mcpOutcomeBoundary(ctx context.Context, name string, result llm.ToolResult) string {
+func (s *mcpTurn) outcomeBoundary(ctx context.Context, required, name string, result llm.ToolResult) string {
+	if name == "mcp_connection_draft" && !result.IsError && !result.PendingApproval {
+		var draft mcpclient.Connection
+		if result.Diagnostic == nil || !result.Diagnostic.Confirmed(diagnostics.VerifyAcceptancePredicate) || json.Unmarshal([]byte(result.Content), &draft) != nil || draft.ID == "" {
+			return i18n.T(ctx, "MCPNoVerifiedOperation")
+		}
+		if draft.OriginBlocked {
+			return i18n.T(ctx, "MCPDraftOriginBlocked")
+		}
+		if required == "connect" {
+			s.pendingID = draft.ID
+		}
+		return ""
+	}
 	if !isMCPInvocation(name) && name != "mcp_connection_action" {
 		return ""
 	}
@@ -203,6 +255,8 @@ func mcpOutcomeBoundary(ctx context.Context, name string, result llm.ToolResult)
 			failure.Code = "request_failed"
 		}
 		switch failure.Code {
+		case "origin_denied":
+			return i18n.T(ctx, "MCPOriginBlocked")
 		case "confirmation_expired":
 			return i18n.T(ctx, "MCPConfirmationExpired")
 		case "confirmation_rejected":
@@ -216,6 +270,14 @@ func mcpOutcomeBoundary(ctx context.Context, name string, result llm.ToolResult)
 		}
 	}
 	if name == "mcp_connection_action" {
+		d := result.Diagnostic
+		if d != nil && d.Outcome == diagnostics.OutcomeFailed && d.Cause != nil && d.Cause.Stage == "discovery" {
+			return i18n.T(ctx, "MCPDiscoveryFailed")
+		}
+		if d == nil || !d.Confirmed(diagnostics.VerifyAcceptancePredicate) {
+			return i18n.T(ctx, "MCPNoVerifiedOperation")
+		}
+		s.pendingID = ""
 		return ""
 	}
 	var execution mcpclient.Execution
