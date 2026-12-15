@@ -51,7 +51,13 @@ func isFullAccessCommand(text string) bool {
 }
 
 func (c *Channel) ownAccessMessage(m *models.Message, msg channel.IncomingMessage, target channel.TelegramTarget) bool {
-	return c.fullAccess != nil && c.botID > 0 && c.instanceID != "" && msg.ChannelType == "telegram" &&
+	return c.fullAccess != nil && c.directOwnerMessage(m, msg, target)
+}
+
+// directOwnerMessage checks native provenance before a message can be moved
+// into a new topic, debounced or passed to the assistant.
+func (c *Channel) directOwnerMessage(m *models.Message, msg channel.IncomingMessage, target channel.TelegramTarget) bool {
+	return c.botID > 0 && c.instanceID != "" && msg.ChannelType == "telegram" &&
 		msg.ChannelInstanceID == c.instanceID && msg.ProvenPrivateRoute && msg.ResolvedUserID != "" &&
 		m.From != nil && !m.From.IsBot && m.From.ID > 0 && c.isAllowed(m.From.ID) && m.From.ID == m.Chat.ID &&
 		m.Chat.Type == models.ChatTypePrivate && msg.UserID == strconv.FormatInt(m.From.ID, 10) &&

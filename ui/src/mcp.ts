@@ -17,6 +17,7 @@ export interface MCPConnection {
   data_domain: string;
   endpoint?: string;
   origin?: string;
+  origin_blocked?: boolean;
   catalog_included?: boolean;
   catalog_count?: number;
   allowed_count?: number;
@@ -26,6 +27,7 @@ export interface MCPConnection {
   runtime_state: string;
   auth_mode: string;
   auth_state: string;
+  oauth_setup?: { issuer: string; client_id: string; scopes: string };
   revision: number;
   generation: number;
   checked_at: string;

@@ -46,6 +46,40 @@ type OAuthStart struct {
 	Revision int64  `json:"revision"`
 }
 
+// OAuthSetup contains the public registration and scopes from a completed sign-in.
+// Never serialize the binding itself, which also holds the refresh token.
+type OAuthSetup struct {
+	Issuer   string `json:"issuer"`
+	ClientID string `json:"client_id"`
+	Scopes   string `json:"scopes"`
+}
+
+// DashboardDetail is exclusive to the authenticated connection detail page.
+// Keep the form fields out of Connection, shared with tools and stored records.
+type DashboardDetail struct {
+	Connection
+	OAuthSetup *OAuthSetup `json:"oauth_setup,omitempty"`
+}
+
+// DashboardConnection reads the owner's connection and sign-in form under one
+// lock so a concurrent edit cannot attach old OAuth settings to a new endpoint.
+func (s *Service) DashboardConnection(ctx context.Context, sc Scope, id string) (DashboardDetail, error) {
+	if sc.CallerID != "dashboard" || s.admit(ctx, sc) != nil {
+		return DashboardDetail{}, ErrDenied
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, err := s.getLocked(sc, id)
+	if err != nil {
+		return DashboardDetail{}, err
+	}
+	detail := DashboardDetail{Connection: s.safeConnectionLocked(c, true)}
+	if b := c.OAuth; b != nil && c.AuthMode == "oauth" && b.ClientID != "" && s.policy.Enabled && s.oauthBindingAllowedLocked(c, b) {
+		detail.OAuthSetup = &OAuthSetup{Issuer: b.Issuer, ClientID: b.ClientID, Scopes: b.Scopes}
+	}
+	return detail, nil
+}
+
 // OAuthFlow binds a one-shot browser authorization to its owner, cookie and policy epoch.
 type OAuthFlow struct {
 	State          string       `json:"state"`

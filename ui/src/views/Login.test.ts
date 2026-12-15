@@ -31,6 +31,7 @@ function createTestRouter() {
       { path: '/', redirect: '/chat' },
       { path: '/chat', name: 'chat', component: { template: '<div />' } },
       { path: '/chat/:id', name: 'conversation', component: { template: '<div />' } },
+      { path: '/mcp', name: 'mcp', component: { template: '<div />' } },
       { path: '/setup', name: 'setup', component: { template: '<div />' }, meta: { admin: true } },
     ],
   })
@@ -152,6 +153,7 @@ describe('Login.vue', () => {
     ['/login', '/chat'],
     ['/login?next=/setup', '/chat'],
     ['/login?next=/chat/42', '/chat/42'],
+    ['/login?next=%2Fmcp%3Fauthorize%3D78aa0bf3-8de6-4a14-9de6-f37091ac370f', '/mcp?authorize=78aa0bf3-8de6-4a14-9de6-f37091ac370f'],
   ])('routes a workspace user from %s to %s on a configured server with an incomplete wizard', async (path, target) => {
     const system = await api.getSystem()
     vi.mocked(api.getSystem).mockResolvedValue({ ...system, workspace_enabled: true, wizard_completed: false })

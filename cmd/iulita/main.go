@@ -2026,6 +2026,9 @@ func main() {
 		tg.SetWeatherController(&telegram.WeatherController{Fetch: weatherSkill.ForecastCard, ResolveLocation: weatherSkill.ResolveCommandLocation, Enabled: dayEnabled("weather"), Widgets: cfg.Telegram.DayWidgets})
 		tg.SetCompactFunc(asst.CompactContext)
 		tg.SetFullAccessStore(store)
+		if mcpService != nil && cfg.Server.Enabled {
+			tg.SetMCPOAuthRedirect(cfg.Skills.MCP.OAuthRedirect)
+		}
 		tg.SetTopicDeletionFunc(asst.CancelConversation)
 		tg.SetInlineWidgetTestMode(tg.IsTestEnvironment())
 		if cfg.Telegram.DayWidgets {

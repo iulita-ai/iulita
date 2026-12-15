@@ -146,9 +146,12 @@ func (s *Server) mcpConnection(c *fiber.Ctx) error {
 	if e != nil {
 		return e
 	}
-	v, e := s.mcp.Connection(c.UserContext(), sc, c.Params("id"))
+	v, e := s.mcp.DashboardConnection(c.UserContext(), sc, c.Params("id"))
 	if e != nil {
 		return mcpError(e)
+	}
+	if s.mcpOAuthRedirect == "" {
+		v.OAuthSetup = nil
 	}
 	return c.JSON(v)
 }

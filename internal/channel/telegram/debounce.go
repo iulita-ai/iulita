@@ -170,12 +170,14 @@ func mergeMessages(msgs []channel.IncomingMessage) channel.IncomingMessage {
 		ResolvedUserID:     msgs[0].ResolvedUserID,
 		MessageID:          msgs[0].MessageID,
 		ProvenPrivateRoute: msgs[0].ProvenPrivateRoute,
+		TelegramDirect:     msgs[0].TelegramDirect,
 		Quote:              msgs[0].Quote,
 	}
 
 	merged.TelegramFullAccessRevision = msgs[0].TelegramFullAccessRevision
 	var texts []string
-	for _, m := range msgs {
+	for i := range msgs {
+		m := &msgs[i]
 		if m.Diagnostics != nil {
 			merged.SourceDiagnostics = append(merged.SourceDiagnostics, m.Diagnostics)
 		}
@@ -191,6 +193,7 @@ func mergeMessages(msgs []channel.IncomingMessage) channel.IncomingMessage {
 		if !merged.ProvenPrivateRoute || m.TelegramFullAccessRevision != merged.TelegramFullAccessRevision {
 			merged.TelegramFullAccessRevision = 0
 		}
+		merged.TelegramDirect = merged.TelegramDirect && merged.ProvenPrivateRoute && m.TelegramDirect
 		if m.Text != "" {
 			texts = append(texts, m.Text)
 		}

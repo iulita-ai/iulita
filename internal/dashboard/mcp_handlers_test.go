@@ -67,6 +67,9 @@ func TestMCPDashboardOwnerAndAdminIsolation(t *testing.T) {
 		if resp.StatusCode != want {
 			t.Fatalf("%s %s => %d want %d: %s", method, path, resp.StatusCode, want, b)
 		}
+		if method == "GET" && want == 200 && resp.Header.Get("Cache-Control") != "no-store" {
+			t.Fatal("private MCP settings must not be cached")
+		}
 		return b
 	}
 	request("GET", "", "", "", "", 401)
@@ -95,7 +98,7 @@ func TestMCPDashboardOwnerAndAdminIsolation(t *testing.T) {
 	request("POST", "/connections", "owner", "regular", `{"label":"bad","endpoint":"https://fixture.example/mcp","data_domain":"personal","owner_id":"other"}`, 400)
 	request("POST", "/connections/"+c.ID+"/credentials", "owner", "regular", `{"revision":1,"mode":"bearer","token":"TOKEN-CANARY"}`, 204)
 	b := request("GET", "/connections/"+c.ID, "owner", "regular", "", 200)
-	if strings.Contains(string(b), "TOKEN-CANARY") {
-		t.Fatal("secret exposed")
+	if strings.Contains(string(b), "TOKEN-CANARY") || strings.Contains(string(b), "oauth_setup") {
+		t.Fatal("bearer credentials or unrelated OAuth setup exposed")
 	}
 }

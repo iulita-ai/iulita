@@ -87,6 +87,8 @@ type IncomingMessage struct {
 	// TelegramFullAccessRevision is captured only on authenticated native ingress.
 	// Zero (including after deserialization) always requires normal confirmations.
 	TelegramFullAccessRevision int64 `json:"-"`
+	// TelegramDirect marks a verified private message with no forwards or intermediary bots.
+	TelegramDirect bool `json:"-"`
 }
 
 // MessageHandler is a callback invoked for each incoming message.
