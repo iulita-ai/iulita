@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"net/url"
 	"strings"
 	"time"
 
@@ -26,6 +27,8 @@ func mcpError(e error) error {
 	switch {
 	case e == nil:
 		return nil
+	case errors.Is(e, mcpclient.ErrOAuthManualRequired):
+		return fiber.NewError(fiber.StatusUnprocessableEntity, "Manual OAuth settings required")
 	case errors.Is(e, mcpclient.ErrDenied):
 		return fiber.NewError(404, "MCP connection or operation not found")
 	case errors.Is(e, mcpclient.ErrBusy):
@@ -283,6 +286,27 @@ func (s *Server) mcpArtifact(c *fiber.Ctx) error {
 	c.Set("Content-Disposition", "attachment; filename=\"mcp-result.json\"")
 	return c.JSON(v.Payload)
 }
+
+// mcpOAuthClient is intentionally public. Its contents are identical for
+// every request and never depend on Host, forwarding headers or user input.
+func (s *Server) mcpOAuthClient(c *fiber.Ctx) error {
+	id, err := mcpclient.OAuthClientID(s.mcpOAuthRedirect)
+	if err != nil {
+		return fiber.ErrNotFound
+	}
+	c.Set("Cache-Control", "public, max-age=300")
+	c.Set("X-Content-Type-Options", "nosniff")
+	return c.JSON(fiber.Map{
+		"client_id":                             id,
+		"client_name":                           "Iulita",
+		"redirect_uris":                         []string{s.mcpOAuthRedirect},
+		"grant_types":                           []string{"authorization_code", "refresh_token"},
+		"response_types":                        []string{"code"},
+		"token_endpoint_auth_method":            "none",
+		"token_endpoint_auth_methods_supported": []string{"none"},
+	})
+}
+
 func (s *Server) mcpOAuthStart(c *fiber.Ctx) error {
 	sc, e := mcpScope(c)
 	if e != nil {
@@ -296,21 +320,22 @@ func (s *Server) mcpOAuthStart(c *fiber.Ctx) error {
 		return fiber.NewError(503, "OAuth callback is not configured")
 	}
 	cookie := mcpOAuthCookie()
-	c.Cookie(&fiber.Cookie{Name: "__Host-iulita-mcp-oauth", Value: cookie, Path: "/", HTTPOnly: true, Secure: true, SameSite: "Lax", Expires: time.Now().Add(10 * time.Minute)})
 	target, e := s.mcp.BeginOAuth(c.UserContext(), sc, c.Params("id"), in, s.mcpOAuthRedirect, cookie)
 	if e != nil {
 		return mcpError(e)
 	}
+	c.Cookie(&fiber.Cookie{Name: "__Host-iulita-mcp-oauth", Value: cookie, Path: "/", HTTPOnly: true, Secure: true, SameSite: "Lax", Expires: time.Now().Add(10 * time.Minute)})
 	return c.JSON(fiber.Map{"url": target})
 }
 func (s *Server) mcpOAuthCallback(c *fiber.Ctx) error {
 	c.Set("Cache-Control", "no-store")
 	c.Set("Referrer-Policy", "no-referrer")
 	c.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
-	if requestErr := s.mcp.FinishOAuth(c.UserContext(), c.Query("state"), c.Query("code"), c.Query("iss"), c.Cookies("__Host-iulita-mcp-oauth")); requestErr != nil {
+	id, requestErr := s.mcp.FinishOAuthConnection(c.UserContext(), c.Query("state"), c.Query("code"), c.Query("iss"), c.Cookies("__Host-iulita-mcp-oauth"))
+	if requestErr != nil {
 		return mcpError(requestErr)
 	}
-	return c.Redirect("/mcp", 303)
+	return c.Redirect("/mcp?authorized="+url.QueryEscape(id), fiber.StatusSeeOther)
 }
 
 func mcpOAuthCookie() string {

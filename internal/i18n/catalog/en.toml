@@ -420,10 +420,10 @@ other = "MCP is waiting for an exact confirmation, or the confirmation could not
 other = "There is no verified successful MCP result. No result contents are available for this reply. The request was not retried automatically; check its status before retrying."
 
 [MCPSetupAuthorize]
-other = "Open the connection in your browser. Review the OAuth settings and choose Sign in."
+other = "Open the connection in your browser, check the server address and choose Sign in. After authorization, choose Connect."
 
 [MCPSetupSelect]
-other = "Choose the connection in your browser. Review the OAuth settings and choose Sign in."
+other = "Choose the connection in your browser and select Sign in. After authorization, choose Connect."
 
 [MCPSetupUnavailable]
 other = "The button is unavailable. Open MCP in the Iulita dashboard and choose Access → OAuth."

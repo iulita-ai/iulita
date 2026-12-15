@@ -20,7 +20,7 @@ const router = createRouter({
       path: '/mcp',
       name: 'mcp',
       component: () => import('./views/MCP.vue'),
-      props: route => ({ authorize: route.query.authorize }),
+      props: route => ({ authorize: route.query.authorize, authorized: route.query.authorized }),
     },
  {
  path: '/facts',

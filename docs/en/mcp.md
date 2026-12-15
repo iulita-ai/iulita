@@ -43,6 +43,21 @@ Personal/work labels guide the owner and assistant; they are not automatic
 content classification or data-loss prevention. Check the selected server and
 arguments when approving each operation.
 
+## OAuth sign-in
+
+For OAuth, open **Access** and choose **Sign in**. If the MCP server names a
+single issuer that supports OAuth Client ID Metadata Documents, Iulita can
+start sign-in without a manually registered client ID. For example, use
+[`https://api.fastmail.com/mcp`](https://www.fastmail.help/hc/en-us/articles/15869557281295-Connecting-AI-tools-via-Fastmail-s-MCP-server)
+for Fastmail. Review the permissions at the provider, then choose **Connect**
+in Iulita to load the catalog.
+
+The provider must be able to fetch `/api/mcp/oauth/client.json` over public
+HTTPS at the configured callback origin. This public document identifies the
+installation and its callback. It contains no account data or credentials.
+For a provider that requires prior registration, use the manual OAuth settings
+to supply the issuer URL, public client ID and scopes.
+
 ## Connect and use a server
 
 1. Add a connection with its HTTPS endpoint and personal or work data domain.

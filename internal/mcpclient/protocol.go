@@ -6,12 +6,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/iulita-ai/iulita/internal/diagnostics"
@@ -306,6 +308,13 @@ type guardedTransport struct {
 	budget        *diagnostics.DispatchBudget
 	budgetContext context.Context
 }
+
+// The SDK flattens HTTP errors during negotiation and may retry with a
+// legacy handshake. Keep only the 401 signal on this discovery request.
+type discoveryAuthKey struct{}
+
+var errDiscoveryAuth = fmt.Errorf("authentication required: %w", ErrUnavailable)
+
 type boundedBody struct {
 	io.ReadCloser
 	left int64
@@ -332,6 +341,11 @@ func (t *guardedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if r.URL.String() != t.endpoint {
 		return nil, ErrDenied
 	}
+	unauthorized, tracking := r.Context().Value(discoveryAuthKey{}).(*atomic.Bool)
+	tracking = tracking && r.Method == http.MethodPost
+	if tracking && unauthorized.Load() {
+		return nil, errDiscoveryAuth
+	}
 	q := r.Clone(r.Context())
 	q.Header = r.Header.Clone()
 	if t.token != "" {
@@ -353,6 +367,11 @@ func (t *guardedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	resp, e := t.base.RoundTrip(q)
 	if e != nil {
 		return nil, ErrUnavailable
+	}
+	if tracking && resp.StatusCode == http.StatusUnauthorized {
+		unauthorized.Store(true)
+		closeQuietly(resp.Body)
+		return nil, errDiscoveryAuth
 	}
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		closeQuietly(resp.Body)
@@ -450,13 +469,21 @@ func (p *SDKProtocol) open(ctx, lifetime, budgetContext context.Context, c Conne
 
 // Discover collects a bounded complete catalog from one isolated owner runtime.
 func (p *SDKProtocol) Discover(ctx context.Context, c Connection) ([]Item, error) {
+	var unauthorized atomic.Bool
+	ctx = context.WithValue(ctx, discoveryAuthKey{}, &unauthorized)
 	session, release, e := p.acquire(ctx, c)
 	if e != nil {
+		if unauthorized.Load() {
+			return nil, errDiscoveryAuth
+		}
 		return nil, e
 	}
 	healthy := false
 	defer func() { release(healthy) }()
 	items, err := discoverSession(ctx, session)
+	if unauthorized.Load() {
+		return nil, errDiscoveryAuth
+	}
 	healthy = err == nil
 	return items, err
 }

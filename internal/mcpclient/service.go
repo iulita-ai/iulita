@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -511,6 +512,9 @@ func (s *Service) SetCredentials(ctx context.Context, sc Scope, id string, revis
 		c.AuthState = "none"
 	}
 	c.Desired = "disabled"
+	c.Health = "stopped"
+	c.CheckedAt = time.Time{}
+	c.ErrorCode = ""
 	c.Generation++
 	c.Revision++
 	c.DiagnosticEpoch++
@@ -657,6 +661,9 @@ func (s *Service) Action(ctx context.Context, sc Scope, id, action string, revis
 	if err != nil {
 		c.Health = "degraded"
 		c.ErrorCode = "discovery_failed"
+		if errors.Is(err, errDiscoveryAuth) {
+			c.ErrorCode = "auth_required"
+		}
 	} else {
 		c.Health = "ready"
 		c.ErrorCode = ""
