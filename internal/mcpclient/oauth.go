@@ -6,9 +6,11 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -16,6 +18,9 @@ import (
 	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 )
+
+// ErrOAuthManualRequired means the owner must specify an issuer and a registered client.
+var ErrOAuthManualRequired = errors.New("MCP OAuth requires a manually configured issuer and client ID")
 
 // OAuthBinding contains encrypted owner-specific OAuth material; SDK OAuth and
 // credential fallback are deliberately not used.
@@ -31,19 +36,22 @@ type OAuthBinding struct {
 }
 
 type authorizationMetadata struct {
-	RequireIssuer         bool     `json:"authorization_response_iss_parameter_supported"`
-	Issuer                string   `json:"issuer"`
-	AuthorizationEndpoint string   `json:"authorization_endpoint"`
-	TokenEndpoint         string   `json:"token_endpoint"`
-	Challenges            []string `json:"code_challenge_methods_supported"`
+	RequireIssuer           bool            `json:"authorization_response_iss_parameter_supported"`
+	ClientMetadataSupported json.RawMessage `json:"client_id_metadata_document_supported"`
+	Issuer                  string          `json:"issuer"`
+	AuthorizationEndpoint   string          `json:"authorization_endpoint"`
+	TokenEndpoint           string          `json:"token_endpoint"`
+	Challenges              []string        `json:"code_challenge_methods_supported"`
 }
 
-// OAuthStart specifies a preregistered public client and deployment-approved issuer.
+// OAuthStart selects either the installation's public metadata document or
+// a preregistered client at an explicitly chosen issuer.
 type OAuthStart struct {
-	ClientID string `json:"client_id"`
-	Issuer   string `json:"issuer"`
-	Scopes   string `json:"scopes"`
-	Revision int64  `json:"revision"`
+	Automatic bool   `json:"automatic,omitempty"`
+	ClientID  string `json:"client_id"`
+	Issuer    string `json:"issuer"`
+	Scopes    string `json:"scopes"`
+	Revision  int64  `json:"revision"`
 }
 
 // OAuthSetup contains the public registration and scopes from a completed sign-in.
@@ -322,10 +330,23 @@ func (s *Service) authHTTP(ctx context.Context, method, endpoint string, form ur
 	return nil
 }
 
-// BeginOAuth uses a preregistered public client and an explicitly approved issuer.
-// Dynamic client registration is intentionally unavailable, not guessed.
+// BeginOAuth never registers a client dynamically. Automatic selection requires a
+// single trusted issuer that explicitly accepts client ID metadata documents.
 func (s *Service) BeginOAuth(ctx context.Context, sc Scope, id string, in OAuthStart, redirect, cookie string) (string, error) {
-	if s.admit(ctx, sc) != nil || sc.CallerID != "dashboard" || cookie == "" || in.ClientID == "" || len(in.ClientID) > 2048 || len(in.Scopes) > 2048 {
+	if s.admit(ctx, sc) != nil || sc.CallerID != "dashboard" || cookie == "" || len(in.Scopes) > 2048 {
+		return "", ErrDenied
+	}
+	if in.Automatic {
+		if in.ClientID != "" || in.Issuer != "" {
+			return "", ErrInvalid
+		}
+		clientID, err := OAuthClientID(redirect)
+		if err != nil {
+			return "", err
+		}
+		in.ClientID = clientID
+	}
+	if in.ClientID == "" || len(in.ClientID) > 2048 {
 		return "", ErrDenied
 	}
 	ctx, done, workErr := s.networkWork(ctx, id)
@@ -337,9 +358,12 @@ func (s *Service) BeginOAuth(ctx context.Context, sc Scope, id string, in OAuthS
 	if e != nil || u.RawQuery != "" {
 		return "", ErrInvalid
 	}
-	issuer, e := validateEndpoint(in.Issuer)
-	if e != nil || issuer.RawQuery != "" {
-		return "", ErrInvalid
+	var issuer *url.URL
+	if !in.Automatic {
+		issuer, e = validateEndpoint(in.Issuer)
+		if e != nil || issuer.RawQuery != "" {
+			return "", ErrInvalid
+		}
 	}
 	s.mu.Lock()
 	c, e := s.getLocked(sc, id)
@@ -355,7 +379,7 @@ func (s *Service) BeginOAuth(ctx context.Context, sc Scope, id string, in OAuthS
 		s.mu.Unlock()
 		return "", ErrInvalid
 	}
-	if !s.originAllowedLocked(c.Endpoint) || !s.originAllowedLocked(in.Issuer) {
+	if !s.originAllowedLocked(c.Endpoint) || (!in.Automatic && !s.originAllowedLocked(in.Issuer)) {
 		s.mu.Unlock()
 		return "", ErrOriginDenied
 	}
@@ -385,13 +409,19 @@ func (s *Service) BeginOAuth(ctx context.Context, sc Scope, id string, in OAuthS
 			if err != nil {
 				return "", ErrInvalid
 			}
+			seenBearer := false
 			for _, challenge := range challenges {
-				if challenge.Scheme == "bearer" {
-					challengeURL = challenge.Params["resource_metadata"]
-					challengeScopes = challenge.Params["scope"]
-					if challengeURL != "" {
-						break
-					}
+				if challenge.Scheme != "bearer" {
+					continue
+				}
+				if in.Automatic && seenBearer {
+					return "", ErrOAuthManualRequired
+				}
+				seenBearer = true
+				challengeURL = challenge.Params["resource_metadata"]
+				challengeScopes = challenge.Params["scope"]
+				if challengeURL != "" && !in.Automatic {
+					break
 				}
 			}
 		}
@@ -413,20 +443,30 @@ func (s *Service) BeginOAuth(ctx context.Context, sc Scope, id string, in OAuthS
 	}
 	if in.Scopes == "" {
 		in.Scopes = challengeScopes
-		if in.Scopes == "" {
+		// scopes_supported is a list of possible grants, not a request for all of them.
+		if in.Scopes == "" && !in.Automatic {
 			in.Scopes = strings.Join(protected.Scopes, " ")
 		}
 		if len(in.Scopes) > 2048 {
 			return "", ErrInvalid
 		}
 	}
-	matches := false
-	for _, as := range protected.Servers {
-		if as == in.Issuer {
-			matches = true
+	if in.Automatic {
+		if len(protected.Servers) != 1 {
+			return "", ErrOAuthManualRequired
 		}
-	}
-	if !matches {
+		in.Issuer = protected.Servers[0]
+		issuer, e = validateEndpoint(in.Issuer)
+		if e != nil || issuer.RawQuery != "" || issuer.ForceQuery {
+			return "", ErrOAuthManualRequired
+		}
+		s.mu.Lock()
+		allowed := s.originAllowedLocked(in.Issuer)
+		s.mu.Unlock()
+		if !allowed {
+			return "", ErrOriginDenied
+		}
+	} else if !slices.Contains(protected.Servers, in.Issuer) {
 		return "", ErrDenied
 	}
 	var metadata authorizationMetadata
@@ -450,13 +490,10 @@ func (s *Service) BeginOAuth(ctx context.Context, sc Scope, id string, in OAuthS
 	if metadata.Issuer != in.Issuer {
 		return "", ErrDenied
 	}
-	pkce := false
-	for _, m := range metadata.Challenges {
-		if m == "S256" {
-			pkce = true
-		}
+	if in.Automatic && string(metadata.ClientMetadataSupported) != "true" {
+		return "", ErrOAuthManualRequired
 	}
-	if !pkce {
+	if !slices.Contains(metadata.Challenges, "S256") {
 		return "", ErrDenied
 	}
 	for _, endpoint := range []string{metadata.AuthorizationEndpoint, metadata.TokenEndpoint} {
@@ -498,7 +535,11 @@ func (s *Service) BeginOAuth(ctx context.Context, sc Scope, id string, in OAuthS
 	q.Set("response_type", "code")
 	q.Set("client_id", in.ClientID)
 	q.Set("redirect_uri", redirect)
-	q.Set("scope", in.Scopes)
+	if in.Automatic && in.Scopes == "" {
+		q.Del("scope")
+	} else {
+		q.Set("scope", in.Scopes)
+	}
 	q.Set("state", flow.State)
 	q.Set("resource", resource)
 	q.Set("code_challenge", digest(flow.Verifier))
@@ -509,45 +550,52 @@ func (s *Service) BeginOAuth(ctx context.Context, sc Scope, id string, in OAuthS
 
 // FinishOAuth consumes browser state once before exchanging an owner-bound code.
 func (s *Service) FinishOAuth(ctx context.Context, state, code, issuer, cookie string) error {
+	_, err := s.FinishOAuthConnection(ctx, state, code, issuer, cookie)
+	return err
+}
+
+// FinishOAuthConnection returns the bound connection ID only after the new
+// credentials have been saved and the browser state consumed.
+func (s *Service) FinishOAuthConnection(ctx context.Context, state, code, issuer, cookie string) (string, error) {
 	if len(state) > 128 || len(code) > 8192 || state == "" || code == "" || cookie == "" {
-		return ErrDenied
+		return "", ErrDenied
 	}
 	row, e := s.repo.GetMCPOAuthFlow(ctx, "oauth-"+digest(state))
 	if e != nil {
-		return ErrDenied
+		return "", ErrDenied
 	}
 	p, err := s.vault.OpenPrivate(row.Payload)
 	var flow OAuthFlow
 	if err != nil || json.Unmarshal([]byte(p), &flow) != nil || row.OwnerID != flow.Owner {
-		return ErrDenied
+		return "", ErrDenied
 	}
 	flowRevision := row.Revision
 	if flow.Used || time.Now().After(flow.ExpiresAt) || flow.CookieHash != digest(cookie) || (issuer != "" && flow.Binding.Issuer != issuer) || (issuer == "" && flow.Binding.RequireIssuer) {
-		return ErrDenied
+		return "", ErrDenied
 	}
 	sc := Scope{OwnerID: flow.Owner, CallerID: "dashboard", Private: true}
 	if s.admit(ctx, sc) != nil {
-		return ErrDenied
+		return "", ErrDenied
 	}
 	ctx, done, workErr := s.networkWork(ctx, flow.ConnectionID)
 	if workErr != nil {
-		return workErr
+		return "", workErr
 	}
 	defer done()
 	s.mu.Lock()
 	c, e := s.getLocked(sc, flow.ConnectionID)
 	if e != nil || c.Generation != flow.Generation || !s.policy.Enabled || s.policy.Revision != flow.PolicyRevision || s.revisions["oauth-"+digest(state)] != flowRevision {
 		s.mu.Unlock()
-		return ErrConflict
+		return "", ErrConflict
 	}
 	if !s.oauthBindingAllowedLocked(c, &flow.Binding) {
 		s.mu.Unlock()
-		return ErrOriginDenied
+		return "", ErrOriginDenied
 	}
 	flow.Used = true
 	if requestErr := s.saveLocked(flow.Owner, "oauth-"+digest(state), "oauth", flow, "oauth_state"); requestErr != nil {
 		s.mu.Unlock()
-		return requestErr
+		return "", requestErr
 	}
 	s.mu.Unlock()
 	var token struct {
@@ -558,16 +606,16 @@ func (s *Service) FinishOAuth(ctx context.Context, state, code, issuer, cookie s
 		Scope   string `json:"scope"`
 	}
 	if requestErr := s.authHTTP(ctx, "POST", flow.Binding.TokenEndpoint, url.Values{"grant_type": {"authorization_code"}, "code": {code}, "client_id": {flow.Binding.ClientID}, "redirect_uri": {flow.Redirect}, "code_verifier": {flow.Verifier}, "resource": {flow.Binding.Resource}}, &token); requestErr != nil {
-		return requestErr
+		return "", requestErr
 	}
 	if token.Access == "" || !strings.EqualFold(token.Type, "Bearer") || strings.ContainsAny(token.Access, "\r\n") || len(token.Access) > 16384 || token.Scope != "" && !sameScopes(token.Scope, flow.Binding.Scopes) {
-		return ErrDenied
+		return "", ErrDenied
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c, e = s.getLocked(sc, flow.ConnectionID)
 	if e != nil || c.Generation != flow.Generation || !s.policy.Enabled || s.policy.Revision != flow.PolicyRevision || !s.oauthBindingAllowedLocked(c, &flow.Binding) {
-		return ErrConflict
+		return "", ErrConflict
 	}
 	s.stopLocked(c.ID)
 	c.Token = token.Access
@@ -589,8 +637,15 @@ func (s *Service) FinishOAuth(ctx context.Context, state, code, issuer, cookie s
 	c.DiagnosticEpoch++
 	c.Desired = "disabled"
 	c.Health = "stopped"
+	// The catalog check used the previous credentials. Clear both fields so
+	// reload cannot mistake a failed first probe for a successful empty catalog.
+	c.ErrorCode = ""
+	c.CheckedAt = time.Time{}
 	for i := range c.Items {
 		c.Items[i].Allowed = false
 	}
-	return s.saveLocked(sc.OwnerID, c.ID, "connection", c, "oauth_authorized")
+	if err := s.saveLocked(sc.OwnerID, c.ID, "connection", c, "oauth_authorized"); err != nil {
+		return "", err
+	}
+	return c.ID, nil
 }

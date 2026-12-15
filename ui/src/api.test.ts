@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest'
 import {
   setTokens, clearTokens, getAccessToken, getRefreshToken,
-  isLoggedIn, isAdmin, currentUser, parseToken, ensureFreshAccessToken, api,
+  isLoggedIn, isAdmin, currentUser, parseToken, ensureFreshAccessToken, api, mcpAPI,
 } from './api'
 
 // Helper: create a fake JWT token with given payload
@@ -200,6 +200,11 @@ describe('API methods (HTTP)', () => {
       setTokens(adminToken(), 'rt')
       fetchMock.mockResolvedValue(new Response('{"error":"not found"}', { status: 404 }))
       await expect(api.getSystem()).rejects.toThrow('not found')
+    })
+    it('preserves the status of an OAuth manual setup response', async () => {
+      fetchMock.mockResolvedValue(new Response('{"error":"manual setup required"}', { status: 422 }))
+      await expect(mcpAPI.oauth('fixture', { revision: 1, automatic: true }))
+        .rejects.toMatchObject({ status: 422, message: 'manual setup required' })
     })
   })
 

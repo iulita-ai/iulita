@@ -376,6 +376,7 @@ func New(cfg Config) *Server {
 	}
 
 	if s.mcp != nil && s.authService != nil {
+		app.Get(mcpclient.OAuthClientPath, s.mcpOAuthClient)
 		api.Get("/mcp/oauth/callback", s.mcpOAuthCallback)
 	}
 

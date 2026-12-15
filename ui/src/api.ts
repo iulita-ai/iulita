@@ -721,14 +721,12 @@ async function handleResponse<T>(res: Response): Promise<T> {
   }
   if (!res.ok) {
     const body = await res.text()
-    // Try to extract "error" field from JSON response.
+    let message = `API error ${res.status}: ${body}`
     try {
       const parsed = JSON.parse(body)
-      if (parsed.error) throw new Error(parsed.error)
-    } catch (e: any) {
-      if (e.message && e.message !== body) throw e
-    }
-    throw new Error(`API error ${res.status}: ${body}`)
+      if (typeof parsed?.error === 'string' && parsed.error) message = parsed.error
+    } catch { /* The response was not JSON. */ }
+    throw Object.assign(new Error(message), { status: res.status })
   }
   // 204 No Content or empty body — return empty object.
   if (res.status === 204 || res.headers.get('content-length') === '0') {

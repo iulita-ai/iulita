@@ -70,6 +70,7 @@ func TestMCPConnectionRequiresMatchingEvidence(t *testing.T) {
 		{"wrong connection", "other", "enabled", "ready", ""},
 		{"checked draft", "fixture", "draft", "ready", ""},
 		{"discovery failed", "fixture", "enabled", "degraded", "discovery_failed"},
+		{"authentication required", "fixture", "enabled", "degraded", "auth_required"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			text, err := encode(mcpclient.Connection{ID: tc.id, Desired: tc.desired, Health: tc.health, ErrorCode: tc.code, Revision: 3, Generation: 2, CheckedAt: checked})
@@ -80,7 +81,10 @@ func TestMCPConnectionRequiresMatchingEvidence(t *testing.T) {
 			if d == nil || d.Validate() != nil || d.Outcome == diagnostics.OutcomeSucceeded {
 				t.Fatalf("invalid proof for connect: %+v", d)
 			}
-			if tc.code == "discovery_failed" && (d.Outcome != diagnostics.OutcomeFailed || d.EffectState != diagnostics.EffectConfirmed || d.EffectKind != diagnostics.EffectLocalWrite) {
+			if tc.code == "auth_required" && (d.Cause == nil || d.Cause.Category != diagnostics.CategoryAuthentication || d.Cause.Code != "authentication_rejected") {
+				t.Fatalf("missing authentication failure: %+v", d)
+			}
+			if tc.code != "" && (d.Outcome != diagnostics.OutcomeFailed || d.EffectState != diagnostics.EffectConfirmed || d.EffectKind != diagnostics.EffectLocalWrite) {
 				t.Fatalf("expected failed discovery with persisted local state: %+v", d)
 			}
 		})

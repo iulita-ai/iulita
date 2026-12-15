@@ -30,7 +30,7 @@
       /><span>{{ t("mcp.globalEnabled") }}</span></n-space
     >
     <n-alert
-      v-if="oauthLink && loaded && !selected && !selecting"
+      v-if="(oauthLink || oauthCallback) && loaded && !selected && !selecting"
       :type="authorize === 'select' && connections.length ? 'info' : 'warning'"
       role="status"
       >{{ oauthNotice }}</n-alert
@@ -60,9 +60,14 @@
           <span>{{ status(c) }}</span>
         </button>
       </nav>
-      <section v-if="selected" class="mcp-details" :aria-label="selected.label">
+      <section
+        v-if="selected"
+        ref="connectionPanel"
+        class="mcp-details"
+        :aria-label="selected.label"
+      >
         <n-space vertical :size="16">
-          <div>
+          <div v-if="!oauthLink">
             <h2>{{ selected.label }}</h2>
             <n-text depth="3">{{
               selected.transport === "stdio"
@@ -70,7 +75,7 @@
                 : selected.endpoint
             }}</n-text>
           </div>
-          <n-space
+          <n-space v-if="!oauthLink"
             ><n-tag
               :type="
                 snapshot.enabled &&
@@ -87,6 +92,7 @@
           >
           <n-alert
             v-if="
+              selected.error_code !== 'auth_required' &&
               ['expired', 'refresh_failed', 'revoked'].includes(
                 selected.auth_state,
               )
@@ -94,11 +100,42 @@
             type="warning"
             >{{ t("mcp.authAttention") }}</n-alert
           >
-          <n-alert v-if="selected.error_code" type="warning"
-            >{{ t("mcp.connectionFailed") }} ({{
-              selected.error_code
-            }})</n-alert
+          <n-alert v-if="!oauthLink && selected.error_code" type="warning">
+            <n-space vertical align="start">
+              {{
+                t(
+                  selected.error_code === "auth_required"
+                    ? "mcp.authRequired"
+                    : "mcp.connectionFailed",
+                )
+              }}
+              <n-button
+                v-if="
+                  selected.error_code === 'auth_required' ||
+                  (selected.error_code === 'discovery_failed' &&
+                    selected.auth_mode === 'none')
+                "
+                @click="showAccess"
+                >{{ t("mcp.setupAccess") }}</n-button
+              >
+            </n-space>
+          </n-alert>
+          <n-alert
+            v-else-if="readyToConnect"
+            type="success"
+            role="status"
+            class="mcp-oauth-confirm"
           >
+            <n-space vertical align="start">
+              {{ t("mcp.oauthAuthorized") }}
+              <n-button
+                type="primary"
+                :disabled="busy"
+                @click="act('connect')"
+                >{{ t("mcp.connect") }}</n-button
+              >
+            </n-space>
+          </n-alert>
           <n-space v-if="!oauthLink">
             <n-button :disabled="busy" @click="edit">{{
               t("mcp.edit")
@@ -109,8 +146,9 @@
               >{{ t("mcp.check") }}</n-button
             >
             <n-button
+              v-if="!readyToConnect"
               type="primary"
-              :disabled="busy || !snapshot.enabled"
+              :disabled="busy || !snapshot.enabled || originBlocked"
               @click="
                 act(
                   selected.desired_state === 'enabled'
@@ -199,6 +237,72 @@
             </n-tab-pane>
             <n-tab-pane name="auth" :tab="t('mcp.access')">
               <n-space vertical>
+                <section
+                  v-if="selected.transport === 'http'"
+                  ref="oauthPanel"
+                  class="mcp-oauth"
+                >
+                  <h2 v-if="oauthLink">{{ selected.label }}</h2>
+                  <h3>OAuth</h3>
+                  <form
+                    class="mcp-form"
+                    autocomplete="off"
+                    @submit.prevent="startOAuth"
+                  >
+                    <div class="mcp-oauth-target">
+                      <n-text depth="3">{{ selected.endpoint }}</n-text>
+                    </div>
+                    <n-alert v-if="originBlocked" type="warning">{{
+                      t("mcp.oauthBlocked")
+                    }}</n-alert>
+                    <n-alert v-else-if="!snapshot.enabled" type="warning">{{
+                      t("mcp.disabledHint")
+                    }}</n-alert>
+                    <span v-else-if="!manualOAuth">{{
+                      t("mcp.oauthHint")
+                    }}</span>
+                    <n-alert v-if="oauthFailed" type="error" role="alert">{{
+                      t("mcp.oauthFailed")
+                    }}</n-alert>
+                    <details :open="manualOAuth">
+                      <summary @click.prevent="manualOAuth = !manualOAuth">
+                        {{ t("mcp.oauthManual") }}
+                      </summary>
+                      <div class="mcp-form">
+                        <n-alert
+                          v-if="manualRequired"
+                          type="info"
+                          role="status"
+                          >{{ t("mcp.oauthManualRequired") }}</n-alert
+                        >
+                        <label
+                          >{{ t("mcp.issuer")
+                          }}<n-input
+                            v-model:value="issuer"
+                            :aria-label="t('mcp.issuer')"
+                            :placeholder="t('mcp.issuer')" /></label
+                        ><label
+                          >Client ID<n-input
+                            v-model:value="clientID"
+                            placeholder="Client ID"
+                            aria-label="Client ID" /></label
+                        ><label
+                          >{{ t("mcp.scopes")
+                          }}<n-input
+                            v-model:value="scopes"
+                            :aria-label="t('mcp.scopes')"
+                            :placeholder="t('mcp.scopes')"
+                        /></label>
+                      </div>
+                    </details>
+                    <n-button
+                      attr-type="submit"
+                      type="primary"
+                      :disabled="!canSignIn"
+                      >{{ t("mcp.signIn") }}</n-button
+                    >
+                  </form>
+                </section>
                 <n-alert v-if="!oauthLink" type="info">{{
                   t("mcp.secretHint")
                 }}</n-alert>
@@ -237,57 +341,6 @@
                     t("mcp.saveAccess")
                   }}</n-button>
                 </form>
-                <details
-                  v-if="selected.transport === 'http'"
-                  ref="oauthPanel"
-                  class="mcp-oauth"
-                  :open="oauthLink"
-                >
-                  <summary>OAuth</summary>
-                  <form
-                    class="mcp-form"
-                    autocomplete="off"
-                    @submit.prevent="startOAuth"
-                  >
-                    <div v-if="oauthLink" class="mcp-oauth-target">
-                      <strong>{{ selected.label }}</strong>
-                      <n-text depth="3">{{ selected.endpoint }}</n-text>
-                      <span v-if="!originBlocked">{{
-                        t(
-                          snapshot.enabled
-                            ? "mcp.oauthHint"
-                            : "mcp.disabledHint",
-                        )
-                      }}</span>
-                    </div>
-                    <n-alert v-if="originBlocked" type="warning">{{
-                      t("mcp.oauthBlocked")
-                    }}</n-alert>
-                    <label
-                      >{{ t("mcp.issuer")
-                      }}<n-input
-                        v-model:value="issuer"
-                        :aria-label="t('mcp.issuer')"
-                        :placeholder="t('mcp.issuer')" /></label
-                    ><label
-                      >Client ID<n-input
-                        v-model:value="clientID"
-                        placeholder="Client ID"
-                        aria-label="Client ID" /></label
-                    ><label
-                      >{{ t("mcp.scopes")
-                      }}<n-input
-                        v-model:value="scopes"
-                        :aria-label="t('mcp.scopes')"
-                        :placeholder="t('mcp.scopes')" /></label
-                    ><n-button
-                      attr-type="submit"
-                      :type="oauthLink ? 'primary' : 'default'"
-                      :disabled="!canSignIn"
-                      >{{ t("mcp.signIn") }}</n-button
-                    >
-                  </form>
-                </details>
                 <a v-if="oauthLink" href="/mcp" class="mcp-settings-link">{{
                   t("mcp.allSettings")
                 }}</a>
@@ -492,10 +545,18 @@ import { isAdmin, mcpAPI } from "../api";
 import type { MCPConnection, MCPItem, MCPPlan, MCPSnapshot } from "../mcp";
 const props = defineProps<{
   authorize?: LocationQueryValue | LocationQueryValue[];
+  authorized?: LocationQueryValue | LocationQueryValue[];
 }>();
 const oauthLink = computed(() => props.authorize !== undefined);
+const oauthCallback = computed(
+  () => !oauthLink.value && props.authorized !== undefined,
+);
 const activeTab = ref("tool");
-const oauthPanel = ref<HTMLDetailsElement | null>(null);
+const connectionPanel = ref<HTMLElement | null>(null);
+const oauthPanel = ref<HTMLElement | null>(null);
+const manualOAuth = ref(false);
+const manualRequired = ref(false);
+const oauthFailed = ref(false);
 const { t, locale } = useI18n();
 const dialog = useDialog();
 const theme = useThemeVars();
@@ -512,6 +573,7 @@ const connections = computed(() =>
     : snapshot.value.connections,
 );
 const oauthNotice = computed(() => {
+  if (oauthCallback.value) return t("mcp.oauthUnverified");
   if (!connections.value.length) return t("mcp.oauthEmpty");
   return t(
     props.authorize === "select" ? "mcp.oauthSelect" : "mcp.oauthUnavailable",
@@ -541,14 +603,31 @@ const originBlocked = computed(
       (c) => c.id === selected.value?.id && c.origin_blocked,
     ),
 );
+function validOAuth(c: MCPConnection) {
+  return (
+    c.transport === "http" &&
+    c.auth_mode === "oauth" &&
+    c.auth_state === "valid"
+  );
+}
+const readyToConnect = computed(
+  () =>
+    oauthCallback.value &&
+    selected.value &&
+    selected.value.id === props.authorized &&
+    validOAuth(selected.value) &&
+    !selected.value.error_code &&
+    selected.value.desired_state === "disabled" &&
+    !originBlocked.value &&
+    snapshot.value.enabled,
+);
 const canSignIn = computed(
   () =>
     !busy.value &&
     snapshot.value.enabled &&
     selected.value?.transport === "http" &&
     !originBlocked.value &&
-    !!issuer.value.trim() &&
-    !!clientID.value.trim(),
+    (!manualOAuth.value || (!!issuer.value.trim() && !!clientID.value.trim())),
 );
 const callConnection = ref<MCPConnection | null>(null);
 let selectionVersion = 0;
@@ -648,7 +727,10 @@ function setConnection(c: MCPConnection | null) {
   headers.value = "{}";
   authMode.value = c && c.auth_mode !== "oauth" ? c.auth_mode : "none";
   // Only authenticated, owner-scoped details supply OAuth form values.
-  const setup = oauthLink.value ? c?.oauth_setup : undefined;
+  const setup = c?.oauth_setup;
+  manualOAuth.value = false;
+  manualRequired.value = false;
+  oauthFailed.value = false;
   issuer.value = setup?.issuer ?? "";
   clientID.value = setup?.client_id ?? "";
   scopes.value = setup?.scopes ?? "";
@@ -686,17 +768,20 @@ async function load(silent = false, routeChanged = false) {
       )
         setConnection(null);
       else setConnection(next);
-    } else if (oauthLink.value) {
+    } else if (oauthLink.value || oauthCallback.value) {
       // An expired or foreign link must never select a different connection.
       setConnection(null);
-      const id = props.authorize;
+      const id = oauthCallback.value ? props.authorized : props.authorize;
       if (
         firstLoad &&
+        !(oauthLink.value && props.authorized !== undefined) &&
         typeof id === "string" &&
         /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id) &&
-        connections.value.some((c) => c.id === id)
+        connections.value.some(
+          (c) => c.id === id && (!oauthCallback.value || validOAuth(c)),
+        )
       )
-        await select(id);
+        await select(id, oauthCallback.value);
     } else if (s.connections.length) await select(s.connections[0]!.id);
     else setConnection(null);
   } catch (e) {
@@ -706,7 +791,12 @@ async function load(silent = false, routeChanged = false) {
     if (request === loadVersion) loading.value = false;
   }
 }
-async function select(id: string) {
+async function showAccess() {
+  activeTab.value = "auth";
+  await nextTick();
+  oauthPanel.value?.scrollIntoView?.({ block: "start" });
+}
+async function select(id: string, fromCallback = false) {
   const version = ++selectionVersion;
   selecting.value = true;
   error.value = "";
@@ -720,12 +810,14 @@ async function select(id: string) {
       error.value = t("mcp.loadFailed");
       return;
     }
-    activeTab.value = oauthLink.value ? "auth" : "tool";
+    if (fromCallback && !validOAuth(next)) return;
+    activeTab.value = "tool";
     setConnection(next);
-    if (oauthLink.value) {
+    if (oauthLink.value) await showAccess();
+    else if (fromCallback) {
       await nextTick();
       if (!disposed && version === selectionVersion)
-        oauthPanel.value?.scrollIntoView?.({ block: "start" });
+        connectionPanel.value?.scrollIntoView?.({ block: "start" });
     }
   } catch (e) {
     if (!disposed && version === selectionVersion) error.value = String(e);
@@ -850,19 +942,41 @@ async function startOAuth() {
   const c = selected.value;
   if (!c || !canSignIn.value) return;
   const version = selectionVersion;
-  await work(async () => {
-    const v = await mcpAPI.oauth(c.id, {
-      revision: c.revision,
-      issuer: issuer.value,
-      client_id: clientID.value,
-      scopes: scopes.value,
-    });
-    if (disposed || version !== selectionVersion || selected.value !== c)
-      return;
+  const current = () =>
+    !disposed && version === selectionVersion && selected.value === c;
+  const registration = manualOAuth.value
+    ? {
+        issuer: issuer.value.trim(),
+        client_id: clientID.value.trim(),
+        scopes: scopes.value.trim(),
+      }
+    : c.oauth_setup;
+  const request = registration
+    ? {
+        revision: c.revision,
+        issuer: registration.issuer,
+        client_id: registration.client_id,
+        scopes: registration.scopes,
+      }
+    : { revision: c.revision, automatic: true };
+  busy.value = true;
+  oauthFailed.value = false;
+  error.value = "";
+  try {
+    const v = await mcpAPI.oauth(c.id, request);
+    if (!current() || !snapshot.value.enabled || originBlocked.value) return;
     const url = new URL(v.url);
     if (url.protocol !== "https:") throw new Error(t("mcp.invalidURL"));
     window.location.assign(url.href);
-  });
+  } catch (e) {
+    if (!current()) return;
+    if (e && typeof e === "object" && "status" in e && e.status === 422) {
+      manualRequired.value = manualOAuth.value = true;
+      await showAccess();
+    } else oauthFailed.value = true;
+  } finally {
+    busy.value = false;
+  }
 }
 function danger(action: string) {
   const c = selected.value;
@@ -915,18 +1029,15 @@ async function output(id: string) {
   });
 }
 let poller: ReturnType<typeof setInterval> | undefined;
-watch(
-  () => props.authorize,
-  () => {
-    selectionVersion++;
-    selecting.value = false;
-    loaded.value = false;
-    setConnection(null);
-    showCreate.value = showCall.value = showOutput.value = false;
-    callConnection.value = null;
-    void load(false, true);
-  },
-);
+watch([() => props.authorize, () => props.authorized], () => {
+  selectionVersion++;
+  selecting.value = false;
+  loaded.value = false;
+  setConnection(null);
+  showCreate.value = showCall.value = showOutput.value = false;
+  callConnection.value = null;
+  void load(false, true);
+});
 onMounted(() => {
   void load();
   poller = setInterval(() => {
@@ -1030,6 +1141,7 @@ onUnmounted(() => {
   flex-direction: column;
   gap: 6px;
 }
+.mcp-details,
 .mcp-oauth {
   scroll-margin-block-start: 72px;
 }
@@ -1037,6 +1149,12 @@ onUnmounted(() => {
   display: grid;
   gap: 6px;
   overflow-wrap: anywhere;
+}
+.mcp-oauth h3 {
+  margin: 0 0 8px;
+}
+.mcp-oauth summary {
+  color: var(--mcp-accent);
 }
 .mcp-settings-link {
   display: inline-flex;

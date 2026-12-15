@@ -1,9 +1,10 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushPromises, mount } from "@vue/test-utils";
 import MCP from "./MCP.vue";
 import { NSelect } from "naive-ui";
 import { mcpAPI } from "../api";
 import router from "../router";
+import i18n from "../i18n";
 import type { MCPConnection } from "../mcp";
 const { warning } = vi.hoisted(() => ({ warning: vi.fn() }));
 vi.mock("naive-ui", async () => {
@@ -125,7 +126,8 @@ describe("MCP owner connection controls", () => {
     expect(button(w, "Save access")).toBeDefined();
     expect(button(w, "Remove authorization")).toBeDefined();
     expect(button(w, "Delete connection")).toBeDefined();
-    expect(w.get(".mcp-oauth").attributes("open")).toBeUndefined();
+    expect(w.get(".mcp-oauth details").attributes("open")).toBeUndefined();
+    expect(button(w, "Sign in").attributes("disabled")).toBeUndefined();
     expect(w.find(".mcp-settings-link").exists()).toBe(false);
     w.unmount();
   });
@@ -295,8 +297,8 @@ describe("MCP OAuth links", () => {
     expect(mcpAPI.connection).toHaveBeenCalledTimes(1);
     expect(mcpAPI.connection).toHaveBeenCalledWith(target.id);
     expect(w.get(".mcp-details h2").text()).toBe(target.label);
-    expect(w.get("details.mcp-oauth").attributes("open")).toBeDefined();
-    expect(scroll.mock.instances).toContain(w.get("details.mcp-oauth").element);
+    expect(w.get(".mcp-oauth details").attributes("open")).toBeUndefined();
+    expect(scroll.mock.instances).toContain(w.get(".mcp-oauth").element);
     scroll.mockRestore();
     expect(w.get(".mcp-oauth-target").text()).toContain(target.endpoint);
     expect(w.findAll(".n-tabs-tab").map((tab) => tab.text())).toEqual([
@@ -332,6 +334,211 @@ describe("MCP OAuth links", () => {
     });
     expect(assign).toHaveBeenCalledWith("https://id.fixture.example/authorize");
     assign.mockRestore();
+    w.unmount();
+  });
+
+  afterEach(() => {
+    i18n.global.locale.value = "en";
+    vi.restoreAllMocks();
+  });
+
+  it.each(["en", "ru"] as const)(
+    "starts only after clicking and offers manual setup for 422 (%s)",
+    async (lang) => {
+      i18n.global.locale.value = lang;
+      vi.mocked(mcpAPI.connection).mockResolvedValue({
+        ...first,
+        error_code: "discovery_failed",
+      });
+      vi.mocked(mcpAPI.oauth)
+        .mockRejectedValueOnce(
+          Object.assign(new Error("server reply"), { status: 422 }),
+        )
+        .mockResolvedValueOnce({ url: "https://id.fixture.example/authorize" });
+      const assign = vi
+        .spyOn(window.location, "assign")
+        .mockImplementation(() => {});
+      const w = mount(MCP, { props: { authorize: first.id } });
+      await flushPromises();
+      expect(w.text()).not.toContain("discovery_failed");
+      const signIn = lang === "ru" ? "Войти" : "Sign in";
+      expect(button(w, signIn).attributes("disabled")).toBeUndefined();
+      expect(w.get(".mcp-oauth details").attributes("open")).toBeUndefined();
+      expect(mcpAPI.oauth).not.toHaveBeenCalled();
+      await w.get(".mcp-oauth form").trigger("submit");
+      await flushPromises();
+      expect(mcpAPI.oauth).toHaveBeenCalledTimes(1);
+      expect(mcpAPI.oauth).toHaveBeenCalledWith(first.id, {
+        revision: first.revision,
+        automatic: true,
+      });
+      expect(assign).not.toHaveBeenCalled();
+      expect(w.get(".mcp-oauth details").attributes("open")).toBeDefined();
+      expect(w.text()).toContain(
+        lang === "ru"
+          ? "Автоматическая настройка недоступна"
+          : "Automatic setup is unavailable",
+      );
+      expect(w.text()).not.toContain("server reply");
+      expect(button(w, signIn).attributes("disabled")).toBeDefined();
+      const fields = w.findAll(".mcp-oauth input");
+      await fields[0]!.setValue(setup.issuer);
+      await fields[1]!.setValue(setup.client_id);
+      await fields[2]!.setValue(setup.scopes);
+      await w.get(".mcp-oauth form").trigger("submit");
+      await flushPromises();
+      expect(mcpAPI.oauth).toHaveBeenLastCalledWith(first.id, {
+        revision: first.revision,
+        ...setup,
+      });
+      expect(assign).toHaveBeenCalledWith(
+        "https://id.fixture.example/authorize",
+      );
+      w.unmount();
+    },
+  );
+
+  it.each(["en", "ru"] as const)(
+    "offers access settings for a previous discovery failure without assuming the cause (%s)",
+    async (lang) => {
+      i18n.global.locale.value = lang;
+      vi.mocked(mcpAPI.connection).mockResolvedValue({
+        ...first,
+        auth_mode: "none",
+        error_code: "discovery_failed",
+      });
+      const w = mount(MCP);
+      await flushPromises();
+      expect(w.text()).toContain(
+        lang === "ru"
+          ? "Не удалось загрузить каталог MCP"
+          : "Could not load the MCP catalog",
+      );
+      expect(w.text()).not.toContain("discovery_failed");
+      await button(
+        w,
+        lang === "ru" ? "Настроить доступ" : "Set up access",
+      ).trigger("click");
+      await flushPromises();
+      expect(w.get(".mcp-oauth-target").text()).toContain(first.endpoint);
+      expect(mcpAPI.oauth).not.toHaveBeenCalled();
+      w.unmount();
+    },
+  );
+
+  it("allows automatic sign-in from normal access settings and offers other methods", async () => {
+    vi.mocked(mcpAPI.connection).mockResolvedValue({
+      ...first,
+      error_code: "auth_required",
+    });
+    vi.mocked(mcpAPI.oauth).mockResolvedValue({
+      url: "https://id.fixture.example/authorize",
+    });
+    const assign = vi
+      .spyOn(window.location, "assign")
+      .mockImplementation(() => {});
+    const w = mount(MCP);
+    await flushPromises();
+    expect(w.text()).toContain("This server requires authentication");
+    expect(w.text()).not.toContain("Could not load the MCP catalog");
+    expect(w.text()).not.toContain("auth_required");
+    await button(w, "Set up access").trigger("click");
+    await flushPromises();
+    expect(w.get(".n-tabs-tab--active").text()).toBe("Access");
+    expect(button(w, "Save access")).toBeDefined();
+    expect(button(w, "Sign in").attributes("disabled")).toBeUndefined();
+    expect(mcpAPI.oauth).not.toHaveBeenCalled();
+    await w.get(".mcp-oauth form").trigger("submit");
+    await flushPromises();
+    expect(mcpAPI.oauth).toHaveBeenCalledWith(first.id, {
+      revision: first.revision,
+      automatic: true,
+    });
+    expect(assign).toHaveBeenCalledOnce();
+    w.unmount();
+  });
+
+  it("does not submit automatic or manual sign-in when MCP is disabled", async () => {
+    vi.mocked(mcpAPI.snapshot).mockResolvedValue({
+      enabled: false,
+      connections: [target],
+      executions: [],
+    });
+    const w = mount(MCP, { props: { authorize: target.id } });
+    await flushPromises();
+    expect(button(w, "Sign in").attributes("disabled")).toBeDefined();
+    await w.get(".mcp-oauth form").trigger("submit");
+    await w.get(".mcp-oauth summary").trigger("click");
+    await w.get(".mcp-oauth form").trigger("submit");
+    expect(mcpAPI.oauth).not.toHaveBeenCalled();
+    w.unmount();
+  });
+
+  it("checks the callback against owner data and requires Connect before performing a server action", async () => {
+    const valid = {
+      ...target,
+      desired_state: "disabled",
+      runtime_state: "stopped",
+    };
+    vi.mocked(mcpAPI.snapshot).mockResolvedValue({
+      enabled: true,
+      connections: [first, valid],
+      executions: [],
+    });
+    vi.mocked(mcpAPI.connection).mockResolvedValue(valid);
+    await router.push("/mcp?authorized=" + target.id);
+    const route = router.currentRoute.value;
+    const routeProps = route.matched[0]!.props.default;
+    if (typeof routeProps !== "function")
+      throw new Error("Missing MCP route props");
+    const w = mount(MCP, { props: routeProps(route) });
+    await flushPromises();
+    expect(w.get(".mcp-details h2").text()).toBe(target.label);
+    expect(w.get(".mcp-oauth-confirm").text()).toContain(
+      "Authorization succeeded",
+    );
+    expect(mcpAPI.action).not.toHaveBeenCalled();
+    expect(mcpAPI.oauth).not.toHaveBeenCalled();
+    await w.get(".mcp-oauth-confirm button").trigger("click");
+    await flushPromises();
+    expect(mcpAPI.action).toHaveBeenCalledWith(
+      target.id,
+      "connect",
+      target.revision,
+    );
+    w.unmount();
+  });
+
+  it.each(
+    [
+      null,
+      first.id,
+      local.id,
+      [target.id, target.id],
+      "10786ac4-a582-4449-af48-4a2dead9a9ef",
+    ].map((authorized) => ({ authorized })),
+  )(
+    "does not claim success or pick another connection for an unverified callback ($authorized)",
+    async ({ authorized }) => {
+      const w = mount(MCP, { props: { authorized } });
+      await flushPromises();
+      expect(w.text()).toContain("Could not verify authorization");
+      expect(w.find(".mcp-details").exists()).toBe(false);
+      expect(mcpAPI.connection).not.toHaveBeenCalled();
+      expect(mcpAPI.action).not.toHaveBeenCalled();
+      w.unmount();
+    },
+  );
+
+  it("ignores expired OAuth detail even when the summary was valid", async () => {
+    vi.mocked(mcpAPI.connection).mockResolvedValue({
+      ...target,
+      auth_state: "expired",
+    });
+    const w = mount(MCP, { props: { authorized: target.id } });
+    await flushPromises();
+    expect(w.text()).toContain("Could not verify authorization");
+    expect(w.find(".mcp-oauth-confirm").exists()).toBe(false);
     w.unmount();
   });
 
@@ -383,7 +590,7 @@ describe("MCP OAuth links", () => {
       await w.findAll(".mcp-row")[1]!.trigger("click");
       await flushPromises();
       expect(mcpAPI.connection).toHaveBeenCalledWith(target.id);
-      expect(w.get(".mcp-oauth").attributes("open")).toBeDefined();
+      expect(w.get(".mcp-oauth details").attributes("open")).toBeUndefined();
       expect(mcpAPI.oauth).not.toHaveBeenCalled();
       w.unmount();
     },
@@ -400,6 +607,9 @@ describe("MCP OAuth links", () => {
         .findAll(".mcp-oauth input")
         .map((el) => (el.element as HTMLInputElement).value),
     ).toEqual(["", "", ""]);
+    expect(button(w, "Sign in").attributes("disabled")).toBeUndefined();
+    await w.get(".mcp-oauth summary").trigger("click");
+    expect(button(w, "Sign in").attributes("disabled")).toBeDefined();
     await w.get(".mcp-oauth form").trigger("submit");
     expect(mcpAPI.oauth).not.toHaveBeenCalled();
     vi.mocked(mcpAPI.snapshot).mockResolvedValue({
@@ -430,7 +640,7 @@ describe("MCP OAuth links", () => {
     finish({ ...target, oauth_setup: setup });
     await flushPromises();
     expect(w.get(".mcp-details h2").text()).toBe(first.label);
-    expect(w.get(".mcp-oauth").attributes("open")).toBeDefined();
+    expect(w.get(".mcp-oauth details").attributes("open")).toBeUndefined();
     expect(
       w
         .findAll(".mcp-oauth input")

@@ -170,13 +170,17 @@ func connectionResult(tool string, input json.RawMessage, text string) diagnosti
 	if c.Health == "ready" && c.ErrorCode == "" {
 		return saved
 	}
-	if c.Health == "degraded" && c.ErrorCode == "discovery_failed" {
+	if c.Health == "degraded" && (c.ErrorCode == "discovery_failed" || c.ErrorCode == "auth_required") {
+		cause := &diagnostics.Cause{Category: diagnostics.CategoryProtocol, Code: "native_failure", Stage: "discovery"}
+		if c.ErrorCode == "auth_required" {
+			cause.Category, cause.Code = diagnostics.CategoryAuthentication, "authentication_rejected"
+		}
 		// Action persisted the failure even though it returned no Go error.
 		return diagnostics.Result{
 			Outcome: diagnostics.OutcomeFailed, DispatchState: diagnostics.Dispatched,
 			EffectKind: diagnostics.EffectLocalWrite, EffectState: diagnostics.EffectConfirmed,
 			Verification: diagnostics.VerificationFailed,
-			Cause:        &diagnostics.Cause{Category: diagnostics.CategoryProtocol, Code: "native_failure", Stage: "discovery"},
+			Cause:        cause,
 		}
 	}
 	return unknown
