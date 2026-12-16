@@ -431,8 +431,11 @@ other = "The button is unavailable. Open MCP in the Iulita dashboard and choose 
 [MCPNoVerifiedOperation]
 other = "I have not verified the requested MCP operation in this turn. A connection or catalog read is not an execution result. I cannot report success or provide result data."
 
+[MCPReadSummaryUnavailable]
+other = "The MCP server returned data, but a summary was unavailable. You can open the result in MCP settings. The request was not repeated."
+
 [MCPPrivateExecution]
-other = "The MCP operation completed successfully. Its result is private and was not provided to the model; view it in MCP settings. Execution:"
+other = "The MCP server returned a private result. It was saved without sharing it with the model. Open MCP settings and look for execution ID"
 
 [TelegramPromptOther]
 other = "Enter manually"

@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/iulita-ai/iulita/internal/diagnostics"
 
 	"google.golang.org/api/gmail/v1"
+	"google.golang.org/api/googleapi"
 
 	"github.com/iulita-ai/iulita/internal/skill"
 )
@@ -171,24 +173,26 @@ func (s *MailSkill) listMessages(ctx context.Context, srv *gmail.Service, query 
 		return "No messages found.", nil
 	}
 
+	messages, err := messageMetadata(ctx, srv, resp.Messages)
+	if err != nil {
+		return "", err
+	}
+	if len(messages) == 0 {
+		skill.NativeIncomplete(ctx)
+		return "Message details unavailable.", nil
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Found %d message(s):\n\n", len(resp.Messages))
-
-	for i, m := range resp.Messages {
-		msg, err := srv.Users.Messages.Get("me", m.Id).Format("metadata").
-			MetadataHeaders("From", "Subject", "Date").Context(ctx).Do()
-		if err != nil {
-			skill.NativePartial(ctx)
-			fmt.Fprintf(&b, "%d. [error reading message %s]\n", i+1, m.Id)
-			continue
-		}
-
-		if msg == nil || msg.Id != m.Id || msg.Payload == nil {
-			skill.NativePartial(ctx)
-			continue
-		}
+	if len(messages) != len(resp.Messages) {
+		skill.NativePartial(ctx)
+		fmt.Fprintf(&b, "Details available for %d message(s).\n\n", len(messages))
+	}
+	for i, msg := range messages {
 		from, subject, date := "", "", ""
 		for _, h := range msg.Payload.Headers {
+			if h == nil {
+				continue
+			}
 			switch h.Name {
 			case "From":
 				from = h.Value
@@ -200,7 +204,7 @@ func (s *MailSkill) listMessages(ctx context.Context, srv *gmail.Service, query 
 		}
 
 		fmt.Fprintf(&b, "%d. **%s**\n   From: %s\n   Date: %s\n   Snippet: %s\n   [id: %s]\n\n",
-			i+1, subject, from, date, msg.Snippet, m.Id)
+			i+1, subject, from, date, msg.Snippet, msg.Id)
 	}
 
 	return b.String(), nil
@@ -259,19 +263,21 @@ func (s *MailSkill) unreadSummary(ctx context.Context, srv *gmail.Service) (stri
 		limit = len(resp.Messages)
 	}
 
-	for i := 0; i < limit; i++ {
-		msg, err := srv.Users.Messages.Get("me", resp.Messages[i].Id).Format("metadata").
-			MetadataHeaders("From", "Subject").Context(ctx).Do()
-		if err != nil {
-			skill.NativePartial(ctx)
-			continue
-		}
-		if msg == nil || msg.Payload == nil {
-			skill.NativePartial(ctx)
-			continue
-		}
+	messages, err := messageMetadata(ctx, srv, resp.Messages[:limit])
+	if err != nil {
+		return "", err
+	}
+	if len(messages) < limit || limit == 0 {
+		// The estimate is a separate, usable part of a summary.
+		skill.NativePartial(ctx)
+		b.WriteString("Some or all message details unavailable.\n")
+	}
+	for i, msg := range messages {
 		from, subject := "", ""
 		for _, h := range msg.Payload.Headers {
+			if h == nil {
+				continue
+			}
 			switch h.Name {
 			case "From":
 				from = h.Value
@@ -283,6 +289,35 @@ func (s *MailSkill) unreadSummary(ctx context.Context, srv *gmail.Service) (stri
 	}
 
 	return b.String(), nil
+}
+
+// A missing item or a provider outage can leave useful results from the
+// same query. Never mask a refused dispatch, lost authorization or cancellation.
+func optionalReadFailure(err error) bool {
+	var apiErr *googleapi.Error
+	return errors.As(err, &apiErr) && (apiErr.Code == 404 || apiErr.Code >= 500 && apiErr.Code < 600)
+}
+
+func messageMetadata(ctx context.Context, srv *gmail.Service, refs []*gmail.Message) ([]*gmail.Message, error) {
+	messages := make([]*gmail.Message, 0, len(refs))
+	for _, ref := range refs {
+		if ref == nil || ref.Id == "" {
+			continue
+		}
+		msg, err := srv.Users.Messages.Get("me", ref.Id).Format("metadata").
+			MetadataHeaders("From", "Subject", "Date").Context(ctx).Do()
+		if err != nil {
+			if optionalReadFailure(err) {
+				continue
+			}
+			skill.NativeFailure(ctx, err)
+			return nil, errors.New("could not read message metadata")
+		}
+		if msg != nil && msg.Id == ref.Id && msg.Payload != nil {
+			messages = append(messages, msg)
+		}
+	}
+	return messages, nil
 }
 
 // extractBody extracts text/plain body from MIME payload, falling back to text/html.

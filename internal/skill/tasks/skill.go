@@ -215,19 +215,52 @@ func (s *Skill) overview(ctx context.Context, in tasksInput, available []provide
 	}
 	fmt.Fprintf(&b, "Connected providers: %s\n\n", strings.Join(names, ", "))
 
-	partial := false
+	var failed *diagnostics.Result
+	read := 0
 	for _, pe := range available {
 		input := s.buildListInput(pe.displayName, in.Filter)
-		result, err := executeProvider(ctx, pe.provider, input, true)
-		if err != nil {
-			partial = true
-			fmt.Fprintf(&b, "### %s\n\nError: %v\n\n", pe.displayName, err)
+		original, ok := pe.provider.(skill.Skill)
+		action, reviewed := skill.DiagnosticActionFor(pe.provider.Name(), input)
+		if !ok || !reviewed || action.Level != skill.DiagnosticVerified || action.Effect != diagnostics.EffectNone || action.VerificationScope != diagnostics.VerifyResourceReadback {
+			skill.NativeBlocked(ctx, diagnostics.CategoryPolicy, "policy_denied")
+			return "", nil
+		}
+		result, err := skill.Invoke(ctx, original, input)
+		d := result.Diagnostic
+		// An overview cannot carry a child authority callback or make an
+		// uncertain effect safe by combining it with a successful read.
+		if d == nil || result.Verbatim || result.ModelOutputRevalidate != nil || d.EffectKind != diagnostics.EffectNone || d.EffectState != diagnostics.EffectStateNone {
+			skill.RecordNativeResult(ctx, diagnostics.DefaultResult(nil))
+			return "", nil
+		}
+		if d.Outcome == diagnostics.OutcomePending || d.Outcome == diagnostics.OutcomeCancelled || d.Outcome == diagnostics.OutcomeBlocked {
+			skill.RecordNativeResult(ctx, *d)
+			return "", nil
+		}
+		if d.Cause != nil {
+			switch d.Cause.Category {
+			case diagnostics.CategoryPolicy, diagnostics.CategoryConfirmation, diagnostics.CategoryAuthentication, diagnostics.CategoryAuthorization, diagnostics.CategoryCancellation:
+				skill.RecordNativeResult(ctx, *d)
+				return "", nil
+			}
+		}
+		if err != nil || !d.Confirmed(diagnostics.VerifyResourceReadback) || strings.TrimSpace(result.Text) == "" {
+			failed = d
+			fmt.Fprintf(&b, "### %s\n\nTask list unavailable.\n\n", pe.displayName)
 			continue
 		}
-		fmt.Fprintf(&b, "### %s\n\n%s\n\n", pe.displayName, result)
+		read++
+		fmt.Fprintf(&b, "### %s\n\n%s\n\n", pe.displayName, result.Text)
 	}
 
-	if partial {
+	switch {
+	case read == 0:
+		if failed != nil && failed.Outcome == diagnostics.OutcomeFailed {
+			skill.RecordNativeResult(ctx, *failed)
+		} else {
+			skill.NativeIncomplete(ctx)
+		}
+	case failed != nil:
 		skill.NativePartial(ctx)
 	}
 	return b.String(), nil
@@ -245,7 +278,7 @@ func (s *Skill) list(ctx context.Context, in tasksInput, available []providerEnt
 	}
 
 	input := s.buildListInput(pe.displayName, in.Filter)
-	return executeProvider(ctx, pe.provider, input, false)
+	return executeProvider(ctx, pe.provider, input)
 }
 
 func (s *Skill) create(ctx context.Context, in tasksInput, available []providerEntry) (string, error) {
@@ -269,7 +302,7 @@ func (s *Skill) create(ctx context.Context, in tasksInput, available []providerE
 	}
 
 	input := s.buildCreateInput(pe.displayName, in)
-	result, err := executeProvider(ctx, pe.provider, input, false)
+	result, err := executeProvider(ctx, pe.provider, input)
 	if err != nil {
 		return "", err
 	}
@@ -292,7 +325,7 @@ func (s *Skill) complete(ctx context.Context, in tasksInput, available []provide
 	}
 
 	input := s.buildCompleteInput(pe.displayName, in.TaskID)
-	result, err := executeProvider(ctx, pe.provider, input, false)
+	result, err := executeProvider(ctx, pe.provider, input)
 	if err != nil {
 		return "", err
 	}
@@ -315,7 +348,7 @@ func (s *Skill) providerAction(ctx context.Context, in tasksInput, available []p
 		return "", fmt.Errorf("provider_input is required for provider action")
 	}
 
-	result, err := executeProvider(ctx, pe.provider, in.ProviderInput, false)
+	result, err := executeProvider(ctx, pe.provider, in.ProviderInput)
 	if err != nil {
 		return "", err
 	}
@@ -401,7 +434,7 @@ func mustJSON(v any) json.RawMessage {
 
 // executeProvider keeps original provider identity and uses shared invocation,
 // including rich results and negative semantic outcomes behind nil Go errors.
-func executeProvider(ctx context.Context, provider Provider, input json.RawMessage, aggregate bool) (string, error) {
+func executeProvider(ctx context.Context, provider Provider, input json.RawMessage) (string, error) {
 	original, reviewed := provider.(skill.Skill)
 	if !reviewed {
 		skill.NativeIncomplete(ctx)
@@ -412,12 +445,6 @@ func executeProvider(ctx context.Context, provider Provider, input json.RawMessa
 		skill.NativeIncomplete(ctx)
 		return result.Text, err
 	}
-	if !aggregate {
-		skill.RecordNativeResult(ctx, *result.Diagnostic)
-		return result.Text, err
-	}
-	if result.Diagnostic.Outcome != diagnostics.OutcomeSucceeded || result.Diagnostic.VerificationScope != diagnostics.VerifyResourceReadback {
-		skill.NativePartial(ctx)
-	}
+	skill.RecordNativeResult(ctx, *result.Diagnostic)
 	return result.Text, err
 }

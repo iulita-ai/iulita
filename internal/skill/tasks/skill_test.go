@@ -18,8 +18,13 @@ type mockProvider struct {
 	lastIn json.RawMessage
 }
 
-func (m *mockProvider) Name() string { return m.name }
-func (m *mockProvider) Execute(_ context.Context, input json.RawMessage) (string, error) {
+func (m *mockProvider) Name() string               { return m.name }
+func (*mockProvider) Description() string          { return "test provider" }
+func (*mockProvider) InputSchema() json.RawMessage { return json.RawMessage(`{"type":"object"}`) }
+func (m *mockProvider) Execute(ctx context.Context, input json.RawMessage) (string, error) {
+	ctx, finish := skill.NativeAction(ctx, m.Name(), input)
+	skill.NativeDispatch(ctx)
+	finish(m.err)
 	m.lastIn = input
 	return m.result, m.err
 }

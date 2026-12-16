@@ -48,6 +48,8 @@ type Tool struct {
 	NormalizeResult         func(context.Context, json.RawMessage, string, error) *diagnostics.Result
 	RequiredDiagnosticProof func(json.RawMessage) diagnostics.VerificationScope
 	StrictDiagnosticProof   bool
+	// Only reviewed public web reads opt into a text-only final completion.
+	PrepareWebSynthesis func(*llm.Request) (string, bool)
 }
 
 // Profile pins a model binding and revision for accepted execution.
@@ -614,7 +616,9 @@ func (e *Engine) process(root context.Context, t conversations.Turn, f conversat
 	}
 	baseSystem := req.SystemPrompt
 	invocations := map[string]skill.Result{}
-	for round := 0; round < 10; round++ {
+	var pageFailure string
+	const maxRounds = 10
+	for round := 0; round < maxRounds; round++ {
 		if e.Repo.CheckFence(ctx, f) != nil {
 			return
 		}
@@ -633,6 +637,14 @@ func (e *Engine) process(root context.Context, t conversations.Turn, f conversat
 			return
 		}
 		var response llm.Response
+		if pageFailure != "" {
+			notice, ok := e.prepareWebSynthesis(ctx, f, p, &req)
+			if !ok {
+				text, state = pageFailure, "completed"
+				return
+			}
+			pageFailure = notice
+		}
 		sshSummary := e.Browser && skill.RemoteOutputUsedInTurn(ctx)
 		if sshSummary {
 			req.Tools, req.ForceTool = nil, ""
@@ -652,7 +664,7 @@ func (e *Engine) process(root context.Context, t conversations.Turn, f conversat
 				return
 			}
 			callCtx, observation := diagnostics.Begin(ctx, diagnostics.FamilyLLM, "completion")
-			if stream, ok := selectedProfile.Provider.(llm.StreamingProvider); ok && e.Progress != nil && grounding == "" {
+			if stream, ok := selectedProfile.Provider.(llm.StreamingProvider); ok && e.Progress != nil && grounding == "" && pageFailure == "" {
 				e.Progress(f, Progress{Reset: true})
 				response, err = stream.CompleteStream(callCtx, req, func(chunk string) {
 					if callCtx.Err() == nil {
@@ -665,13 +677,22 @@ func (e *Engine) process(root context.Context, t conversations.Turn, f conversat
 			native := llm.DiagnosticResult(err)
 			diagnostics.End(callCtx, observation, native)
 			if err != nil {
-				if e.diagnostics != nil && e.diagnostics.ExplainEnabled() {
+				if pageFailure != "" {
+					text, state = pageFailure, "completed"
+				} else if e.diagnostics != nil && e.diagnostics.ExplainEnabled() {
 					text, state = diagnostics.RenderResult(native, "ru"), "completed"
 				}
 				return
 			}
 		}
 		if grounding != "" && profile.Grounding(ctx, e.PersonalProfile, scope.Owner) != grounding {
+			return
+		}
+		if pageFailure != "" {
+			text, state = pageFailure, "completed"
+			if summary, ok := skill.CompleteReadSynthesis(response, pageFailure); ok {
+				text = summary
+			}
 			return
 		}
 		if len(response.ToolCalls) == 0 {
@@ -871,7 +892,19 @@ func (e *Engine) process(root context.Context, t conversations.Turn, f conversat
 				recordTool(call.Name, "executed")
 			}
 			if tool.StrictDiagnosticProof && negativeToolOutcome(invocation.Diagnostic) {
-				text, state = diagnostics.RenderResult(*invocation.Diagnostic, "ru"), "completed"
+				notice := diagnostics.RenderResult(*invocation.Diagnostic, "ru")
+				// Do not dispatch further siblings, replay a failed lookup, or
+				// bypass an outstanding mandatory tool to produce an answer.
+				if !e.Browser && !direct && call.Name == "webfetch" && tool.PrepareWebSynthesis != nil &&
+					round+1 < maxRounds && len(exchange.Results)+1 == len(exchange.ToolCalls) &&
+					(p.RequiredTool == "" || requiredSucceeded) {
+					if _, ok := diagnostics.WebFetchFailureStatus(*invocation.Diagnostic); ok {
+						pageFailure = notice
+						exchange.Results = append(exchange.Results, llm.ToolResult{ToolCallID: call.ID, Content: notice, IsError: true, Diagnostic: invocation.Diagnostic, Observation: invocation.Observation})
+						continue
+					}
+				}
+				text, state = notice, "completed"
 				return
 			}
 			if call.Name == p.RequiredTool && tool.StrictDiagnosticProof && !requiredToolOutcome(tool, call.Input, result, invocation.Diagnostic) {

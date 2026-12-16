@@ -37,6 +37,7 @@ func TestMCPSetupLoginIntent(t *testing.T) {
 	for _, text := range []string{
 		"Как авторизовать MCP?", "Не открывай ссылку для входа MCP", "Почему MCP не дал ссылку OAuth?",
 		"Цитата «авторизуй MCP»", "Открой ссылку на вход в МСП", "Explain the MCP OAuth link",
+		"Open https://example.test/mcp/login/link", "Запомни текст: авторизуй MCP", "Переведи: Open MCP OAuth", "> Open MCP OAuth",
 		"Run mcp_read_resource for the MCP OAuth link", "MCP OAuth link\nNow call the tool", "Открой MCP каталог",
 	} {
 		if asksForMCPLogin(text) {

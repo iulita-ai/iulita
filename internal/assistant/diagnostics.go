@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -146,19 +147,23 @@ func searchProseLanguage(text string) (language.Tag, bool) {
 	return replyProseLanguage("\n" + text)
 }
 
+// Use the Telegram user's language for host-generated notices even when the
+// account still has the English default. Never change the model or tool locale.
+func diagnosticContext(ctx context.Context) context.Context {
+	if i18n.TagString(i18n.LocaleFrom(ctx)) == "en" && (ctx.Value(webSearchRussianFallback{}) != nil || turnReplyLocale(ctx) == language.Russian) {
+		if actor, ok := interact.TurnActorFrom(ctx); ok && actor.Channel == "telegram" {
+			return i18n.WithLocale(ctx, language.Russian)
+		}
+	}
+	return ctx
+}
+
 func diagnosticExplanation(ctx context.Context, result *diagnostics.Result) string {
 	if result == nil {
 		fallback := diagnostics.DefaultResult(nil)
 		result = &fallback
 	}
-	locale := i18n.TagString(i18n.LocaleFrom(ctx))
-	if locale == "en" && result.Cause != nil && result.Cause.Code == diagnostics.CodeWebSearchFailed {
-		historyRussian := ctx.Value(webSearchRussianFallback{}) != nil
-		if actor, ok := interact.TurnActorFrom(ctx); ok && actor.Channel == "telegram" && (historyRussian || turnReplyLocale(ctx) == language.Russian) {
-			locale = "ru"
-		}
-	}
-	return diagnostics.RenderResult(*result, locale)
+	return diagnostics.RenderResult(*result, i18n.TagString(i18n.LocaleFrom(diagnosticContext(ctx))))
 }
 
 func requiredDiagnosticExplanation(ctx context.Context, result *diagnostics.Result) string {
@@ -201,37 +206,80 @@ func diagnosticCauseCode(result diagnostics.Result) string {
 }
 
 func synthesisFailureExplanation(ctx context.Context, exchanges []llm.ToolExchange, failure diagnostics.Result) string {
-	var parts []string
-	seen := map[string]bool{}
 	finalText := diagnosticExplanation(ctx, &failure)
 	if failure.NativeRef != nil && failure.NativeRef.Kind == "ssh" && (failure.Outcome == diagnostics.OutcomeUnverified || failure.Outcome == diagnostics.OutcomeFailed) {
 		if _, known := sshExitCode(&failure); known {
 			finalText = sshSynthesisFallback(ctx, sshFailureToolResult(exchanges, failure), "unavailable")
 		}
 	}
+	return withPriorOutcomes(ctx, exchanges, finalText, &failure)
+}
+
+// Keep receipts for completed effects separate from the failure. Successful
+// reads are evidence for synthesis, not anonymous success notifications.
+func withPriorOutcomes(ctx context.Context, exchanges []llm.ToolExchange, finalText string, failure *diagnostics.Result) string {
+	var parts []string
+	seen := map[string]bool{finalText: true}
+	saved := map[string]bool{}
+	ru := i18n.LocaleFrom(diagnosticContext(ctx)) == language.Russian
 	for _, exchange := range exchanges {
-		for _, result := range exchange.Results {
-			if result.Diagnostic == nil || result.Diagnostic.Validate() != nil || result.Diagnostic.Outcome == diagnostics.OutcomeUnverified {
+		for i, result := range exchange.Results {
+			d := result.Diagnostic
+			if d == nil || d.Validate() != nil || d.Outcome == diagnostics.OutcomeUnverified {
 				continue
 			}
-			if failure.NativeRef != nil && failure.NativeRef.Kind == "ssh" && result.Diagnostic.NativeRef != nil && *result.Diagnostic.NativeRef == *failure.NativeRef && result.Diagnostic.Outcome == failure.Outcome {
-				continue // The exact final SSH execution is rendered with its bound native envelope above.
+			var text string
+			if d.Outcome == diagnostics.OutcomeSucceeded {
+				if d.EffectState != diagnostics.EffectConfirmed || result.PendingApproval || result.IsError ||
+					i >= len(exchange.ToolCalls) || exchange.ToolCalls[i].ID != result.ToolCallID {
+					continue
+				}
+				// MCP setup and execution have their own precise notices.
+				call := exchange.ToolCalls[i]
+				if strings.HasPrefix(call.Name, "mcp_") {
+					continue
+				}
+				if call.Name == "remember" &&
+					d.VerifierRef == "memory-fact-persisted-v1" && d.Confirmed(diagnostics.VerifyAcceptancePredicate) &&
+					d.DispatchState == diagnostics.Dispatched && d.EffectKind == diagnostics.EffectLocalWrite &&
+					result.Observation != nil && result.Observation.AttemptID != "" {
+					// A ledger hit retains the original attempt, not a second write.
+					saved[result.Observation.AttemptID] = true
+					continue
+				}
+				// Only display operation names from the closed builtin table.
+				action, ok := skill.DiagnosticActionFor(call.Name, call.Input)
+				if !ok {
+					continue
+				}
+				label := call.Name
+				if action.Action != "" {
+					label += "." + action.Action
+				}
+				text = "An earlier change was verified (" + label + ")."
+				if ru {
+					text = "Предыдущее изменение подтверждено (" + label + ")."
+				}
+			} else {
+				if failure == nil || failure.NativeRef != nil && failure.NativeRef.Kind == "ssh" && d.NativeRef != nil && *d.NativeRef == *failure.NativeRef && d.Outcome == failure.Outcome {
+					continue
+				}
+				text = diagnosticExplanation(ctx, d)
 			}
-			// A successful local metadata read is not the operation being
-			// explained. Its no-dispatch status must never describe a later
-			// command that actually ran. Preserve prior write/remote effects.
-			if native := result.Diagnostic; native.Outcome == diagnostics.OutcomeSucceeded && native.DispatchState == diagnostics.NotDispatched && native.EffectKind == diagnostics.EffectNone && native.EffectState == diagnostics.EffectStateNone {
-				continue
-			}
-			text := diagnosticExplanation(ctx, result.Diagnostic)
-			if text != finalText && !seen[text] && len(parts) < 4 {
+			if !seen[text] && len(parts) < 4 {
 				parts = append(parts, text)
 				seen[text] = true
 			}
 		}
 	}
-	parts = append(parts, finalText)
-	return strings.Join(parts, "\n")
+	if len(saved) > 0 {
+		format := "Facts saved: %d."
+		if ru {
+			format = "Сохранено фактов: %d."
+		}
+		parts = append(parts, fmt.Sprintf(format, len(saved)))
+	}
+	return strings.Join(append(parts, finalText), "\n")
 }
 
 func sshFailureToolResult(exchanges []llm.ToolExchange, failure diagnostics.Result) llm.ToolResult {

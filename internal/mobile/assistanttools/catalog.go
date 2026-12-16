@@ -14,6 +14,7 @@ import (
 
 	"github.com/iulita-ai/iulita/internal/diagnostics"
 	httpengine "github.com/iulita-ai/iulita/internal/httpfetch"
+	"github.com/iulita-ai/iulita/internal/llm"
 	"github.com/iulita-ai/iulita/internal/mcpclient"
 	"github.com/iulita-ai/iulita/internal/mobile/conversations"
 	"github.com/iulita-ai/iulita/internal/mobile/engine"
@@ -49,6 +50,7 @@ func CatalogWithDiagnostics(registry *skill.Registry, service *diagnostics.Servi
 	return func(e *engine.Engine) engine.Catalog {
 		e.SetDiagnostics(service)
 		e.SelectRequiredTool = func(text string) string {
+			text = skill.TriggerText(skill.AuthoredIntentText(text))
 			if skill.MatchMemoryTrigger(text, memoryTriggers) {
 				return "remember"
 			}
@@ -60,9 +62,18 @@ func CatalogWithDiagnostics(registry *skill.Registry, service *diagnostics.Servi
 		}
 
 		return func(ctx context.Context, owner string) ([]engine.Tool, error) {
-			out := publictools.Tools(registry)
 			if registry == nil {
-				return out, nil
+				return nil, nil
+			}
+			out := publictools.Tools(registry)
+			// Only the concrete, binding-checked public web adapters may
+			// contribute evidence to a final answer after a failed page read.
+			for i := range out {
+				if name := out[i].Definition.Name; name == "websearch" || name == "webfetch" {
+					out[i].PrepareWebSynthesis = func(req *llm.Request) (string, bool) {
+						return skill.PrepareReadSynthesis(registry, req, "ru")
+					}
+				}
 			}
 			a := engine.AuthorityFrom(ctx)
 			for _, entry := range registry.Catalog() {

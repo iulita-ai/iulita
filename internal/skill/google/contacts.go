@@ -122,8 +122,10 @@ func (s *ContactsSkill) Execute(ctx context.Context, raw json.RawMessage) (nativ
 
 func (s *ContactsSkill) search(ctx context.Context, srv *people.Service, query string) (string, error) {
 	// Warmup search (People API requirement).
-	if _, warmErr := srv.People.SearchContacts().Query("").ReadMask("names").Context(ctx).Do(); warmErr != nil {
-		skill.NativePartial(ctx)
+	_, warmErr := srv.People.SearchContacts().Query("").ReadMask("names").Context(ctx).Do()
+	if warmErr != nil && !optionalReadFailure(warmErr) {
+		skill.NativeFailure(ctx, warmErr)
+		return "", fmt.Errorf("could not prepare contact search")
 	}
 
 	resp, err := srv.People.SearchContacts().
@@ -132,9 +134,17 @@ func (s *ContactsSkill) search(ctx context.Context, srv *people.Service, query s
 		PageSize(10).
 		Context(ctx).Do()
 	if err != nil {
-		return "", fmt.Errorf("searching contacts: %w", err)
+		skill.NativeFailure(ctx, err)
+		return "", fmt.Errorf("could not search contacts")
 	}
 
+	if warmErr != nil {
+		if len(resp.Results) == 0 {
+			skill.NativeIncomplete(ctx)
+			return "Contact search incomplete.", nil
+		}
+		skill.NativePartial(ctx)
+	}
 	if len(resp.Results) == 0 {
 		return fmt.Sprintf("No contacts found matching %q.", query), nil
 	}
@@ -142,6 +152,10 @@ func (s *ContactsSkill) search(ctx context.Context, srv *people.Service, query s
 	var b strings.Builder
 	fmt.Fprintf(&b, "Found %d contact(s):\n\n", len(resp.Results))
 	for i, r := range resp.Results {
+		if r == nil || r.Person == nil {
+			skill.NativeIncomplete(ctx)
+			return "Contact search incomplete.", nil
+		}
 		p := r.Person
 		name := getContactName(p)
 		fmt.Fprintf(&b, "%d. **%s**\n", i+1, name)

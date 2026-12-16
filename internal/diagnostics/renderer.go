@@ -14,6 +14,9 @@ func RenderResult(result Result, locale string) string {
 	if r.Cause != nil && r.Cause.Code == CodeWebSearchFailed {
 		return renderWebSearchFailure(r.Facts, ru)
 	}
+	if status, ok := WebFetchFailureStatus(r); ok {
+		return renderWebFetchFailure(status, ru)
+	}
 	message := "The result of the operation could not be verified."
 	if ru {
 		message = "Результат операции не удалось подтвердить."
@@ -237,6 +240,9 @@ func RenderObservation(observation Observation, locale string) string {
 		} else {
 			text += fmt.Sprintf(" Route hop: %d.", r.Cause.Hop)
 		}
+	}
+	if _, rendered := WebFetchFailureStatus(r); rendered {
+		return text
 	}
 	for _, fact := range r.Facts {
 		if fact.Key == "http_status" && fact.Number != nil {

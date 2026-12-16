@@ -1,9 +1,11 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/eventbus"
+	"github.com/iulita-ai/iulita/internal/i18n"
 	"github.com/iulita-ai/iulita/internal/llm"
 	"github.com/iulita-ai/iulita/internal/skill"
 )
@@ -162,6 +165,8 @@ func (r *Runner) Run(ctx context.Context, spec AgentSpec, budget Budget, sharedT
 
 	maxTurns := budget.EffectiveMaxTurns()
 	var lastResp llm.Response
+	var readNotice string
+	locale := i18n.LocaleFrom(ctx).String()
 	executionStopped := false
 
 turnLoop:
@@ -238,8 +243,10 @@ turnLoop:
 		// Deduct from shared budget.
 		if sharedTokens != nil {
 			if sharedTokens.Add(-turnTokens) <= 0 {
-				// Budget exhausted after this call — use whatever we got.
-				result.Output = lastResp.Content
+				// Never release an unchecked synthesis after exhausting the budget.
+				if readNotice == "" {
+					result.Output = lastResp.Content
+				}
 				result.Err = ErrBudgetExhausted
 				break
 			}
@@ -250,6 +257,15 @@ turnLoop:
 			"agent_id": spec.ID,
 			"turn":     fmt.Sprintf("%d", turn+1),
 		})
+
+		if readNotice != "" {
+			// This is the single text-only turn. Reject extra calls and keep
+			// the original safe failure if the model gave no usable answer.
+			if text, ok := skill.CompleteReadSynthesis(lastResp, readNotice); ok {
+				result.Output, result.Err = text, nil
+			}
+			break
+		}
 
 		// No tool calls — this is the final text response.
 		if len(lastResp.ToolCalls) == 0 {
@@ -265,7 +281,16 @@ turnLoop:
 			ProfileID:        lastResp.ProfileID,
 		}
 
-		for _, tc := range lastResp.ToolCalls {
+		recoveringRead := false
+		for index, tc := range lastResp.ToolCalls {
+			if recoveringRead {
+				// An identical sibling is a retry, not an independent source.
+				if tc.ID == "" || !skill.IsSynthesisRead(r.registry, tc) || slices.ContainsFunc(lastResp.ToolCalls[:index], func(prev llm.ToolCall) bool {
+					return prev.ID == tc.ID || prev.Name == tc.Name && bytes.Equal(prev.Input, tc.Input)
+				}) {
+					break turnLoop
+				}
+			}
 			toolResult, guardErr := r.executeToolChecked(ctx, tc)
 			if guardErr != nil {
 				result.Err = guardErr
@@ -278,14 +303,28 @@ turnLoop:
 				case diagnostics.OutcomeFailed, diagnostics.OutcomeUnknown, diagnostics.OutcomePartial, diagnostics.OutcomeCancelled:
 					// A failed/ambiguous native action is evidence, not an invitation
 					// to repeat a mutation in the next model round.
-					result.Output = diagnostics.RenderResult(*toolResult.Diagnostic, "en")
+					result.Output = diagnostics.RenderResult(*toolResult.Diagnostic, locale)
 					result.Err = errors.New("tool operation did not complete successfully")
+					if turn+1 < maxTurns && !skill.RemoteOutputUsedInTurn(ctx) && skill.ReadFailure(r.registry, tc, toolResult) {
+						recoveringRead = true
+						continue
+					}
 					break turnLoop
 				}
+			}
+			if recoveringRead && (toolResult.IsError || toolResult.Diagnostic == nil || !toolResult.Diagnostic.Confirmed(diagnostics.VerifyResourceReadback)) {
+				break turnLoop
 			}
 		}
 
 		req.ToolExchanges = append(req.ToolExchanges, exchange)
+		if recoveringRead {
+			var ok bool
+			readNotice, ok = skill.PrepareReadSynthesis(r.registry, &req, locale)
+			if !ok {
+				break
+			}
+		}
 	}
 
 	if executionStopped {
@@ -302,7 +341,7 @@ turnLoop:
 		return result
 	}
 	// If we exhausted turns without a final text response, use whatever we have.
-	if result.Output == "" && lastResp.Content != "" {
+	if result.Output == "" && lastResp.Content != "" && readNotice == "" {
 		result.Output = lastResp.Content
 	}
 
@@ -383,6 +422,7 @@ func (r *Runner) executeToolChecked(ctx context.Context, tc llm.ToolCall) (wireR
 	defer func() {
 		if invocation != nil {
 			wireResult.Diagnostic, wireResult.Observation = invocation.Diagnostic, invocation.Observation
+			wireResult.Verbatim, wireResult.ModelOutputRevalidate = invocation.Verbatim, invocation.ModelOutputRevalidate
 			return
 		}
 		native := diagnostics.Result{Outcome: diagnostics.OutcomeBlocked, DispatchState: diagnostics.NotDispatched, EffectKind: diagnostics.EffectNone, EffectState: diagnostics.EffectStateNone, Verification: diagnostics.VerificationNotApplicable, Cause: &diagnostics.Cause{Category: diagnostics.CategoryPolicy, Code: "access_unavailable"}}

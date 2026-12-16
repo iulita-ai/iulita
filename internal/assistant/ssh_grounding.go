@@ -212,16 +212,16 @@ func classifySSHRouting(message string) sshRouting {
 }
 
 func sshTurnRouting(message string, history []domain.ChatMessage) sshRouting {
-	text := strings.Trim(sshIntentText(message), ".!? ")
+	text := strings.Trim(strings.ToLower(strings.TrimSpace(message)), ".!? ")
 	switch text {
 	case "повтори", "повтори запрос", "да, повтори", "да повтори", "repeat", "try again", "repeat the request":
 		for i := len(history) - 1; i >= 0; i-- {
 			if history[i].Role == domain.RoleUser {
-				return classifySSHRouting(history[i].Content)
+				return classifySSHRouting(skill.AuthoredIntentText(history[i].Content))
 			}
 		}
 	}
-	return classifySSHRouting(message)
+	return classifySSHRouting(skill.AuthoredIntentText(message))
 }
 
 func sshTool(name string) bool { return name == "remote_status" || sshAction(name) }
