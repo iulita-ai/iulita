@@ -25,7 +25,7 @@ make build         # frontend + Go binary → ./bin/iulita
 make build-go      # Go binary only (skip frontend rebuild)
 ```
 
-**Prerequisites**: Go 1.26+ (toolchain 1.27.4), Node.js 22+, npm
+**Prerequisites**: Go 1.26+ (toolchain 1.27.5), Node.js 22+, npm
 
 ## Docker
 
@@ -46,7 +46,7 @@ services:
 
 ### Image security checks
 
-The source Dockerfiles use Alpine 3.24.4 and Go toolchain 1.27.4. They pin base-image digests and upgrade installed APK packages during a fresh build. The release workflow pulls bases and disables build-layer reuse so a cached package-install step cannot hide new security patches. Both the app and SSH worker keep their existing non-root users and data paths. The separate `Dockerfile.mobile-gateway` refreshes the unprivileged nginx gateway and its OS packages.
+The source Dockerfiles use Alpine 3.24.4 and Go toolchain 1.27.5. They pin base-image digests and upgrade installed APK packages during a fresh build. The release workflow pulls bases and disables build-layer reuse so a cached package-install step cannot hide new security patches. Both the app and SSH worker keep their existing non-root users and data paths. The separate `Dockerfile.mobile-gateway` refreshes the unprivileged nginx gateway and its OS packages.
 
 Container Security checks run on pull requests, main, weekly and on demand. They exercise the app on amd64, and the worker and gateway on amd64 and arm64. Runtime fixtures cover SQLite writes/reads, offline preloaded embeddings, PDF extraction, OGG/Opus-to-MP3 conversion, worker TLS/HMAC with isolated SSH execution and durable replay rejection, and gateway TLS/HTTP2 routes. These checks use disposable data and keys.
 
@@ -83,7 +83,7 @@ docker compose up -d
 Stage 1 (ui-builder): node:22-alpine3.24
     → npm ci + npm run build
 
-Stage 2 (go-builder): golang:1.27.4-alpine3.24
+Stage 2 (go-builder): golang:1.27.5-alpine3.24
     → CGO_ENABLED=1 (container build; SQLite itself is pure Go)
     → Copies UI dist before Go build
 

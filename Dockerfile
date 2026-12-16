@@ -10,7 +10,7 @@ COPY ui/ ./
 RUN npm run build
 
 # --- Stage 2: Build Go binary ---
-FROM golang:1.27.4-alpine3.24@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf AS go-builder
+FROM golang:1.27.5-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868 AS go-builder
 
 ARG VERSION=dev
 ARG COMMIT=unknown
@@ -80,7 +80,7 @@ ENTRYPOINT ["iulita", "--server"]
 FROM scratch AS smoke-tools
 COPY --from=go-builder /imagecheck /imagecheck
 
-FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine3.24@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf AS gateway-check-builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868 AS gateway-check-builder
 WORKDIR /check
 COPY cmd/gatewaycheck/main.go ./main.go
 RUN CGO_ENABLED=0 go build -trimpath -o /gatewaycheck main.go
