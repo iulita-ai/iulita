@@ -264,10 +264,7 @@ func NativeReserve(ctx context.Context) error {
 
 // NativeIncomplete records a decoded provider response without its required identity.
 func NativeIncomplete(ctx context.Context) {
-	r := diagnostics.DefaultResult(nil)
-	r.Outcome, r.DispatchState = diagnostics.OutcomeUnknown, diagnostics.Dispatched
-	r.Cause = &diagnostics.Cause{Category: diagnostics.CategoryProtocol, Code: "incomplete_response"}
-	nativeResult(ctx, r)
+	nativeIncomplete(ctx, diagnostics.OutcomeUnknown, diagnostics.CategoryProtocol)
 }
 
 // NativeProof records a source-validated bounded postcondition. A provider ack
@@ -283,13 +280,59 @@ func NativeProof(ctx context.Context, scope diagnostics.VerificationScope, effec
 	nativeResult(ctx, r)
 }
 
-// NativePartial records a provider fanout with at least one failed branch.
+// NativePartial records a fanout with both usable results and missing data.
 // It intentionally makes no claim that all requested providers were observed.
 func NativePartial(ctx context.Context) {
+	nativeIncomplete(ctx, diagnostics.OutcomePartial, diagnostics.CategoryProvider)
+}
+
+func nativeIncomplete(ctx context.Context, outcome diagnostics.Outcome, category diagnostics.Category) {
 	r := diagnostics.DefaultResult(nil)
-	r.Outcome, r.DispatchState = diagnostics.OutcomePartial, diagnostics.Dispatched
-	r.Cause = &diagnostics.Cause{Category: diagnostics.CategoryProvider, Code: "incomplete_response"}
+	r.Outcome, r.DispatchState = outcome, diagnostics.Dispatched
+	r.Cause = &diagnostics.Cause{Category: category, Code: "incomplete_response"}
+	// A missing response does not imply an ambiguous write for a reviewed read.
+	// Keep the conservative default for opaque operations and mutations.
+	if state, ok := ctx.Value(nativeActionKey{}).(*nativeAction); ok && state != nil && state.action.isReadback() {
+		r.EffectKind, r.EffectState = diagnostics.EffectNone, diagnostics.EffectStateNone
+	}
 	nativeResult(ctx, r)
+}
+
+func (a DiagnosticAction) isReadback() bool {
+	return a.Level == DiagnosticVerified && a.Effect == diagnostics.EffectNone && a.VerificationScope == diagnostics.VerifyResourceReadback
+}
+
+// IsPartialRead recognizes only reviewed actions that retain usable read data
+// and omit failed branches' output. Callers must also check builtin identity,
+// execution error and content before offering a text-only partial answer.
+func IsPartialRead(name string, input json.RawMessage, d diagnostics.Result) bool {
+	if d.Outcome != diagnostics.OutcomePartial || d.DispatchState != diagnostics.Dispatched ||
+		d.EffectKind != diagnostics.EffectNone || d.EffectState != diagnostics.EffectStateNone ||
+		d.Verification != diagnostics.VerificationUnverified || d.Cause == nil ||
+		d.Cause.Category != diagnostics.CategoryProvider || d.Cause.Code != "incomplete_response" || d.Validate() != nil {
+		return false
+	}
+	a, ok := DiagnosticActionFor(name, input)
+	if !ok || !a.isReadback() {
+		return false
+	}
+	switch name {
+	case "exchange_rate":
+		return true
+	case "google_mail":
+		return a.Action == "unread" || a.Action == "search" || a.Action == "summary"
+	case "google_contacts":
+		return a.Action == "search"
+	case "tasks":
+		var in struct {
+			Action   string `json:"action"`
+			Provider string `json:"provider"`
+		}
+		// Provider-specific lists pass through the child's diagnostic.
+		return json.Unmarshal(input, &in) == nil && in.Action == a.Action &&
+			(a.Action == "overview" || a.Action == "list" && in.Provider == "")
+	}
+	return false
 }
 
 func nativeResult(ctx context.Context, r diagnostics.Result) {

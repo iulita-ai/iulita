@@ -23,6 +23,10 @@ func asksForMCPLogin(text string) bool {
 	if len(text) > 512 || strings.ContainsAny(text, "\n;«»\"\x60") {
 		return false
 	}
+	text = skill.TriggerText(skill.AuthoredIntentText(text))
+	if explicitTranslationText(text) {
+		return false
+	}
 	words := strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_'
 	})
@@ -82,7 +86,7 @@ func (a *Assistant) telegramSetupReply(ctx context.Context, msg channel.Incoming
 			reply = key
 		}
 	}
-	return a.finishResponse(ctx, msg.ChatID, owner, i18n.T(ctx, reply), true, 0, nil)
+	return a.finishResponse(ctx, msg.ChatID, owner, i18n.T(diagnosticContext(ctx), reply), true, 0, nil)
 }
 
 // Use the same admission checks and diagnostics as a model-requested tool.

@@ -140,7 +140,7 @@ def app(fixture, directory, tools):
         return json.loads(run("docker", "exec", name, "wget", "-q", "-O", "-", "http://127.0.0.1:8080/api/system"))
     info = wait_for(system)
     assert info["app"] == "iulita" and info["setup_mode"] is True
-    assert "go1.27.4" == info["go_version"], info["go_version"]
+    assert "go1.27.5" == info["go_version"], info["go_version"]
     return {"sqlite_roundtrip": True, "offline_embedding": True, "pdf_text": True,
             "ogg_opus_to_mp3": True, "setup_api": True, "go_version": info["go_version"]}
 

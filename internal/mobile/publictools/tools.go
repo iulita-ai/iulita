@@ -62,7 +62,9 @@ func Tools(registry Lookup) []engine.Tool {
 			RequiredScopes: []string{"chats:write"},
 			ExecuteResult: func(ctx context.Context, _ conversations.Fence, input json.RawMessage) (result skill.Result, resultErr error) {
 				defer func() {
-					if result.Diagnostic == nil {
+					// Leave successful reads unset so InvokeFunc can attach their
+					// native proof. The engine supplies a fallback for legacy reads.
+					if result.Diagnostic == nil && resultErr != nil {
 						native := diagnostics.DefaultResult(resultErr)
 						result.Diagnostic = &native
 					}

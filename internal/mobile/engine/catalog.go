@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/iulita-ai/iulita/internal/diagnostics"
+	"github.com/iulita-ai/iulita/internal/llm"
 	"github.com/iulita-ai/iulita/internal/mobile/conversations"
 	"github.com/iulita-ai/iulita/internal/skill"
 	"github.com/iulita-ai/iulita/internal/skill/interact"
@@ -256,4 +257,27 @@ func successfulOutcome(result string) bool {
 		}
 	}
 	return true
+}
+
+// prepareWebSynthesis rechecks every web binding against the accepted turn.
+// A tool name, cached string or another adapter's result cannot opt into this path.
+func (e *Engine) prepareWebSynthesis(ctx context.Context, f conversations.Fence, p policy, req *llm.Request) (string, bool) {
+	live, err := e.toolsFor(ctx, f.OwnerID)
+	if err != nil {
+		return "", false
+	}
+	for _, ex := range req.ToolExchanges {
+		for _, call := range ex.ToolCalls {
+			t, ok := live[call.Name]
+			if !ok || (call.Name != "webfetch" && call.Name != "websearch") || t.PrepareWebSynthesis == nil ||
+				!t.StrictDiagnosticProof || !t.Isolated || t.Effect != "read" || t.RequiresFullAccess ||
+				!permits(p.Authority, t) || toolDigest(t) != p.Tools[call.Name] {
+				return "", false
+			}
+		}
+	}
+	if prepare := live["webfetch"].PrepareWebSynthesis; prepare != nil {
+		return prepare(req)
+	}
+	return "", false
 }

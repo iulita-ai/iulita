@@ -396,6 +396,17 @@ func DiagnosticActionFor(tool string, input json.RawMessage) (DiagnosticAction, 
 				return DiagnosticAction{}, false
 			}
 		}
+		// Native executors decode into structs. A differently cased alias
+		// or a second null field must not turn a write into a reviewed read.
+		if descriptor.ActionField == "action" && len(input) > 0 {
+			var native struct {
+				Action string `json:"action"`
+			}
+			native.Action = descriptor.DefaultAction
+			if json.Unmarshal(input, &native) != nil || native.Action != actionName {
+				return DiagnosticAction{}, false
+			}
+		}
 		if tool == "geolocation" {
 			switch strings.ToLower(strings.TrimSpace(stringField("action"))) {
 			case "geocode":

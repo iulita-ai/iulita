@@ -113,11 +113,16 @@ func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (nativeText st
 	var b strings.Builder
 	fmt.Fprintf(&b, "Exchange rates as of %s (base: %s)\n\n", rates.Date, rates.Base)
 
+	missing := 0
 	for _, to := range targets {
 		rate, ok := rates.Rates[to]
-		if !ok {
-			skill.NativePartial(ctx)
-			fmt.Fprintf(&b, "  %s: currency code not found\n", to)
+		if !ok || rate <= 0 {
+			missing++
+			if len(to) == 3 && strings.Trim(to, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") == "" {
+				fmt.Fprintf(&b, "  %s: currency code not found\n", to)
+			} else {
+				b.WriteString("  Currency code not found.\n")
+			}
 			continue
 		}
 		result := in.Amount * rate
@@ -128,6 +133,11 @@ func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (nativeText st
 		)
 	}
 
+	if missing == len(targets) {
+		skill.NativeIncomplete(ctx)
+	} else if missing > 0 {
+		skill.NativePartial(ctx)
+	}
 	return b.String(), nil
 }
 
@@ -146,14 +156,14 @@ func (s *Skill) fetchRates(ctx context.Context, base string) (*apiResponse, erro
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode != http.StatusOK {
+		skill.NativeStatusFailure(ctx, resp.StatusCode)
+		return nil, fmt.Errorf("exchange rate API returned status %d", resp.StatusCode)
+	}
+
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return nil, fmt.Errorf("reading response: %w", err)
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		skill.NativeStatusFailure(ctx, resp.StatusCode)
-		return nil, fmt.Errorf("exchange rate API returned status %d: %s", resp.StatusCode, string(body))
 	}
 
 	var result apiResponse
@@ -162,7 +172,7 @@ func (s *Skill) fetchRates(ctx context.Context, base string) (*apiResponse, erro
 		return nil, fmt.Errorf("parsing exchange rate response: %w", err)
 	}
 
-	if result.Base == "" || len(result.Rates) == 0 {
+	if result.Base != base || len(result.Rates) == 0 {
 		skill.NativeIncomplete(ctx)
 		return nil, fmt.Errorf("exchange rate response incomplete")
 	}

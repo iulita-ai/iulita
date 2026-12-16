@@ -98,7 +98,7 @@ def scan(role, arch, image, output):
                       and re.search(r"(^|/)" + binary + r"(?: \(.*\))?$", result.get("Target", ""))]
         require(go_results, "Expected Go binary was not analyzed")
         stdlib = [pkg for result in go_results for pkg in result.get("Packages", []) if pkg.get("Name") == "stdlib"]
-        require(stdlib and all(pkg.get("Version", "").removeprefix("go").removeprefix("v") == "1.27.4" for pkg in stdlib), "Expected Go standard library inventory is missing or outdated")
+        require(stdlib and all(pkg.get("Version", "").removeprefix("go").removeprefix("v") == "1.27.5" for pkg in stdlib), "Expected Go standard library inventory is missing or outdated")
     database = json.loads((reports / "cache/db/metadata.json").read_text())
     updated = datetime.datetime.fromisoformat(database["UpdatedAt"].replace("Z", "+00:00"))
     age = datetime.datetime.now(datetime.timezone.utc) - updated

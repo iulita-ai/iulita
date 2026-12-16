@@ -27,6 +27,13 @@ func InvokeFunc(ctx context.Context, s Skill, input json.RawMessage, execute fun
 	ctx = context.WithValue(ctx, diagnosticCaptureKey{}, &diagnosticCapture{})
 	actionID := s.Name()
 	if action, reviewed := DiagnosticActionFor(s.Name(), input); reviewed {
+		// Rich read adapters (weather and geolocation) supply their own
+		// success proof, but use NativeReserve/NativeFailure for transport
+		// failures. Track dispatch without installing a success hook. A
+		// failed GET otherwise inherits an unknown, possibly mutating effect.
+		if action.isReadback() {
+			ctx = context.WithValue(ctx, nativeActionKey{}, &nativeAction{action: action})
+		}
 		if action.Action != "" {
 			actionID += "." + action.Action
 		}

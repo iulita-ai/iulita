@@ -158,3 +158,65 @@ func TestDelegateLLMResultHasNoResourceMutationEffect(t *testing.T) {
 		t.Fatalf("incorrect delegation boundary: %+v", result.Diagnostic)
 	}
 }
+
+func TestNativePartialReadEligibility(t *testing.T) {
+	for _, tt := range []struct {
+		name, input string
+		read, allow bool
+	}{
+		{"exchange_rate", `{"from":"USD","to":"EUR,XXX"}`, true, true},
+		{"google_mail", `{"action":"unread"}`, true, true},
+		{"google_mail", `{"action":"search","query":"today"}`, true, true},
+		{"google_mail", `{"action":"summary"}`, true, true},
+		{"google_mail", `{"action":"read"}`, true, false},
+		{"google_contacts", `{"action":"search"}`, true, true},
+		{"google_contacts", `{"action":"detail"}`, true, false},
+		{"tasks", `{"action":"overview"}`, true, true},
+		{"tasks", `{"action":"list"}`, true, true},
+		{"tasks", `{"action":"list","provider":"todoist"}`, true, false},
+		{"tasks", `{"action":"provider"}`, false, false},
+		{"tasks", `{"action":"create"}`, false, false},
+		{"orchestrate", `{}`, false, false},
+		{"delegate", `{}`, false, false},
+		{"http_request", `{}`, false, false},
+		{"unknown", `{}`, false, false},
+	} {
+		t.Run(tt.name+tt.input, func(t *testing.T) {
+			input := json.RawMessage(tt.input)
+			for _, partial := range []bool{true, false} {
+				res, err := InvokeFunc(context.Background(), &mockSkill{name: tt.name}, input, func(ctx context.Context) (Result, error) {
+					ctx, finish := NativeAction(ctx, tt.name, input)
+					if partial {
+						NativePartial(ctx)
+					} else {
+						NativeIncomplete(ctx)
+					}
+					finish(nil)
+					return Result{Text: "data"}, nil
+				})
+				d := res.Diagnostic
+				if err != nil || d == nil || d.Validate() != nil || d.Verification != diagnostics.VerificationUnverified ||
+					(d.EffectKind == diagnostics.EffectNone && d.EffectState == diagnostics.EffectStateNone) != tt.read ||
+					IsPartialRead(tt.name, input, *d) != (tt.allow && partial) {
+					t.Fatalf("partial %t: %+v, %v", partial, d, err)
+				}
+				if tt.allow && partial {
+					for _, change := range []func(*diagnostics.Result){
+						func(d *diagnostics.Result) { d.Cause = nil },
+						func(d *diagnostics.Result) {
+							d.Cause = &diagnostics.Cause{Category: diagnostics.CategoryPolicy, Code: "policy_denied"}
+						},
+						func(d *diagnostics.Result) { d.DispatchState = diagnostics.NotDispatched },
+						func(d *diagnostics.Result) { d.EffectState = diagnostics.EffectStateUnknown },
+					} {
+						unsafe := *d
+						change(&unsafe)
+						if IsPartialRead(tt.name, input, unsafe) {
+							t.Fatalf("unsafe result admitted: %+v", unsafe)
+						}
+					}
+				}
+			}
+		})
+	}
+}

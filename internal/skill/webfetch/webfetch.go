@@ -104,7 +104,15 @@ func (s *Skill) Execute(ctx context.Context, raw json.RawMessage) (nativeText st
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		skill.NativeStatusFailure(ctx, resp.StatusCode)
+		// A public page's HTTP status says nothing about the owner's permissions.
+		status := int64(resp.StatusCode)
+		skill.RecordNativeResult(ctx, diagnostics.Result{
+			Outcome: diagnostics.OutcomeFailed, DispatchState: diagnostics.Dispatched,
+			EffectKind: diagnostics.EffectNone, EffectState: diagnostics.EffectStateNone,
+			Verification: diagnostics.VerificationFailed,
+			Cause:        &diagnostics.Cause{Category: diagnostics.CategoryProvider, Code: diagnostics.CodeWebFetchFailed},
+			Facts:        []diagnostics.Fact{{Key: "http_status", Number: &status, Visibility: diagnostics.VisibilityOwner, Provenance: "native_control"}},
+		})
 		return "", fmt.Errorf("URL returned status %d", resp.StatusCode)
 	}
 

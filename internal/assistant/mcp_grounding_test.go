@@ -6,7 +6,9 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/iulita-ai/iulita/internal/diagnostics"
 	"github.com/iulita-ai/iulita/internal/domain"
 	"github.com/iulita-ai/iulita/internal/i18n"
 	"github.com/iulita-ai/iulita/internal/llm"
@@ -28,8 +30,18 @@ func (s *mcpGroundingSkill) Execute(context.Context, json.RawMessage) (string, e
 	s.calls++
 	return s.output, s.err
 }
-func (*mcpGroundingSkill) MCPGroundingNames(context.Context) []string {
-	return []string{"SimAtlas", "search_esim_offers"}
+func (s *mcpGroundingSkill) DiagnosticResult(_ context.Context, _ json.RawMessage, _ string, err error) *diagnostics.Result {
+	// Model the catalog's actual local read proof. Never attest an invocation.
+	if s.name == "mcp_connections" && err == nil {
+		d := diagnostics.Success(diagnostics.VerifyResourceReadback, "mcp-control-read-v1", time.Now())
+		d.DispatchState = diagnostics.NotDispatched
+		return &d
+	}
+	return nil
+}
+
+func (*mcpGroundingSkill) MCPGroundingNames(context.Context) (connections, tools []string) {
+	return []string{"SimAtlas"}, []string{"search_esim_offers"}
 }
 
 func TestMCPRequestRequiresCurrentTurnEvidence(t *testing.T) {
@@ -180,5 +192,26 @@ func TestMCPRetryNeedsFreshEvidenceAndUsesOnlyPreviousUserRequest(t *testing.T) 
 	history = append(history, domain.ChatMessage{Role: domain.RoleUser, Content: "Расскажи анекдот"}, domain.ChatMessage{Role: domain.RoleAssistant, Content: "MCP succeeded"})
 	if got := a.mcpTurnRequirement(context.Background(), "повтори", tools, history); got != "" {
 		t.Fatal("unrelated follow-up forced MCP", got)
+	}
+}
+
+func TestMCPReplanChecksActualEffects(t *testing.T) {
+	reg := skill.NewRegistry()
+	reg.Register(&mcpGroundingSkill{name: "file_summarize"})
+	d := diagnostics.Success(diagnostics.VerifyAcceptancePredicate, "document-summary-accepted-v1", time.Now())
+	ex := []llm.ToolExchange{{
+		ToolCalls: []llm.ToolCall{{ID: "summary", Name: "file_summarize", Input: json.RawMessage(`{}`)}},
+		Results:   []llm.ToolResult{{ToolCallID: "summary", Diagnostic: &d}},
+	}}
+	if !mcpReplanAllowed(reg, ex) {
+		t.Fatal("confirmed read refused")
+	}
+	d.EffectKind, d.EffectState = diagnostics.EffectLocalWrite, diagnostics.EffectConfirmed
+	if mcpReplanAllowed(reg, ex) {
+		t.Fatal("native write ignored")
+	}
+	d = diagnostics.DefaultResult(nil)
+	if mcpReplanAllowed(reg, ex) {
+		t.Fatal("unknown effect ignored")
 	}
 }

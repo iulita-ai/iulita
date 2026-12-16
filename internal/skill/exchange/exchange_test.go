@@ -6,6 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/iulita-ai/iulita/internal/diagnostics"
+	"github.com/iulita-ai/iulita/internal/skill"
 )
 
 func fakeAPI(t *testing.T) *httptest.Server {
@@ -285,4 +288,28 @@ func containsStr(s, sub string) bool {
 		}
 	}
 	return false
+}
+
+func TestExchangePartialRequiresUsableRates(t *testing.T) {
+	srv := fakeAPI(t)
+	defer srv.Close()
+	s := New(&http.Client{Transport: &rewriteTransport{base: srv.URL + "/", wrapped: srv.Client().Transport}})
+	for _, tt := range []struct {
+		input string
+		want  diagnostics.Outcome
+	}{
+		{`{"from":"USD","to":"EUR,XYZ,bad-secret"}`, diagnostics.OutcomePartial},
+		{`{"from":"USD","to":"XYZ"}`, diagnostics.OutcomeUnknown},
+		{`{"from":"USD","to":"EUR"}`, diagnostics.OutcomeSucceeded},
+	} {
+		input := json.RawMessage(tt.input)
+		res, err := skill.Invoke(context.Background(), s, input)
+		if err != nil || res.Diagnostic.Outcome != tt.want || contains(res.Text, "BAD-SECRET") ||
+			skill.IsPartialRead(s.Name(), input, *res.Diagnostic) != (tt.want == diagnostics.OutcomePartial) {
+			t.Fatalf("%s: %+v %q %v", input, res.Diagnostic, res.Text, err)
+		}
+		if tt.want == diagnostics.OutcomePartial && (!contains(res.Text, "0.92 EUR") || !contains(res.Text, "XYZ: currency code not found")) {
+			t.Fatalf("missing partial results: %q", res.Text)
+		}
+	}
 }
